@@ -1499,6 +1499,7 @@ impl<'a> FnCompiler<'a> {
                 let src = self.expr_any(operand);
                 let op = match op {
                     Op1::Not => Op::Not { dst, src },
+                    Op1::BitNot => Op::BitNotI { dst, src },
                     Op1::Negate => match self.types.operand(e) {
                         OperandType::Float => Op::NegF { dst, src },
                         _ => Op::NegI { dst, src },
@@ -1782,6 +1783,11 @@ impl<'a> FnCompiler<'a> {
                 OperandType::Data => Op::EqD { dst, a, b },
                 _ => Op::EqI { dst, a, b },
             },
+            Op2::BitAnd => Op::AndI { dst, a, b },
+            Op2::BitOr => Op::OrI { dst, a, b },
+            Op2::BitXor => Op::XorI { dst, a, b },
+            Op2::ShiftLeft => Op::ShlI { dst, a, b },
+            Op2::ShiftRight => Op::ShrI { dst, a, b },
             Op2::And | Op2::Or => unreachable!("logical operators are compiled separately"),
         };
         self.emit(op, e.span);

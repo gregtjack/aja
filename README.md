@@ -721,11 +721,18 @@ error: mismatched types: function 'one' has no return type, so it returns void, 
 - **`defer`:** `defer expr;` or `defer { ... }` runs code when its block is
   left (see [`defer`](#defer)).
 - **Operators** (lowest to highest precedence):
-  `=` → `..` → `||` → `&&` → `==` `!=` → `<` `<=` `>` `>=` → `+` `-` → `*` `/` `%`
-  → unary `!` `-` → calls `f(x)(y)`, field access `p.x`, indexing `xs[i]`,
+  `=` → `..` → `||` → `&&` → `==` `!=` → `<` `<=` `>` `>=` → `|` → `^` →
+  `&` → `<<` `>>` → `+` `-` → `*` `/` `%`
+  → unary `!` `-` `~` → calls `f(x)(y)`, field access `p.x`, indexing `xs[i]`,
   and `?`. As in C and Rust, `a == b && c < d` means
   `(a == b) && (c < d)`. `&&` and `||` short-circuit. Integer division or modulo by zero is a
   runtime error.
+  The bitwise operators `&`, `|`, `^` (exclusive or), `~` (each bit
+  flipped: `~0` is `-1`), `<<`, and `>>` work on ints. As in Rust
+  (and unlike C) they bind tighter than comparisons, so `x & 1 == 0` means
+  `(x & 1) == 0`. `>>` keeps the sign (`-16 >> 2` is `-4`), and `<<` loses
+  the bits moved past the top. A shift by less than 0 or more than 63 bits
+  is a runtime error. On bools, use `&&`, `||`, and `!`.
   Arithmetic requires both operands to be the same numeric type (no
   implicit int/float conversion). `<`, `<=`, `>`, and `>=` work on two ints,
   two floats, or two values of any `Ord` type, such as strings (see

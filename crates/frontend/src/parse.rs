@@ -172,6 +172,7 @@ mod tests {
                 Expression::BinOp(l, op, r) => format!("({} {op} {})", show(l), show(r)),
                 Expression::Unary(crate::ast::Op1::Not, x) => format!("!{}", show(x)),
                 Expression::Unary(crate::ast::Op1::Negate, x) => format!("-{}", show(x)),
+                Expression::Unary(crate::ast::Op1::BitNot, x) => format!("~{}", show(x)),
                 Expression::Var(v) => v.to_string(),
                 Expression::Int(i) => i.to_string(),
                 Expression::Call(callee, args) => {
@@ -203,6 +204,33 @@ mod tests {
         // `..` is the loosest.
         assert_eq!(grouped("0..n + 1"), "Iter::range(0, (n + 1))");
         assert_eq!(grouped("a || b..c"), "Iter::range((a || b), c)");
+        // The bitwise operators bind tighter than comparisons, then `|`
+        // looser than `&`, looser than the shifts, looser than `+`.
+        assert_eq!(grouped("x & 1 == 0"), "((x & 1) == 0)");
+        assert_eq!(grouped("a | b & c"), "(a | (b & c))");
+        assert_eq!(grouped("a & b << c"), "(a & (b << c))");
+        assert_eq!(grouped("a << b + c"), "(a << (b + c))");
+        assert_eq!(grouped("a >> 1 >> 2"), "((a >> 1) >> 2)");
+        assert_eq!(grouped("a < b | c"), "(a < (b | c))");
+        assert_eq!(grouped("a | b && c & d"), "((a | b) && (c & d))");
+        assert_eq!(grouped("a | b ^ c & d"), "(a | (b ^ (c & d)))");
+        assert_eq!(grouped("a ^ b ^ c"), "((a ^ b) ^ c)");
+        assert_eq!(grouped("~a & ~b << 1"), "(~a & (~b << 1))");
+        assert_eq!(grouped("~-a"), "~-a");
+    }
+
+    #[test]
+    fn nested_type_arguments_close_with_one_token() {
+        let src = "fn f(x: List<List<int>>) -> Option<Option<List<int>>> { x }";
+        let program = create_parser(src).parse().unwrap();
+        let Definition::Function { params, rtype, .. } = &program.definitions[0] else {
+            panic!("expected a function");
+        };
+        assert_eq!(params[0].t.as_ref().unwrap().to_string(), "List<List<int>>");
+        assert_eq!(
+            rtype.as_ref().unwrap().to_string(),
+            "Option<Option<List<int>>>"
+        );
     }
 
     #[test]
@@ -2148,17 +2176,61 @@ where
     }
 
     fn parse_comparison(&mut self) -> ParseResult<Expr> {
-        let mut expr = self.parse_term()?;
+        let mut expr = self.parse_bit_or()?;
 
         while tok_matches!(
             self,
             Token::GreaterThan | Token::GreaterEqual | Token::LessThan | Token::LessEqual
         ) {
             let op = self.next().unwrap();
-            let right = self.parse_term()?;
+            let right = self.parse_bit_or()?;
             expr = Self::binop(expr, op.1, right)
         }
 
+        Ok(expr)
+    }
+
+    // The bitwise operators bind tighter than comparisons, as in Rust and
+    // unlike C, so that `x & 1 == 0` is `(x & 1) == 0`: `|`, then `^`, then
+    // `&`, then the shifts.
+
+    fn parse_bit_or(&mut self) -> ParseResult<Expr> {
+        let mut expr = self.parse_bit_xor()?;
+        while tok_matches!(self, Token::Pipe) {
+            let op = self.next().unwrap();
+            let right = self.parse_bit_xor()?;
+            expr = Self::binop(expr, op.1, right)
+        }
+        Ok(expr)
+    }
+
+    fn parse_bit_xor(&mut self) -> ParseResult<Expr> {
+        let mut expr = self.parse_bit_and()?;
+        while tok_matches!(self, Token::Caret) {
+            let op = self.next().unwrap();
+            let right = self.parse_bit_and()?;
+            expr = Self::binop(expr, op.1, right)
+        }
+        Ok(expr)
+    }
+
+    fn parse_bit_and(&mut self) -> ParseResult<Expr> {
+        let mut expr = self.parse_shift()?;
+        while tok_matches!(self, Token::Amp) {
+            let op = self.next().unwrap();
+            let right = self.parse_shift()?;
+            expr = Self::binop(expr, op.1, right)
+        }
+        Ok(expr)
+    }
+
+    fn parse_shift(&mut self) -> ParseResult<Expr> {
+        let mut expr = self.parse_term()?;
+        while tok_matches!(self, Token::ShiftLeft | Token::ShiftRight) {
+            let op = self.next().unwrap();
+            let right = self.parse_term()?;
+            expr = Self::binop(expr, op.1, right)
+        }
         Ok(expr)
     }
 
@@ -2188,7 +2260,7 @@ where
     }
 
     fn parse_unary(&mut self) -> ParseResult<Expr> {
-        if tok_matches!(self, Token::Bang | Token::Minus) {
+        if tok_matches!(self, Token::Bang | Token::Minus | Token::Tilde) {
             let op = self.next().unwrap();
             let right = self.parse_unary()?;
             let span = Span::new(op.0, right.span.end);
@@ -2810,7 +2882,7 @@ where
                             break;
                         }
                     }
-                    self.consume(Token::GreaterThan)?;
+                    self.close_type_args()?;
                 }
                 let span = Span::new(start, self.last_end());
                 match builtin {
@@ -2877,6 +2949,24 @@ where
             param_types,
             ret_type: Box::new(ret_type),
         })
+    }
+
+    /// The `>` that closes type arguments. The lexer reads `>>` as one
+    /// token, so in `List<List<int>>` the first `>` is taken from it and
+    /// the second is left for the outer type.
+    fn close_type_args(&mut self) -> ParseResult<()> {
+        if let Some((start, tok @ Token::ShiftRight, _)) = self.tokens.peek_mut() {
+            *tok = Token::GreaterThan;
+            let mut first_end = *start;
+            first_end.col += 1;
+            first_end.pos += 1;
+            let first = (*start, Token::GreaterThan, first_end);
+            start.col += 1;
+            start.pos += 1;
+            self.prev_token = Some(first);
+            return Ok(());
+        }
+        self.consume(Token::GreaterThan).map(|_| ())
     }
 
     fn consume(&mut self, t: Token) -> ParseResult<SrcSpan> {

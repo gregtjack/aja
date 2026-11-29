@@ -20,7 +20,15 @@ pub enum Token {
     RightBrace,   // }
     LeftBracket,  // [
     RightBracket, // ]
-    Pipe,         // |
+    /// `|`: a bitwise or, or between the alternatives of a pattern.
+    Pipe, // |
+    Amp,          // &
+    Caret,        // ^
+    Tilde,        // ~
+    ShiftLeft,    // <<
+    /// `>>`, which the parser splits into two `>` where it closes type
+    /// arguments, as in `List<List<int>>`.
+    ShiftRight, // >>
     Comma,        // ,
     Dot,          // .
     Semicolon,    // ;
@@ -86,6 +94,11 @@ impl std::fmt::Display for Token {
             Token::LeftBracket => "[",
             Token::RightBracket => "]",
             Token::Pipe => "|",
+            Token::Amp => "&",
+            Token::Caret => "^",
+            Token::Tilde => "~",
+            Token::ShiftLeft => "<<",
+            Token::ShiftRight => ">>",
             Token::Comma => ",",
             Token::Dot => ".",
             Token::Semicolon => ";",

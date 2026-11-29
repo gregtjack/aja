@@ -107,6 +107,17 @@ const CASES = [
   ["native fn len(self) -> int;", { native: "storage.modifier.native.aja", self: "variable.language.self.aja" }],
   ["let x = true; // a comment", { true: "constant.language.boolean.aja", "a comment": "comment.line.double-slash.aja" }],
   ["println(x?);", { println: "support.function.builtin.aja", "?": "keyword.operator.try.aja" }],
+  [
+    "let m = x & 0xff | y << 8 >> 2;",
+    {
+      "&": "keyword.operator.bitwise.aja",
+      "|": "keyword.operator.bitwise.aja",
+      "<<": "keyword.operator.bitwise.shift.aja",
+      ">>": "keyword.operator.bitwise.shift.aja",
+    },
+  ],
+  ["let f = a ^ ~b;", { "^": "keyword.operator.bitwise.aja", "~": "keyword.operator.bitwise.aja" }],
+  ["if a && b || !c {}", { "&&": "keyword.operator.logical.aja", "||": "keyword.operator.logical.aja" }],
   // `test` is only a keyword before a test's name.
   ["let test = 1;", { test: "source.aja" }],
 ];

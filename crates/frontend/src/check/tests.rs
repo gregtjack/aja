@@ -1861,3 +1861,51 @@ fn deferred_code_cant_leave_by_itself() {
         "mismatched types: 'x' is declared as int but was given str"
     );
 }
+
+#[test]
+fn bitwise_operators_take_ints() {
+    ok("fn main() -> int { let x = 5; (x & 1) | (x << 2) >> 1 ^ ~x }");
+    ok("fn f(xs: List<List<int>>) -> Option<List<int>> { xs.get(0) }\nfn main() {}");
+    assert_eq!(
+        error("fn main() -> float { 1.5 & 2.0 }"),
+        (
+            "'&' expects int operands, but the left operand is float".into(),
+            "1.5".into()
+        )
+    );
+    assert_eq!(
+        error("fn main() -> int { 1 << \"a\" }"),
+        (
+            "'<<' expects int operands, but the right operand is str".into(),
+            "\"a\"".into()
+        )
+    );
+    // On bools, they point at the logical operators.
+    assert_eq!(
+        help("fn main() -> bool { let a = true; a | false }"),
+        "for logical or, write '||'"
+    );
+    assert_eq!(
+        help("fn main() -> bool { true & false }"),
+        "for logical and, write '&&'"
+    );
+    assert_eq!(
+        error("fn main() -> int { ~1.5 }"),
+        (
+            "cannot apply '~' to float; it expects an int".into(),
+            "~1.5".into()
+        )
+    );
+    assert_eq!(
+        error("fn main() -> int { 1 ^ 2.0 }").0,
+        "'^' expects int operands, but the right operand is float"
+    );
+    assert_eq!(
+        help("fn main() -> bool { let a = true; ~a }"),
+        "for logical not, write '!'"
+    );
+    assert_eq!(
+        help("fn main() -> bool { let n = 1; !n }"),
+        "to flip an int's bits, write '~'"
+    );
+}

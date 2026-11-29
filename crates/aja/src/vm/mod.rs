@@ -734,6 +734,18 @@ impl Vm {
                     let v = get!(Int, a).wrapping_rem(get!(Int, b));
                     reg!(dst) = Value::Int(v);
                 }
+                Op::AndI { dst, a, b } => reg!(dst) = Value::Int(get!(Int, a) & get!(Int, b)),
+                Op::OrI { dst, a, b } => reg!(dst) = Value::Int(get!(Int, a) | get!(Int, b)),
+                Op::XorI { dst, a, b } => reg!(dst) = Value::Int(get!(Int, a) ^ get!(Int, b)),
+                Op::BitNotI { dst, src } => reg!(dst) = Value::Int(!get!(Int, src)),
+                Op::ShlI { dst, a, b } => match u32::try_from(get!(Int, b)) {
+                    Ok(n) if n < 64 => reg!(dst) = Value::Int(get!(Int, a) << n),
+                    _ => throw!(aja_runtime::rt::SHL_RANGE.to_string()),
+                },
+                Op::ShrI { dst, a, b } => match u32::try_from(get!(Int, b)) {
+                    Ok(n) if n < 64 => reg!(dst) = Value::Int(get!(Int, a) >> n),
+                    _ => throw!(aja_runtime::rt::SHR_RANGE.to_string()),
+                },
                 Op::NegI { dst, src } => match get!(Int, src).checked_neg() {
                     Some(v) => reg!(dst) = Value::Int(v),
                     None => throw!("integer overflow in '-'".to_string()),

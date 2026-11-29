@@ -202,12 +202,20 @@
           "match": "\\.\\."
         },
         {
+          "name": "keyword.operator.bitwise.shift.aja",
+          "match": "<<|>>"
+        },
+        {
           "name": "keyword.operator.comparison.aja",
           "match": "==|!=|<=|>=|<|>"
         },
         {
           "name": "keyword.operator.logical.aja",
           "match": "&&|\\|\\||!"
+        },
+        {
+          "name": "keyword.operator.bitwise.aja",
+          "match": "[&^~]"
         },
         {
           "name": "keyword.operator.try.aja",
@@ -222,7 +230,8 @@
           "match": "[-+*/%]"
         },
         {
-          "name": "keyword.operator.pattern.aja",
+          "comment": "A bitwise or, or between a pattern's alternatives.",
+          "name": "keyword.operator.bitwise.aja",
           "match": "\\|"
         }
       ]

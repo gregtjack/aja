@@ -1173,10 +1173,32 @@ impl Checker {
                 let t = self.expr(e);
                 match op {
                     Op1::Not => {
-                        self.expect(&Ty::Bool, &t, span, |_, f| {
+                        let found = self.show(&t);
+                        let ok = self.expect(&Ty::Bool, &t, span, |_, f| {
                             format!("cannot apply '!' to {f}; it expects a bool")
                         });
+                        if !ok && found == "int" {
+                            if let Some(err) = self.errors.last_mut() {
+                                err.help
+                                    .get_or_insert("to flip an int's bits, write '~'".into());
+                            }
+                        }
                         Ty::Bool
+                    }
+                    Op1::BitNot => {
+                        if !self.unify(&Ty::Int, &t) {
+                            let f = self.show(&t);
+                            let mut err = TypeError::new(
+                                format!("cannot apply '~' to {f}; it expects an int"),
+                                span,
+                            );
+                            if f == "bool" {
+                                err = err.help("for logical not, write '!'");
+                            }
+                            self.error(err);
+                            return Ty::Error;
+                        }
+                        Ty::Int
                     }
                     Op1::Negate => {
                         if !self.constrain(&t, Class::NUM) {
@@ -1555,6 +1577,10 @@ impl Checker {
             return Ty::Bool;
         }
 
+        if op.is_bitwise() {
+            return self.bitwise(op, (l, &t1), (r, &t2), span);
+        }
+
         let (class, result) = match op {
             Op2::Addition => (Class::ADD, None),
             Op2::Subtraction | Op2::Multiplication | Op2::Division | Op2::Modulo => {
@@ -1565,6 +1591,9 @@ impl Checker {
             }
             Op2::Equal | Op2::NotEqual => (Class::EQ, Some(Ty::Bool)),
             Op2::And | Op2::Or => unreachable!(),
+            Op2::BitAnd | Op2::BitOr | Op2::BitXor | Op2::ShiftLeft | Op2::ShiftRight => {
+                unreachable!()
+            }
         };
 
         let (s1, s2) = (self.show(&t1), self.show(&t2));
@@ -1615,6 +1644,34 @@ impl Checker {
         }
         self.operands.push((key(span), t1.clone()));
         result.unwrap_or(t1)
+    }
+
+    /// `&`, `|`, `<<`, or `>>`, which work on ints alone: the bits of a
+    /// float aren't a number's, and `&` and `|` on bools would be `&&` and
+    /// `||` without their short-circuiting.
+    fn bitwise(&mut self, op: &Op2, l: (&Expr, &Ty), r: (&Expr, &Ty), span: Span) -> Ty {
+        // One operand that isn't an int is enough to report.
+        for ((e, t), side) in [(l, "left"), (r, "right")] {
+            if self.unify(&Ty::Int, t) {
+                continue;
+            }
+            let found = self.show(t);
+            let mut err = TypeError::new(
+                format!("'{op}' expects int operands, but the {side} operand is {found}"),
+                e.span,
+            );
+            if found == "bool" {
+                err = match op {
+                    Op2::BitAnd => err.help("for logical and, write '&&'"),
+                    Op2::BitOr => err.help("for logical or, write '||'"),
+                    _ => err,
+                };
+            }
+            self.error(err);
+            return Ty::Error;
+        }
+        self.operands.push((key(span), Ty::Int));
+        Ty::Int
     }
 
     fn call(&mut self, callee: &Expr, args: &[Expr], span: Span) -> Ty {

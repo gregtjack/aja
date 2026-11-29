@@ -74,6 +74,14 @@ pub const ERR_DIV_ZERO: i64 = 5;
 pub const ERR_MOD_ZERO: i64 = 6;
 pub const ERR_NO_MATCH: i64 = 7;
 pub const ERR_STACK: i64 = 8;
+pub const ERR_SHL: i64 = 9;
+pub const ERR_SHR: i64 = 10;
+
+/// What stops a program that shifts an int by less than 0 or more than 63
+/// bits, with `<<`; the VM says the same.
+pub const SHL_RANGE: &str = "shift amount out of range in '<<': it must be from 0 to 63";
+/// Likewise for `>>`.
+pub const SHR_RANGE: &str = "shift amount out of range in '>>': it must be from 0 to 63";
 
 /// Compiled code's entry point: calls the function at `code` with its
 /// register window at `base`, and returns its status.
@@ -641,6 +649,8 @@ pub unsafe extern "C" fn aja_rt_error(rt: &mut Rt, code: i64, function: u32, ip:
         ERR_NEG => "integer overflow in '-'".to_string(),
         ERR_DIV_ZERO => "division by zero".to_string(),
         ERR_MOD_ZERO => "modulo by zero".to_string(),
+        ERR_SHL => SHL_RANGE.to_string(),
+        ERR_SHR => SHR_RANGE.to_string(),
         ERR_NO_MATCH => "internal error: no arm of this match matched".to_string(),
         ERR_STACK => format!(
             "stack overflow: the call stack has grown past {} MB",

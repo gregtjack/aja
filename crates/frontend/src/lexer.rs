@@ -168,6 +168,8 @@ where
                     }
                 }
                 '*' => return Ok((start, Token::Mult, self.get_location())),
+                '^' => return Ok((start, Token::Caret, self.get_location())),
+                '~' => return Ok((start, Token::Tilde, self.get_location())),
                 '!' | '=' | '>' | '<' | '&' => {
                     let op = self.tok_op(c, start)?;
                     return Ok(op);
@@ -279,14 +281,18 @@ where
                 }
             }
             '>' => {
-                if self.match_advance('=') {
+                if self.match_advance('>') {
+                    Ok((start, Token::ShiftRight, self.get_location()))
+                } else if self.match_advance('=') {
                     Ok((start, Token::GreaterEqual, self.get_location()))
                 } else {
                     Ok((start, Token::GreaterThan, self.get_location()))
                 }
             }
             '<' => {
-                if self.match_advance('=') {
+                if self.match_advance('<') {
+                    Ok((start, Token::ShiftLeft, self.get_location()))
+                } else if self.match_advance('=') {
                     Ok((start, Token::LessEqual, self.get_location()))
                 } else if self.match_advance('-') {
                     Ok((start, Token::LeftArrow, self.get_location()))
@@ -298,10 +304,7 @@ where
                 if self.match_advance('&') {
                     Ok((start, Token::And, self.get_location()))
                 } else {
-                    Err(
-                        LexicalError::new(start, self.get_location(), "unexpected character '&'")
-                            .help("use '&&' for logical and"),
-                    )
+                    Ok((start, Token::Amp, self.get_location()))
                 }
             }
             _ => Err(LexicalError::new(

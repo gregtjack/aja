@@ -160,6 +160,43 @@ pub enum Op {
         dst: Reg,
         src: Reg,
     },
+    /// `a & b`, bit by bit.
+    AndI {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    /// `a | b`, bit by bit.
+    OrI {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    /// `a ^ b`, bit by bit.
+    XorI {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    /// `~src`: each bit flipped.
+    BitNotI {
+        dst: Reg,
+        src: Reg,
+    },
+    /// `a << b`, losing the bits moved past the top. Fails unless `b` is
+    /// from 0 to 63.
+    ShlI {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    /// `a >> b`, filling the top with copies of the sign bit. Fails unless
+    /// `b` is from 0 to 63.
+    ShrI {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
     AddF {
         dst: Reg,
         a: Reg,

@@ -993,6 +993,40 @@ impl<'a, 'b> FnCx<'a, 'b> {
                 let v = self.b.ins().srem(x, y);
                 self.set_int(dst, v);
             }
+            Op::AndI { dst, a, b } => {
+                let (x, y) = (self.int(a), self.int(b));
+                let v = self.b.ins().band(x, y);
+                self.set_int(dst, v);
+            }
+            Op::OrI { dst, a, b } => {
+                let (x, y) = (self.int(a), self.int(b));
+                let v = self.b.ins().bor(x, y);
+                self.set_int(dst, v);
+            }
+            Op::XorI { dst, a, b } => {
+                let (x, y) = (self.int(a), self.int(b));
+                let v = self.b.ins().bxor(x, y);
+                self.set_int(dst, v);
+            }
+            Op::BitNotI { dst, src } => {
+                let x = self.int(src);
+                let v = self.b.ins().bnot(x);
+                self.set_int(dst, v);
+            }
+            Op::ShlI { dst, a, b } | Op::ShrI { dst, a, b } => {
+                let (x, y) = (self.int(a), self.int(b));
+                // Taken as unsigned, a negative amount is past 63 too.
+                let out = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, y, 63);
+                let left = matches!(op, Op::ShlI { .. });
+                let code = if left { rt::ERR_SHL } else { rt::ERR_SHR };
+                self.exit_if(out, Exit::Error(code), ip);
+                let v = if left {
+                    self.b.ins().ishl(x, y)
+                } else {
+                    self.b.ins().sshr(x, y)
+                };
+                self.set_int(dst, v);
+            }
             Op::NegI { dst, src } => {
                 let x = self.int(src);
                 let min = self.b.ins().icmp_imm_s(IntCC::Equal, x, i64::MIN);
@@ -1327,6 +1361,12 @@ fn written(op: Op) -> Option<Reg> {
         | Op::DivI { dst, .. }
         | Op::RemI { dst, .. }
         | Op::NegI { dst, .. }
+        | Op::AndI { dst, .. }
+        | Op::OrI { dst, .. }
+        | Op::XorI { dst, .. }
+        | Op::BitNotI { dst, .. }
+        | Op::ShlI { dst, .. }
+        | Op::ShrI { dst, .. }
         | Op::AddF { dst, .. }
         | Op::SubF { dst, .. }
         | Op::MulF { dst, .. }

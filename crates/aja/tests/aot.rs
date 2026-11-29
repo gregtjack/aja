@@ -245,6 +245,9 @@ fn check(n: int) -> Result<int, str> {
 fn main() -> Result<void, str> {
     println(churn(20_000));
     println(check(1)?, 7 % -1, -7 / 2, 7.5 % 2.0, 1 < 2, \"a\" < \"b\", [1, 2] == [1, 2]);
+    let bits = churn(3).len();
+    println(bits & 6, bits | 8, bits << 60, -bits >> 1, 3 << 63, -1 >> 63, 6 & 1 == 0);
+    println(bits ^ 0xff, ~bits, ~-1, bits & ~1);
     check(3)?;
     Ok(void)
 }
@@ -261,6 +264,14 @@ fn main() -> Result<void, str> {
         (
             "println(9223372036854775807 * 2);",
             "error: integer overflow in '*'",
+        ),
+        (
+            "let n = 64; println(1 << n);",
+            "error: shift amount out of range in '<<': it must be from 0 to 63",
+        ),
+        (
+            "let n = -1; println(1 >> n);",
+            "error: shift amount out of range in '>>': it must be from 0 to 63",
         ),
     ] {
         let file = dir.program(&format!("fn main() {{ {code} }}\n"));

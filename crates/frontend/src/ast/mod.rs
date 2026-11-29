@@ -391,6 +391,8 @@ pub enum Expression {
 pub enum Op1 {
     Not,
     Negate,
+    /// `~`: an int with each of its bits flipped.
+    BitNot,
 }
 
 impl TryFrom<Token> for Op1 {
@@ -399,6 +401,7 @@ impl TryFrom<Token> for Op1 {
         match value {
             Token::Bang => Ok(Self::Not),
             Token::Minus => Ok(Self::Negate),
+            Token::Tilde => Ok(Self::BitNot),
             _ => bail!("Token {:?} is not a valid op1", value),
         }
     }
@@ -420,6 +423,26 @@ pub enum Op2 {
     NotEqual,
     And,
     Or,
+    /// `&`, on the bits of two ints.
+    BitAnd,
+    /// `|`, on the bits of two ints.
+    BitOr,
+    /// `^`, on the bits of two ints: each bit set in one but not both.
+    BitXor,
+    /// `<<`: an int's bits moved left, the bits moved past the top lost.
+    ShiftLeft,
+    /// `>>`: an int's bits moved right, keeping its sign.
+    ShiftRight,
+}
+
+impl Op2 {
+    /// Whether it works on the bits of ints.
+    pub fn is_bitwise(&self) -> bool {
+        matches!(
+            self,
+            Op2::BitAnd | Op2::BitOr | Op2::BitXor | Op2::ShiftLeft | Op2::ShiftRight
+        )
+    }
 }
 
 impl TryFrom<Token> for Op2 {
@@ -439,6 +462,11 @@ impl TryFrom<Token> for Op2 {
             Token::LessEqual => Ok(Self::LessEqual),
             Token::And => Ok(Self::And),
             Token::Or => Ok(Self::Or),
+            Token::Amp => Ok(Self::BitAnd),
+            Token::Pipe => Ok(Self::BitOr),
+            Token::Caret => Ok(Self::BitXor),
+            Token::ShiftLeft => Ok(Self::ShiftLeft),
+            Token::ShiftRight => Ok(Self::ShiftRight),
             _ => bail!("Token {:?} is not a valid op2", value),
         }
     }
@@ -460,6 +488,11 @@ impl Display for Op2 {
             Op2::NotEqual => "!=",
             Op2::And => "&&",
             Op2::Or => "||",
+            Op2::BitAnd => "&",
+            Op2::BitOr => "|",
+            Op2::BitXor => "^",
+            Op2::ShiftLeft => "<<",
+            Op2::ShiftRight => ">>",
         };
         write!(f, "{sym}")
     }

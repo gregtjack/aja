@@ -4094,3 +4094,34 @@ fn native_functions_keep_strings_within_the_longest() {
     let msg = failure("fn main() -> int { \"ab\".repeat(1_500_000_000).len() }");
     assert!(msg.starts_with("'repeat' would make a string"), "{msg}");
 }
+
+#[test]
+fn bitwise_operators_work_on_the_bits_of_ints() {
+    assert_eq!(main_value("int", "0b1100 & 0b1010"), "Int(8)");
+    assert_eq!(main_value("int", "0b1100 | 0b1010"), "Int(14)");
+    assert_eq!(main_value("int", "1 << 10"), "Int(1024)");
+    assert_eq!(main_value("int", "1024 >> 3"), "Int(128)");
+    // `>>` keeps the sign, and `<<` loses the bits moved past the top.
+    assert_eq!(main_value("int", "-16 >> 2"), "Int(-4)");
+    assert_eq!(main_value("int", "-1 >> 63"), "Int(-1)");
+    assert_eq!(main_value("int", "1 << 63"), "Int(-9223372036854775808)");
+    assert_eq!(main_value("int", "3 << 63"), "Int(-9223372036854775808)");
+    assert_eq!(main_value("int", "-1 & 0xff"), "Int(255)");
+    assert_eq!(main_value("int", "0b1100 ^ 0b1010"), "Int(6)");
+    assert_eq!(main_value("int", "~0"), "Int(-1)");
+    assert_eq!(main_value("int", "let x = 41; ~x"), "Int(-42)");
+    assert_eq!(main_value("int", "let x = 0xf0; x & ~0x30"), "Int(192)");
+    assert_eq!(main_value("int", "5 ^ 5"), "Int(0)");
+    // `^` is between `&` and `|`.
+    assert_eq!(main_value("int", "1 | 6 ^ 3 & 2"), "Int(5)");
+    // They bind tighter than comparisons, as in Rust.
+    assert_eq!(main_value("bool", "6 & 1 == 0"), "Bool(true)");
+    assert_eq!(main_value("int", "1 | 2 & 3 << 1"), "Int(3)");
+    // A shift's amount must be from 0 to 63.
+    for (code, op) in [("1 << 64", "<<"), ("1 << -1", "<<"), ("1 >> 64", ">>")] {
+        assert_eq!(
+            failure(&format!("fn main() -> int {{ {code} }}")),
+            format!("shift amount out of range in '{op}': it must be from 0 to 63")
+        );
+    }
+}
