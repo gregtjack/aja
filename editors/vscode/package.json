@@ -1,0 +1,76 @@
+{
+  "name": "aja",
+  "displayName": "Aja",
+  "description": "Syntax highlighting and language server support for the Aja programming language",
+  "version": "0.1.0",
+  "publisher": "aja",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:aja"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "aja",
+        "aliases": [
+          "Aja",
+          "aja"
+        ],
+        "extensions": [
+          ".aja"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "aja",
+        "scopeName": "source.aja",
+        "path": "./syntaxes/aja.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "Aja",
+      "properties": {
+        "aja.server.path": {
+          "type": "string",
+          "default": "aja",
+          "description": "The `aja` executable that runs the language server (`aja lsp`). A bare name is looked up on your PATH."
+        }
+      }
+    },
+    "commands": [
+      {
+        "command": "aja.restartServer",
+        "title": "Restart Language Server",
+        "category": "Aja"
+      }
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "aja.restartServer",
+          "when": "aja.active"
+        }
+      ]
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  },
+  "scripts": {
+    "test": "node test/grammar.js",
+    "package": "npx @vscode/vsce package"
+  },
+  "devDependencies": {
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.2.0"
+  }
+}

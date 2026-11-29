@@ -52,6 +52,7 @@ The `aja` tool has a command for each thing you do with a program
 | `aja check main.aja` | Type-checks the program and the modules it imports, and prints the errors. Runs nothing; prints nothing if there are none. |
 | `aja test main.aja [filter]` | Runs the `test` blocks in the program and the modules it imports (see [Tests](#tests)), or only those whose names contain `filter`, on the bytecode interpreter. |
 | `aja repl` | Starts an interactive session on the bytecode interpreter. |
+| `aja lsp` | Starts the language server, for an editor to run (see [Editors](#editors)). |
 | `aja main.aja [args]` | Runs the program on the bytecode interpreter, without compiling it to native code. |
 
 ```bash
@@ -73,6 +74,36 @@ Run the tests:
 ```bash
 cargo test
 ```
+
+### Editors
+
+[`editors/vscode`](editors/vscode) is a VS Code extension with syntax
+highlighting and the language server; its README says how to install it.
+
+`aja lsp` is a language server: an editor starts it and talks to it over
+standard input and output. Point your editor's LSP client at the command
+`aja lsp` for `.aja` files. It gives:
+
+- **Diagnostics as you type**: every error `aja check` would report, with its
+  help and notes, including those in imported modules you haven't opened.
+- **Hover**: the type of the expression or variable under the cursor, a
+  function's signature (`fn add(a: int, b: int) -> int`), or what a type is.
+- **Go to definition and find references**, for variables, functions, types,
+  fields, variants, and methods. Definitions in the standard library and the
+  prelude open as read-only copies.
+- **Completion** of the fields and methods of the value before a `.`; of
+  the `pub` functions and types of an imported module after its name and
+  `::` (`io::` offers `stdout`, `stdin`, ...); of a type's variants and
+  associated functions after `Shape::`; and of module paths and items in an
+  `import` (`import geo::` offers the modules in `geo/`, and
+  `import geo::shapes::{` what `geo::shapes` makes `pub`).
+- **The file's outline**: its functions, tests, types, and methods.
+
+It checks each open file as the program that starts there, using the
+editor's unsaved text for every file it has open. A module in a directory
+below the program's root (`geo/shapes.aja`, importing `geo::util`) is checked
+from the nearest directory where its imports are found. There is no
+formatting yet: that comes with the formatter.
 
 ## The language today
 
@@ -1293,7 +1324,7 @@ structs, enums with data, and exhaustive `match`; generic functions, structs, an
 with `Eq`, `Hash`, and `Ord` bounds; ordering with `<` and `compare` on any `Ord` type; `Option`,
 `Result`, and `Ordering` in the prelude, and `?`; methods and associated functions in `impl` blocks;
 sorting and searching lists;
-modules, with `import` and `pub`; `test` blocks, run by `aja test`; the start of the standard library
+modules, with `import` and `pub`; `test` blocks, run by `aja test`; a language server (`aja lsp`); the start of the standard library
 (`std::channel`, `std::collections`, `std::env`, `std::io`, `std::fs`, `std::http`, `std::net`, `std::task`, `std::testing`, `std::time`); template strings, and methods on strings and
 numbers; static type checking with inference inside function bodies; built-ins (`print`, `clock`, `sleep`,
 `assert`); a REPL; parser, type checker, and VM unit tests.

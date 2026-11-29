@@ -104,7 +104,7 @@ source ─► lexer ─► parser ─► AST ─► type checker ─► typed IR
                                                               └─► Cranelift     (AoT native binary)
 ```
 
-The code is four crates in `crates/`, each depending only on those above
+The code is five crates in `crates/`, each depending only on those above
 it:
 
 | Crate | Directory | Holds |
@@ -112,6 +112,7 @@ it:
 | `aja-diagnostic` | `crates/diagnostic/` | Places in source (spans, files) and how errors about them are shown. |
 | `aja-frontend` | `crates/frontend/` | The lexer, parser, module loader, and type checker, with the prelude and standard library sources. It runs nothing, so a formatter or language server needs only this. |
 | `aja-runtime` | `crates/runtime/` | What a running program needs: values, the heap and collector, native functions, the scheduler. It has none of the compiler, and is what a native program is linked with. |
+| `aja-lsp` | `crates/lsp/` | The language server, on the front end alone: it checks each open file with the editor's unsaved text, and answers from what the checker records about each place (`check::Info`). |
 | `aja` | `crates/aja/` | The backends (the bytecode compiler and VM, and Cranelift code generation) and the `aja` tool. |
 
 - **Type checker.** A new pass between parsing and execution. It infers types
@@ -338,7 +339,15 @@ by a number with a fractional part.
       of methods and fields, and formatting through the formatter. It needs
       the checker to keep the types and definitions it finds by position,
       and to check a file whose imports are already checked without
-      checking them again.
+      checking them again. Started: diagnostics, hover, go to definition
+      and references (into the standard library too), completion after a
+      `.`, after an imported module's or a type's `::`, and in imports, and
+      outlines ✅, from what the checker records by position when
+      asked (`check::Info`), errors or not. A file is checked as the
+      program that starts there, from the nearest directory where its
+      imports are found, until `aja.toml` says where the root is. Not yet:
+      formatting, and checking only what changed (every change checks the
+      whole program, standard library modules included).
 9. **Green threads and structured concurrency** in the VM, first with every
    task on one OS thread (see [the plan](plans/green-threads.md)). A
    library, not syntax: `task::scope(fn(s) { s.spawn(fn() { ... }).join() })`.

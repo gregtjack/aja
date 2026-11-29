@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    ast::{Id, Program, Source, Span},
+    ast::{Definition, Id, Program, Source, Span},
     check,
     diagnostic::{Diagnostic, Files},
     lexer::tokenize_source,
@@ -114,6 +114,116 @@ pub fn check(root: &dyn Root, main: &str) -> (Files, Result<Checked, Vec<Diagnos
     (loaded.files, Ok(checked))
 }
 
+/// What tools that read a program without running it need: its files,
+/// every error in it, and what the type checker found out about each place
+/// in it (see [`check::Info`]).
+pub struct Analysis {
+    pub files: Files,
+    pub errors: Vec<Diagnostic>,
+    /// Empty if a file couldn't be read or parsed, since then there is no
+    /// program to check.
+    pub info: check::Info,
+    /// The `pub` items of each module the file being checked imports whole
+    /// (`import geo::shapes;`), by the name it is used through (`shapes`),
+    /// sorted by name.
+    pub imports: HashMap<Id, Vec<Item>>,
+}
+
+/// A function or type defined at the top level of a module.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    /// Its name as written in its module, `area`.
+    pub name: Id,
+    /// The name it has once resolved, `geo::shapes::area`.
+    pub global: Id,
+    pub kind: ItemKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemKind {
+    Function,
+    Struct,
+    Enum,
+}
+
+/// The `pub` items of each module that `modules[0]`, the file being
+/// checked, imports whole, by the name it is used through.
+fn imported_items(modules: &[Module]) -> HashMap<Id, Vec<Item>> {
+    let Some(main) = modules.first() else {
+        return HashMap::new();
+    };
+    let mut imports = HashMap::new();
+    for import in main.program.imports.iter().filter(|i| i.items.is_none()) {
+        let path: Vec<Id> = import.path.iter().map(|(s, _)| s.clone()).collect();
+        // Only the standard library can use its intrinsics.
+        let native = path.len() == 2 && path[0] == "std" && path[1] == stdlib::NATIVE;
+        let Some(module) = modules.iter().find(|m| m.path == path && !native) else {
+            continue;
+        };
+        let mut items: Vec<Item> = module
+            .program
+            .definitions
+            .iter()
+            .filter_map(|def| {
+                let (name, public, kind) = match def {
+                    Definition::Function { name, public, .. } => {
+                        (name, *public, ItemKind::Function)
+                    }
+                    Definition::Struct { name, public, .. } => (name, *public, ItemKind::Struct),
+                    Definition::Enum { name, public, .. } => (name, *public, ItemKind::Enum),
+                    Definition::Impl { .. } => return None,
+                };
+                public.then(|| Item {
+                    name: name.clone(),
+                    global: format!("{}::{name}", module.name()).into(),
+                    kind,
+                })
+            })
+            .collect();
+        items.sort_by(|a, b| a.name.cmp(&b.name));
+        imports.insert(
+            path.last().expect("an import names a module").clone(),
+            items,
+        );
+    }
+    imports
+}
+
+/// Load, resolve, and type-check the program whose first file is `main`,
+/// as [`check`] does, but find out about each place in it too, and keep
+/// going through type errors. `main` may be in a directory below `root`
+/// (`geo/shapes.aja`), for checking a module of a program on its own.
+pub fn analyze(root: &dyn Root, main: &str) -> Analysis {
+    let (loaded, errors) = load(root, main);
+    if !errors.is_empty() {
+        return Analysis {
+            files: loaded.files,
+            errors,
+            info: check::Info::default(),
+            imports: HashMap::new(),
+        };
+    }
+    let imports = imported_items(&loaded.modules);
+    let library = loaded
+        .modules
+        .iter()
+        .filter(|m| m.is_std())
+        .map(|m| m.source)
+        .collect();
+    let (program, mut errors) = resolve(loaded.modules);
+    let (types, info) = check::check_modules_with_info(&program, library);
+    if let Err(type_errors) = &types {
+        errors.extend(type_errors.iter().map(|e| e.to_diagnostic()));
+    }
+    errors.sort_by_key(Diagnostic::sort_key);
+    Analysis {
+        files: loaded.files,
+        errors,
+        info,
+        imports,
+    }
+}
+
 /// Where a module's text comes from: the file system, or (in tests) a map.
 pub trait Root {
     /// How a file is labelled in messages.
@@ -162,7 +272,12 @@ pub struct Loaded {
 /// parsed, and every import cycle; `files` is returned either way so they
 /// can be shown.
 pub fn load(root: &dyn Root, main: &str) -> (Loaded, Vec<Diagnostic>) {
-    let main_path: Vec<Id> = vec![main.strip_suffix(".aja").unwrap_or(main).into()];
+    let main_path: Vec<Id> = main
+        .strip_suffix(".aja")
+        .unwrap_or(main)
+        .split('/')
+        .map(Id::from)
+        .collect();
     let mut loader = Loader {
         root,
         loaded: Loaded {

@@ -63,6 +63,9 @@ enum Command {
     },
     /// Start an interactive session on the bytecode interpreter
     Repl,
+    /// Start the language server, which an editor runs to talk to over
+    /// standard input and output
+    Lsp,
 }
 
 /// The directory `file` is in, which its imports are found from, and its
@@ -294,6 +297,19 @@ fn main() -> ExitCode {
         Some(Command::Run { file, args }) => return run(&file, &args),
         Some(Command::Check { file }) => return check_only(&file),
         Some(Command::Test { file, filter }) => return test(&file, filter.as_deref()),
+        Some(Command::Lsp) => {
+            return match aja_lsp::run() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    report(
+                        &Diagnostic::new(format!("language server: {error}")),
+                        "",
+                        "",
+                    );
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Some(Command::Repl) => {
             run_repl();
             return ExitCode::SUCCESS;

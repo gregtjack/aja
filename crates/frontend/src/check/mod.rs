@@ -41,11 +41,14 @@ use crate::{
 };
 
 mod data;
+mod info;
 mod methods;
 #[cfg(test)]
 mod tests;
 
 use data::{DeferredBound, EnumInfo, StructInfo};
+pub use info::{Info, Member, MemberKind};
+use info::{Shown, Target};
 use methods::MethodInfo;
 
 /// A type as the checker sees it: like [`Type`], plus inference variables
@@ -338,6 +341,20 @@ pub fn check_modules(
     checker.finish()
 }
 
+/// Type-check a program as [`check_modules`] does, and also find out what
+/// tools show about each place in it, errors or not.
+pub fn check_modules_with_info(
+    program: &Program,
+    std_sources: HashSet<Source>,
+) -> (Result<Types, Vec<TypeError>>, Info) {
+    let mut checker = Checker::new();
+    checker.std_sources = std_sources;
+    checker.record();
+    checker.program(program);
+    let types = checker.finish();
+    (types, checker.take_info())
+}
+
 /// Type-check the prelude itself, for compiling its functions.
 pub fn check_prelude() -> Types {
     let mut checker = Checker::bare();
@@ -378,6 +395,8 @@ struct Binding {
     /// one, say. Only what is plain from the code; a value from a call
     /// could reach one too, which the runtime checks.
     reaches_var: bool,
+    /// Where it is defined, if in the program.
+    def: Option<Span>,
 }
 
 /// A name that a closure uses from outside it, where.
@@ -476,6 +495,9 @@ pub struct Checker {
     open_closures: Vec<(usize, Vec<Capture>)>,
     /// The names each closure checked uses from outside it, by its span.
     captures: HashMap<SpanKey, Vec<Capture>>,
+    /// What tools are told about each place in the program, when they ask
+    /// for it.
+    recorder: Option<Box<info::Recorder>>,
 }
 
 impl Checker {
@@ -523,6 +545,7 @@ impl Checker {
             closure_hint: None,
             open_closures: Vec::new(),
             captures: HashMap::new(),
+            recorder: None,
         };
         for builtin in BUILTINS {
             let binding = match &builtin.params {
@@ -531,6 +554,7 @@ impl Checker {
                     kind: BindingKind::Variadic,
                     generics: Vec::new(),
                     reaches_var: false,
+                    def: None,
                 },
                 Params::Fixed(params) => {
                     let names = params.iter().map(|(n, _)| Id::from(*n)).collect();
@@ -542,6 +566,7 @@ impl Checker {
                         kind: BindingKind::Function,
                         generics: Vec::new(),
                         reaches_var: false,
+                        def: None,
                     }
                 }
             };
@@ -631,6 +656,15 @@ impl Checker {
             let sig = Ty::Fn(param_tys.clone(), Box::new(ret.clone()));
             self.require_used(type_params, &[&sig], &format!("function '{name}'"));
             sigs.push((param_tys.clone(), ret.clone(), generics.clone()));
+            self.show_at(
+                *name_span,
+                Shown::Value {
+                    name: Some(name.clone()),
+                    ty: sig.clone(),
+                    params: Some(params.iter().map(|p| p.name.clone()).collect()),
+                },
+            );
+            self.use_at(*name_span, Target::At(*name_span));
 
             match self.scopes[0].get(name) {
                 Some(_) if self.user_fns.contains(name) => {
@@ -656,6 +690,7 @@ impl Checker {
                             kind: BindingKind::Function,
                             generics,
                             reaches_var: false,
+                            def: Some(*name_span),
                         },
                     );
                     self.param_names.insert(
@@ -737,7 +772,7 @@ impl Checker {
     ) {
         self.scopes.push(HashMap::new());
         for (p, t) in params.iter().zip(param_tys) {
-            self.define(p.name.clone(), t.clone(), BindingKind::Param);
+            self.define(p.name.clone(), t.clone(), BindingKind::Param, Some(p.span));
         }
         let fallback = ctx.span;
         self.fns.push(ctx);
@@ -892,7 +927,7 @@ impl Checker {
                         Some(annotation) => self.from_ast(annotation),
                         None => self.fresh(Class::ANY),
                     };
-                    self.define(var.name.clone(), t.clone(), kind);
+                    self.define(var.name.clone(), t.clone(), kind, Some(var.span));
                     t
                 });
                 let found = match &placeholder {
@@ -930,7 +965,7 @@ impl Checker {
                         found
                     }
                 };
-                self.define(var.name.clone(), ty, kind);
+                self.define(var.name.clone(), ty, kind, Some(var.span));
                 if self.reaches_var(value).is_some() {
                     if let Some(b) = self.scopes.last_mut().unwrap().get_mut(&var.name) {
                         b.reaches_var = true;
@@ -983,7 +1018,7 @@ impl Checker {
                 self.scopes.push(HashMap::new());
                 match &pattern.kind {
                     PatternKind::Binding(var) => {
-                        self.define(var.name.clone(), item, BindingKind::Loop)
+                        self.define(var.name.clone(), item, BindingKind::Loop, Some(var.span))
                     }
                     _ => self.irrefutable(pattern, &item, "for"),
                 }
@@ -1103,6 +1138,29 @@ impl Checker {
     }
 
     fn expr(&mut self, expr: &Expr) -> Ty {
+        let t = self.expr_kind(expr);
+        if self.recorder.is_some() {
+            let (name, params) = match &expr.kind {
+                Expression::Var(name) => {
+                    let binding = self.lookup(name);
+                    let def = binding.and_then(|b| b.def);
+                    let params = binding
+                        .filter(|b| b.kind == BindingKind::Function)
+                        .and_then(|_| self.param_names.get(name).cloned());
+                    if let Some(def) = def {
+                        self.use_at(expr.span, Target::At(def));
+                    }
+                    (Some(name.clone()), params)
+                }
+                _ => (None, None),
+            };
+            let ty = t.clone();
+            self.show_at(expr.span, Shown::Value { name, ty, params });
+        }
+        t
+    }
+
+    fn expr_kind(&mut self, expr: &Expr) -> Ty {
         let span = expr.span;
         match &expr.kind {
             Expression::Int(_) => Ty::Int,
@@ -1321,10 +1379,13 @@ impl Checker {
                 }
                 Ty::Str
             }
-            Expression::Path(type_name, name) => match self.associated(type_name, name, span) {
-                Some(t) => t,
-                None => self.variant_value(type_name, name, span),
-            },
+            Expression::Path(type_name, name) => {
+                self.path_at(span, type_name);
+                match self.associated(type_name, name, span) {
+                    Some(t) => t,
+                    None => self.variant_value(type_name, name, span),
+                }
+            }
             Expression::StructLit {
                 name,
                 name_span,
@@ -1558,6 +1619,7 @@ impl Checker {
 
     fn call(&mut self, callee: &Expr, args: &[Expr], span: Span) -> Ty {
         if let Expression::Path(enum_name, variant) = &callee.kind {
+            self.path_at(callee.span, enum_name);
             // `Point::origin()` calls a function; anything else is a variant.
             if self.method(enum_name, variant).is_none() {
                 return self.construct_variant(enum_name, variant, args, callee.span, span);
@@ -1692,7 +1754,18 @@ impl Checker {
 
     // ---- Scopes ------------------------------------------------------------
 
-    fn define(&mut self, name: Id, ty: Ty, kind: BindingKind) {
+    /// Bring `name` into the innermost scope, defined at `def`.
+    fn define(&mut self, name: Id, ty: Ty, kind: BindingKind, def: Option<Span>) {
+        if let Some(def) = def {
+            self.show_at(
+                def,
+                Shown::Value {
+                    name: Some(name.clone()),
+                    ty: ty.clone(),
+                    params: None,
+                },
+            );
+        }
         self.scopes.last_mut().unwrap().insert(
             name,
             Binding {
@@ -1700,6 +1773,7 @@ impl Checker {
                 kind,
                 generics: Vec::new(),
                 reaches_var: false,
+                def,
             },
         );
     }

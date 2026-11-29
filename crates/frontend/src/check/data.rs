@@ -20,7 +20,10 @@ use std::collections::{HashMap, HashSet};
 
 use ecow::EcoString;
 
-use super::{key, plural, BindingKind, Checker, Class, Generic, Ty, TypeError};
+use super::{
+    info::{DefKey, Shown, Target},
+    key, plural, BindingKind, Checker, Class, Generic, Ty, TypeError,
+};
 use crate::{
     ast::{
         types::Type, Arm, Definition, Expr, FieldInit, Id, Pattern, PatternKind, Program, Source,
@@ -201,6 +204,8 @@ impl Checker {
                 );
                 continue;
             }
+            self.def_at(DefKey::Type(name.clone()), span);
+            self.show_at(span, Shown::Type(name.clone()));
             // The parameters are checked below, once every type name is
             // known; their number and bounds are needed now, to check uses
             // of the type.
@@ -265,6 +270,15 @@ impl Checker {
                         if !f.public {
                             private.insert(f.name.clone());
                         }
+                        self.def_at(DefKey::Field(name.clone(), f.name.clone()), f.span);
+                        self.show_at(
+                            f.span,
+                            Shown::Value {
+                                name: Some(f.name.clone()),
+                                ty: t.clone(),
+                                params: None,
+                            },
+                        );
                         tys.push((f.name.clone(), t));
                     }
                     // A native struct's parameters are used by its native
@@ -292,6 +306,7 @@ impl Checker {
                             ));
                             continue;
                         }
+                        self.def_at(DefKey::Variant(name.clone(), v.name.clone()), v.span);
                         vs.push((v.name.clone(), tys));
                     }
                     let used: Vec<&Ty> = vs.iter().flat_map(|(_, ts)| ts).collect();
@@ -489,6 +504,8 @@ impl Checker {
             _ => None,
         };
         if let Some(params) = params {
+            self.use_at(span, Target::Key(DefKey::Type(name.clone())));
+            self.show_at(span, Shown::Type(name.clone()));
             let args: Vec<Ty> = args.iter().map(|a| self.from_ast(a)).collect();
             if args.len() == params.len() {
                 for (i, (a, g)) in args.iter().zip(&params).enumerate() {
@@ -634,6 +651,7 @@ impl Checker {
     /// `obj.name`
     pub fn field(&mut self, obj: &Expr, name: &Id, name_span: Span, span: Span) -> Ty {
         let t = self.expr(obj);
+        self.access_at(name_span, &t);
         self.field_on(&t, obj.span, name, name_span, span)
     }
 
@@ -673,6 +691,18 @@ impl Checker {
                             .collect();
                         let t = Self::subst(&info.fields[i].1, &map);
                         self.fields.insert(key(span), i as u16);
+                        self.use_at(
+                            name_span,
+                            Target::Key(DefKey::Field(n.clone(), name.clone())),
+                        );
+                        self.show_at(
+                            name_span,
+                            Shown::Value {
+                                name: Some(name.clone()),
+                                ty: t.clone(),
+                                params: None,
+                            },
+                        );
                         if !visible {
                             self.private_field(&n, name, name_span);
                         }
@@ -688,6 +718,15 @@ impl Checker {
             Ty::Tuple(items) => match name.parse::<usize>() {
                 Ok(i) if i < items.len() && name.as_str() == i.to_string() => {
                     self.fields.insert(key(span), i as u16);
+                    let ty = items[i].clone();
+                    self.show_at(
+                        name_span,
+                        Shown::Value {
+                            name: Some(name.clone()),
+                            ty,
+                            params: None,
+                        },
+                    );
                     items[i].clone()
                 }
                 _ => {
@@ -830,10 +869,18 @@ impl Checker {
                 .note(format!("its private fields: {}", join_and(&private))),
             );
         }
+        self.use_at(name_span, Target::Key(DefKey::Type(name.clone())));
+        self.show_at(name_span, Shown::Type(name.clone()));
         let (args, map) = self.fresh_args(&info.params);
         let mut seen = HashSet::new();
         for f in fields {
             let found = self.expr(&f.value);
+            if info.fields.iter().any(|(n, _)| *n == f.name) {
+                self.use_at(
+                    f.span,
+                    Target::Key(DefKey::Field(name.clone(), f.name.clone())),
+                );
+            }
             match info.fields.iter().position(|(n, _)| *n == f.name) {
                 None => {
                     let help = self.field_help(name);
@@ -936,6 +983,8 @@ impl Checker {
         match info.variants.iter().position(|(v, _)| v == variant) {
             Some(i) => {
                 let (params, tys) = (info.params.clone(), info.variants[i].1.clone());
+                let def = DefKey::Variant(enum_name.clone(), variant.clone());
+                self.use_at(span, Target::Key(def));
                 let (args, map) = self.fresh_args(&params);
                 let tys = tys.iter().map(|t| Self::subst(t, &map)).collect();
                 Some((i, tys, Ty::Named(enum_name.clone(), args)))
@@ -1112,7 +1161,12 @@ impl Checker {
                         p.span,
                     ));
                 }
-                self.define(var.name.clone(), expected.clone(), BindingKind::Pattern);
+                self.define(
+                    var.name.clone(),
+                    expected.clone(),
+                    BindingKind::Pattern,
+                    Some(var.span),
+                );
                 Pat::Wild
             }
             PatternKind::Int(i) => {
@@ -1138,6 +1192,7 @@ impl Checker {
                 fields,
                 parens,
             } => {
+                self.path_at(p.span, enum_name);
                 let Some((index, tys, this)) = self.lookup_variant(enum_name, variant, p.span)
                 else {
                     self.bind_unchecked(fields.iter(), names);
@@ -1214,6 +1269,8 @@ impl Checker {
                     self.bind_unchecked(fields.iter().map(|(_, _, f)| f), names);
                     return Pat::Wild;
                 }
+                self.use_at(*name_span, Target::Key(DefKey::Type(name.clone())));
+                self.show_at(*name_span, Shown::Type(name.clone()));
                 let (args, map) = self.fresh_args(&info.params);
                 self.pattern_type(&Ty::Named(name.clone(), args), expected, p.span);
                 let mut subs = vec![Pat::Wild; info.fields.len()];
@@ -1226,6 +1283,8 @@ impl Checker {
                             self.bind_unchecked(std::iter::once(sub), names);
                         }
                         Some(i) => {
+                            let def = DefKey::Field(name.clone(), field.clone());
+                            self.use_at(*span, Target::Key(def));
                             if !info.field_visible(field, *span, &self.std_sources) {
                                 self.private_field(name, field, *span);
                             }
@@ -1302,6 +1361,10 @@ impl Checker {
         bound.sort();
         let binding_ty = |c: &Self, n: &Id| c.scopes.last().unwrap()[n].ty.clone();
         let first_tys: Vec<Ty> = bound.iter().map(|n| binding_ty(self, n)).collect();
+        let first_defs: Vec<Option<Span>> = bound
+            .iter()
+            .map(|n| self.scopes.last().unwrap()[n].def)
+            .collect();
         for alt in &alternatives[1..] {
             let mut alt_names = outer.clone();
             pats.push(self.pattern(alt, expected, &mut alt_names));
@@ -1328,7 +1391,7 @@ impl Checker {
                     .help(HELP),
                 );
             }
-            for (n, t) in bound.iter().zip(&first_tys) {
+            for ((n, t), def) in bound.iter().zip(&first_tys).zip(&first_defs) {
                 if alt_bound.contains(n) {
                     let found = binding_ty(self, n);
                     self.expect(t, &found, alt.span, |e, f| {
@@ -1337,7 +1400,7 @@ impl Checker {
                 }
                 // Put back the first alternative's binding, which this one
                 // replaced.
-                self.define(n.clone(), t.clone(), BindingKind::Pattern);
+                self.define(n.clone(), t.clone(), BindingKind::Pattern, *def);
             }
         }
         *names = first_names;

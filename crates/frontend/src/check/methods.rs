@@ -16,7 +16,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use super::{key, plural, Checker, Class, FnContext, Generic, Ty, TypeError};
+use super::{
+    info::{DefKey, Shown, Target},
+    key, plural, Checker, Class, FnContext, Generic, Ty, TypeError,
+};
 use crate::{
     ast::{types::Type, Definition, Expr, Id, Method, Program, Source, Span},
     diagnostic::closest_match,
@@ -322,6 +325,18 @@ impl Checker {
             public: m.public,
             source: m.name_span.start.source,
         };
+        self.def_at(
+            DefKey::Method(type_name.clone(), m.name.clone()),
+            m.name_span,
+        );
+        self.show_at(
+            m.name_span,
+            Shown::Value {
+                name: Some(m.name.clone()),
+                ty: info.ty.clone(),
+                params: Some(info.param_names.clone()),
+            },
+        );
         self.methods
             .entry(type_name.clone())
             .or_default()
@@ -355,6 +370,20 @@ impl Checker {
         }
     }
 
+    /// Record that `type_name`'s function `name`, `info`, is used at `span`.
+    fn method_used(&mut self, type_name: &Id, name: &Id, info: &MethodInfo, span: Span) {
+        let def = DefKey::Method(type_name.clone(), name.clone());
+        self.use_at(span, Target::Key(def));
+        self.show_at(
+            span,
+            Shown::Value {
+                name: Some(name.clone()),
+                ty: info.ty.clone(),
+                params: Some(info.param_names.clone()),
+            },
+        );
+    }
+
     pub fn method(&self, type_name: &Id, name: &Id) -> Option<&MethodInfo> {
         self.methods.get(type_name)?.get(name)
     }
@@ -384,9 +413,11 @@ impl Checker {
         span: Span,
     ) -> Result<Ty, Ty> {
         let t = self.expr(obj);
+        self.access_at(name_span, &t);
         match self.resolve(&t) {
             Ty::Named(n, targs) => {
                 if let Some(info) = self.method(&n, name).cloned() {
+                    self.method_used(&n, name, &info, name_span);
                     return Ok(self.call_method(&n, name, info, &targs, callee, args, span));
                 }
                 if name == "compare" {
@@ -673,6 +704,7 @@ impl Checker {
         if !info.visible(span, &self.std_sources) {
             self.private_method(type_name, name, &info, span);
         }
+        self.method_used(type_name, name, &info, span);
         self.functions.insert(key(span), info.global.clone());
         Some(self.instantiate(&info.generics, &info.ty))
     }
