@@ -139,11 +139,13 @@ println("{name} is {age + 1} next year");   // Ada is 37 next year
 println("a literal \{brace}");               // a literal {brace}
 ```
 
-- **What can go in a template:** a `str`, `int`, `float`, or `bool`, or a
-  value of any type with a method `to_str(self) -> str`, which the template
-  calls. Lists, functions, and values of a type parameter can't, since there
-  is no single right way to show them; call a method that makes the string
-  you want. Once there is a `Show` trait, `to_str` becomes it.
+- **What can go in a template:** a value of any type that implements the
+  prelude's trait `Show` (see [Traits](#traits)), whose `to_str` the
+  template calls. `str`, `int`, `float`, `bool`, and `time::Duration` do,
+  and so can a type of your own: `impl Show for Point { fn to_str(self) ->
+  str { "({self.x}, {self.y})" } }`. Lists, functions, and values of a type
+  parameter can't yet; call a method that makes the string you want. (A
+  list could show itself if its items can, which needs traits as bounds.)
 - Any expression works, including calls and other strings:
   `"{user.name.to_upper()} has {xs.len()} items"`.
 - `\{` and `\}` write braces. A `}` with no `{` before it is just text.
@@ -285,8 +287,9 @@ fn map<T, U>(xs: List<T>, f: (T) -> U) -> List<U> {
   it is.
 - **Bounds** ask more of a type parameter: `fn contains<T: Eq>(xs: List<T>,
   x: T) -> bool` can use `==` on its `T`s, and only gets called with types
-  that support it. There are three traits, built in, and a type has them by
-  its shape; programs can't define traits or implement them yet:
+  that support it. Three traits are built in, and a type has them by its
+  shape; they can't be implemented by hand, and the traits a program
+  defines (see [Traits](#traits)) can't be bounds yet:
 
   | Trait  | Types that have it | Gives |
   |--------|--------------------|-------|
@@ -417,9 +420,10 @@ println(squares.filter(fn(n) { n % 2 == 0 }).fold(0, fn(a, b) { a + b }));
 ```
 
 - **`for x in values { ... }`** runs its body once for each value. `values`
-  is an **`Iter<T>`**, from the prelude, or a value whose type has a method
-  `iter(self) -> Iter<T>`, which the loop calls: that is how a type of your
-  own (or `Option`) can be looped over. `x` is immutable, and a new
+  is an **`Iter<T>`**, from the prelude, or a value whose type implements
+  the prelude's trait **`IntoIter<T>`**, whose `iter(self) -> Iter<T>` the
+  loop calls: that is how lists, maps, sets, `Option`, channels, and types
+  of your own are looped over. `x` is immutable, and a new
   variable for each value, so closures made in the loop each keep their own.
 - **`a..b`** is the `Iter<int>` from `a` up to, but not including, `b`
   (`Iter::range(a, b)`). `b` is evaluated once. A `for` loop over a range
@@ -435,11 +439,9 @@ println(squares.filter(fn(n) { n % 2 == 0 }).fold(0, fn(a, b) { a + b }));
 - In the head of a `for`, as of an `if` or `while`, a struct literal needs
   parentheses: `for p in (Path { ... }) { ... }`.
 
-The only traits are the built-in `Eq`, `Hash`, and `Ord` (see
-[Generics](#generics)), so `Iter<T>` is a struct rather than a trait, and
-"has a method `iter`" is checked by name. When programs can define traits,
-the loop can take any type that implements an iterator trait, and these
-programs keep working.
+`Iter<T>` is a struct around a closure rather than a trait: values are
+immutable, so an iterator's state lives in the `var`s its closure captures.
+`IntoIter<T>` is how a type says it can be turned into one.
 
 ### `defer`
 
@@ -518,6 +520,48 @@ v.dot(v)
 - A method compiles to an ordinary function named like `Vec2::plus`, with
   `self` as its first argument, so tail calls and error traces work the
   same way.
+- In an impl, **`Self`** names the impl's type: `fn new(x: float, y: float)
+  -> Self`.
+
+### Traits
+
+A trait lists methods that a type can have. `impl Trait for Type` gives
+them, and they are then the type's methods, called with `.` (see
+[`examples/traits.aja`](examples/traits.aja)):
+
+```rust
+trait Shape {
+    fn area(self) -> float;
+    fn scaled(self, k: float) -> Self;
+}
+
+impl Shape for Circle {
+    fn area(self) -> float { 3.14159 * self.r * self.r }
+    fn scaled(self, k: float) -> Self { Circle { r: self.r * k } }
+}
+```
+
+- **`Self`** in a trait is the type that implements it. A method's
+  signature in an impl must be the trait's, with `Self` and the trait's
+  type parameters replaced; the error for one that isn't shows what to
+  write.
+- **A trait can require others**, `trait Labelled: Shape { ... }`, and
+  **take type parameters**, `trait Into<T>`, which each impl gives:
+  `impl Into<float> for int`. A type has at most one impl of a trait,
+  whatever its arguments.
+- **An impl lives with the trait or with the type**: in the module that
+  defines one of them, so there are two places to look for it. The module
+  that defines a trait can implement it for any type, built-in ones too.
+- **A type has one method of each name**, whether its own or from a trait.
+  Its methods from a trait are public when the trait is `pub`, so they
+  aren't marked `pub` themselves.
+- **Two traits are in the prelude**: `Show`, for template strings (see
+  [Strings](#strings)), and `IntoIter<T>`, for `for` loops (see
+  [Loops and iterators](#loops-and-iterators)).
+- **Not yet** (see [the plan](plans/traits.md)): traits as bounds
+  (`fn f<T: Show>`), and default methods, with a body in the trait. `Eq`,
+  `Hash`, and `Ord` can't be implemented by hand, so `==` and `<` never run
+  code you can't see. There are no trait objects: a trait isn't a type.
 
 ### Modules
 

@@ -112,10 +112,12 @@ impl Duration {
     pub fn abs(self) -> Duration {
         Duration { nanos: self.nanos.abs() }
     }
+}
 
+impl Show for Duration {
     // In the largest unit it has at least one of, with up to three decimal
     // places: `1.5s`, `250ms`, `12.345µs`, `800ns`, `-2s`, or `0s`.
-    pub fn to_str(self) -> str {
+    fn to_str(self) -> str {
         let n = self.nanos;
         if n == 0 {
             "0s"

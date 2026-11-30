@@ -51,7 +51,9 @@ pub fn definitions() -> Vec<Definition> {
 }
 
 /// The types the prelude defines.
-pub const TYPES: &[&str] = &["Option", "Result", "Ordering", "Iter", "List"];
+pub const TYPES: &[&str] = &[
+    "Option", "Result", "Ordering", "Iter", "List", "Show", "IntoIter",
+];
 
 /// Whether `name` is a type the prelude defines.
 pub fn is_prelude_type(name: &str) -> bool {

@@ -1260,13 +1260,16 @@ fn impl_errors() {
 // ---- Loops and iterators ---------------------------------------------------------
 
 #[test]
-fn for_loops_take_iters_and_values_with_iter_methods() {
+fn for_loops_take_iters_and_values_that_implement_into_iter() {
     ok("fn main() { for i in 0..3 { let x: int = i; } }");
     ok("fn main() { for s in Iter::once(\"a\") { let x: str = s; } }");
     ok("fn main() { for x in Some(1.5) { let y: float = x; } }");
     ok("struct Bag { n: int }
-        impl Bag { fn iter(self) -> Iter<int> { 0..self.n } }
+        impl IntoIter<int> for Bag { fn iter(self) -> Iter<int> { 0..self.n } }
         fn main() { for x in (Bag { n: 2 }) { let y: int = x; } }");
+    ok("enum Pair<T> { Two(T, T) }
+        impl<T> IntoIter<T> for Pair<T> { fn iter(self) -> Iter<T> { match self { Pair::Two(a, b) => [a, b].iter() } } }
+        fn main() { for x in Pair::Two(\"a\", \"b\") { let y: str = x; } }");
     ok(
         "fn evens(xs: Iter<int>) -> Iter<int> { xs.filter(fn(x) { x % 2 == 0 }) }
         fn main() -> int { evens(0..10).map(fn(x) { x * 3 }).fold(0, fn(a, b) { a + b }) }",
@@ -1286,15 +1289,18 @@ fn things_that_cant_be_looped_over() {
     );
     assert_eq!(
         error("struct P { x: int } fn main() { for c in (P { x: 1 }) { } }").0,
-        "'P' can't be looped over"
+        "'P' can't be looped over, since it doesn't implement IntoIter"
+    );
+    // A method named `iter` isn't enough: a loop calls it through the trait.
+    let src = "struct P { x: int } impl P { fn iter(self) -> Iter<int> { 0..self.x } }
+               fn main() { for c in (P { x: 1 }) { } }";
+    assert_eq!(
+        error(src).0,
+        "'P' can't be looped over, since it doesn't implement IntoIter"
     );
     assert_eq!(
-        error(
-            "struct P { x: int } impl P { fn iter(self) -> int { 1 } }
-               fn main() { for c in (P { x: 1 }) { } }"
-        )
-        .0,
-        "'P' can't be looped over"
+        help(src),
+        "move its method `iter` into `impl IntoIter<...> for P { ... }`"
     );
     assert!(help("fn main() { for c in 5 { } }").contains("a range `0..n`"));
     assert_eq!(
@@ -1431,26 +1437,42 @@ fn built_in_types_have_methods() {
 }
 
 #[test]
-fn template_strings_take_values_with_to_str() {
+fn template_strings_take_values_that_implement_show() {
     ok("struct P { x: int }
-        impl P { fn to_str(self) -> str { \"P({self.x})\" } }
-        fn main() -> str { \"{1} {2.5} {true} {\"s\"} {P { x: 1 }} {[1].len()}\" }");
+        impl Show for P { fn to_str(self) -> str { \"P({self.x})\" } }
+        fn main() -> str { \"{1} {2.5} {true} {\"s\"} {P { x: 1 }} {[1].len()} {P { x: 2 }.to_str()}\" }");
     let (msg, text) = error("fn main() { let xs = [1]; let s = \"{xs}\"; }");
     assert_eq!(
         (msg.as_str(), text.as_str()),
-        ("'List' can't be put in a template string", "xs")
+        (
+            "'List' can't be put in a template string, since it doesn't implement Show",
+            "xs"
+        )
     );
     assert_eq!(
         error("fn f<T>(x: T) -> str { \"{x}\" } fn main() {}").0,
         "T can't be put in a template string"
     );
+    // A method named `to_str` isn't enough: a template calls it through
+    // the trait.
+    let src = "struct P { x: int } impl P { fn to_str(self) -> str { \"p\" } }
+               fn main() { let s = \"{P { x: 1 }}\"; }";
     assert_eq!(
-        error(
-            "struct P { x: int } impl P { fn to_str(self) -> int { 1 } }
-               fn main() { let s = \"{P { x: 1 }}\"; }"
-        )
-        .0,
-        "'P' can't be put in a template string"
+        error(src).0,
+        "'P' can't be put in a template string, since it doesn't implement Show"
+    );
+    assert_eq!(
+        help(src),
+        "move its method `to_str` into `impl Show for P { ... }`"
+    );
+    assert_eq!(
+        help("struct P { x: int } fn main() { let s = \"{P { x: 1 }}\"; }"),
+        "write `impl Show for P { fn to_str(self) -> str { ... } }`"
+    );
+    // The prelude's traits can't be redefined.
+    assert_eq!(
+        error("trait Show { } fn main() {}").0,
+        "'Show' is defined in the prelude, so it can't be redefined"
     );
     assert_eq!(
         error("fn main() { let s = \"{main}\"; }").0,
@@ -1720,10 +1742,10 @@ fn impls_repeat_their_types_bounds() {
 
 #[test]
 fn bounds_name_traits() {
-    let (msg, text) = error("fn f<T: Show>(x: T) -> T { x } fn main() {}");
+    let (msg, text) = error("fn f<T: Display>(x: T) -> T { x } fn main() {}");
     assert_eq!(
         (msg.as_str(), text.as_str()),
-        ("cannot find trait 'Show'", "Show")
+        ("cannot find trait 'Display'", "Display")
     );
     assert_eq!(
         help("fn f<T: Ordd>(x: T) -> T { x } fn main() {}"),

@@ -206,11 +206,16 @@ Each step is a commit with tests, and the language works after each one.
    `examples/strings.aja`. Remove the lookup of `to_str` by name, and add
    the migration diagnostic. Lists, options, and collections can now go in
    templates; update the README's "Strings" section.
+   Done ahead of step 2, for known types: the trait, the six impls, the
+   templates, and the migration diagnostic. Still to do once traits can be
+   bounds: `T: Show` in templates, and impls for `List<T>`, `Option<T>`,
+   `Result<T, E>`, tuples, and the collections, which need `T: Show`.
 4. **`IntoIter`.** Add the prelude trait, and make `for` loops take it.
    Move the eight `iter` methods (prelude, `std::channel`,
    `std::collections`, `examples/iterators.aja`) into impls, and remove
    the lookup of `iter` by name. Generic code can now loop over a `T:
    IntoIter<U>`.
+   Done ahead of step 2, except looping over a `T: IntoIter<U>`.
 5. **The LSP and the editor grammar.** Hover, definitions, references, and
    completion for traits. Add `trait` and `Self` to
    `editors/vscode/syntaxes/aja.tmLanguage.json` and its tests.

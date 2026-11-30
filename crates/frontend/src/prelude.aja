@@ -1,5 +1,6 @@
 // The prelude: definitions every Aja program can use without importing them:
-// `Option`, `Result`, `Ordering`, `Iter`, and `List`.
+// `Option`, `Result`, `Ordering`, `Iter`, and `List`, and the traits `Show`
+// and `IntoIter`.
 // Their variants are in scope by themselves, so `Some(1)` means
 // `Option::Some(1)`, and `Some`, `None`, `Ok`, and `Err` can't be used as
 // other names.
@@ -59,15 +60,6 @@ impl<T> Option<T> {
         match self {
             Some(x) => Some(x),
             None => other,
-        }
-    }
-
-    // The value, if there is one, as an `Iter`, so `for x in opt { ... }`
-    // runs once or not at all.
-    pub fn iter(self) -> Iter<T> {
-        match self {
-            Some(x) => Iter::once(x),
-            None => Iter::empty(),
         }
     }
 
@@ -198,6 +190,29 @@ impl Ordering {
 struct Iter<T> {
     // Gives the next value, or `None` when there are no more.
     step: () -> Option<T>,
+}
+
+// A type whose values a template string can hold: `"{x}"` puts
+// `x.to_str()` in its place.
+pub trait Show {
+    fn to_str(self) -> str;
+}
+
+// A type a `for` loop can go over: `for x in v { ... }` loops over
+// `v.iter()`. An `Iter` can be looped over as it is.
+pub trait IntoIter<T> {
+    fn iter(self) -> Iter<T>;
+}
+
+impl<T> IntoIter<T> for Option<T> {
+    // The value, if there is one, so `for x in opt { ... }` runs once or not
+    // at all.
+    fn iter(self) -> Iter<T> {
+        match self {
+            Some(x) => Iter::once(x),
+            None => Iter::empty(),
+        }
+    }
 }
 
 impl<T> Iter<T> {
@@ -424,19 +439,6 @@ impl<T> List<T> {
         self.get(self.len() - 1)
     }
 
-    // The values in order, for a `for` loop: `for x in xs { ... }`.
-    pub fn iter(self) -> Iter<T> {
-        var i = 0;
-        Iter::new(fn() -> Option<T> {
-            if i < self.len() {
-                i = i + 1;
-                Some(self[i - 1])
-            } else {
-                None
-            }
-        })
-    }
-
     // `f` applied to each value.
     pub fn map<U>(self, f: (T) -> U) -> List<U> {
         var out = [];
@@ -543,6 +545,21 @@ impl<T> List<T> {
             width = width * 2;
         }
         xs
+    }
+}
+
+impl<T> IntoIter<T> for List<T> {
+    // The values in order: `for x in xs { ... }`.
+    fn iter(self) -> Iter<T> {
+        var i = 0;
+        Iter::new(fn() -> Option<T> {
+            if i < self.len() {
+                i = i + 1;
+                Some(self[i - 1])
+            } else {
+                None
+            }
+        })
     }
 }
 
@@ -689,11 +706,6 @@ impl str {
         self == ""
     }
 
-    // Itself, so a string can be used wherever a `to_str` method is wanted.
-    pub fn to_str(self) -> str {
-        self
-    }
-
     // ---- Searching ----
 
     pub native fn contains(self, part: str) -> bool;
@@ -788,9 +800,6 @@ impl str {
 }
 
 impl int {
-    // It in decimal, as `println` shows it: `-42`.
-    pub native fn to_str(self) -> str;
-
     // The character with this Unicode code point, as a string, or `None`
     // if there is none: `233.to_char()` is `Some("é")`.
     pub fn to_char(self) -> Option<str> {
@@ -842,9 +851,6 @@ impl int {
 }
 
 impl float {
-    // It as `println` shows it: `2.5`, `1.0`, `inf`, or `NaN`.
-    pub native fn to_str(self) -> str;
-
     // It without its fractional part, rounded towards zero: `-2.7` gives
     // `-2`. Stops the program if it is NaN or too large for an int.
     pub native fn to_int(self) -> int;
@@ -885,9 +891,26 @@ impl float {
     }
 }
 
-impl bool {
+impl Show for str {
+    // Itself.
+    fn to_str(self) -> str {
+        self
+    }
+}
+
+impl Show for int {
+    // It in decimal, as `println` shows it: `-42`.
+    native fn to_str(self) -> str;
+}
+
+impl Show for float {
+    // It as `println` shows it: `2.5`, `1.0`, `inf`, or `NaN`.
+    native fn to_str(self) -> str;
+}
+
+impl Show for bool {
     // "true" or "false".
-    pub fn to_str(self) -> str {
+    fn to_str(self) -> str {
         if self {
             "true"
         } else {

@@ -1,6 +1,6 @@
 // `for` loops, ranges, and the prelude's `Iter`.
 
-// A type can be looped over by giving it a method `iter(self) -> Iter<T>`.
+// A type can be looped over by implementing the prelude's trait `IntoIter`.
 enum Tree {
     Leaf,
     Node(Tree, int, Tree),
@@ -14,7 +14,9 @@ impl Tree {
             Tree::Node(l, v, r) => Tree::Node(l, v, r.insert(x)),
         }
     }
+}
 
+impl IntoIter<int> for Tree {
     // The values in order: the left subtree's, this node's, then the right
     // subtree's.
     fn iter(self) -> Iter<int> {

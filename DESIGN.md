@@ -242,13 +242,14 @@ Before most of this can be written, the language needs:
 1. **Generics** ✅, for `Option<T>`, `Result<T, E>`, `List<T>` ✅, and `Map<K, V>`.
 2. **Methods** ✅ (`impl` blocks), so that `s.trim().split(",")` reads left to
    right and editors and agents can discover an API by typing `.`.
-3. **A few traits**: `Eq` ✅, `Hash` ✅, `Ord` ✅, and `Show`, which map keys,
-   sorting, and printing need. For now they are built in, usable as bounds
-   (`fn f<K: Hash>`), and a type has them by its shape (see
-   [the collections plan](plans/collections.md)).
-4. **A `for` loop** ✅ over an `Iter` (for now a prelude struct wrapping a
-   "next value" function, until programs can define traits; see the open
-   question).
+3. **A few traits**: `Eq` ✅, `Hash` ✅, `Ord` ✅, and `Show` ✅, which map keys,
+   sorting, and printing need. The first three are built in, usable as
+   bounds (`fn f<K: Hash>`), and a type has them by its shape (see
+   [the collections plan](plans/collections.md)). `Show` is a prelude trait
+   that templates use (see [the traits plan](plans/traits.md)).
+4. **A `for` loop** ✅ over an `Iter`, a prelude struct wrapping a "next
+   value" function, or a value whose type implements the prelude trait
+   `IntoIter<T>` ✅.
 
 `int` is 64-bit, so lengths, file sizes, and millisecond timestamps all fit
 in it, and library signatures use `int` for them. `float` is 64-bit too
@@ -280,8 +281,8 @@ by a number with a fractional part.
    doubled. String literals are allocated once and kept as roots; strings
    built at runtime (with `+`) are collected. Nothing is reference-counted.
 5. **Language features for libraries.** Generics ✅, methods ✅, the core traits
-   (as bounds ✅), user-defined traits and `Show` (see
-   [the plan](plans/traits.md)),
+   (as bounds ✅), user-defined traits (on known types ✅; as bounds still to
+   come) with `Show` and `IntoIter` ✅ (see [the plan](plans/traits.md)),
    and `for` loops ✅ with `break` and `continue` (see
    [The standard library](#the-standard-library)).
 6. **Modules and packages.** `import` ✅, `pub` ✅ (on functions, types,
@@ -388,18 +389,16 @@ by a number with a fractional part.
   are immutable, so there is no `xs[i] = v`.
 - **String interpolation** (decided). Every string literal can hold
   expressions, `"x = {x}"`, with `\{` for a literal brace. A value in one
-  must be a `str`, `int`, `float`, or `bool`, or have a method
-  `to_str(self) -> str`, which the template calls. That call is the only
-  hidden one, and it is acceptable because showing a value is meant to have
-  no side effects; with traits, `to_str` becomes the `Show` trait. Lists
-  and other generic types can't be shown this way until then, since their
-  `to_str` would need their items' types to have one too.
-- **`Iter` as a trait.** A `for` loop takes an `Iter<T>`, a struct around a
-  closure, or a value with a method `iter(self) -> Iter<T>`, found by name.
-  With traits, should the loop take anything implementing an `Iter` trait
-  (so iterators can be structs with their own state and no closure), and
-  does the `iter` method become an `IntoIter` trait? Programs written today
-  would keep working either way.
+  must be of a type that implements the prelude trait `Show`, as `str`,
+  `int`, `float`, and `bool` do, and the template calls its `to_str`. That
+  call is the only hidden one, and it is acceptable because showing a value
+  is meant to have no side effects. Lists and other generic types can't be
+  shown this way until traits can be bounds, since their `to_str` needs
+  their items' types to have one too.
+- **`Iter` as a trait** (decided). `Iter<T>` stays a struct around a
+  closure: values are immutable, so an iterator struct couldn't keep its own
+  state. A `for` loop takes an `Iter<T>` or any value whose type implements
+  the prelude trait `IntoIter<T>`.
 - **User-defined traits.** Traits start as a fixed built-in set (`Eq`,
   `Hash`, `Ord`), which a type has by its shape. When can programs define
   their own, and can a type then implement `Eq` or `Ord` by hand (say, to

@@ -1699,11 +1699,11 @@ fn iter_methods() {
 }
 
 #[test]
-fn types_can_be_looped_over_through_iter() {
+fn types_can_be_looped_over_through_into_iter() {
     assert_eq!(
         value(
             "enum Seq { Nil, Cons(int, Seq) }
-             impl Seq {
+             impl IntoIter<int> for Seq {
                  fn iter(self) -> Iter<int> {
                      var rest = self;
                      Iter::new(fn() -> Option<int> {
@@ -2018,7 +2018,7 @@ fn number_methods() {
 fn template_strings() {
     let src = "
 struct P { x: int, y: int }
-impl P {
+impl Show for P {
     fn to_str(self) -> str { \"({self.x}, {self.y})\" }
 }
 fn main() -> str {

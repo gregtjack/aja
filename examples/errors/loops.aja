@@ -1,7 +1,7 @@
 // Mistakes with loops: things that can't be looped over, and leaving a loop
 // from somewhere that isn't in one.
 // expect: str can't be looped over
-// expect: 'Point' can't be looped over
+// expect: 'Point' can't be looped over, since it doesn't implement IntoIter
 // expect: 'break' outside a loop
 // expect: cannot assign to 'i' because it is a loop variable
 

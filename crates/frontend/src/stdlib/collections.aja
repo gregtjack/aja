@@ -101,11 +101,6 @@ impl<K: Hash, V> Map<K, V> {
     // The values, in the same order as `keys`.
     pub native fn values(self) -> List<V>;
 
-    // Each key with its value, for a `for` loop: `for (k, v) in m { ... }`.
-    pub fn iter(self) -> Iter<(K, V)> {
-        self.to_list().iter()
-    }
-
     // Each key with its value, in the map's order.
     pub fn to_list(self) -> List<(K, V)> {
         pairs(self.keys(), self.values())
@@ -145,6 +140,13 @@ impl<K: Hash, V> Map<K, V> {
     native fn value(self, key: K) -> V;
 }
 
+impl<K: Hash, V> IntoIter<(K, V)> for Map<K, V> {
+    // Each key with its value, for a `for` loop: `for (k, v) in m { ... }`.
+    fn iter(self) -> Iter<(K, V)> {
+        self.to_list().iter()
+    }
+}
+
 impl<T: Hash> Set<T> {
     // An empty set.
     pub native fn new() -> Set<T>;
@@ -175,11 +177,6 @@ impl<T: Hash> Set<T> {
 
     // The values, in the set's order.
     pub native fn to_list(self) -> List<T>;
-
-    // The values, for a `for` loop.
-    pub fn iter(self) -> Iter<T> {
-        self.to_list().iter()
-    }
 
     // The values in this set or `other`, or both.
     pub fn union(self, other: Set<T>) -> Set<T> {
@@ -220,6 +217,13 @@ impl<T: Hash> Set<T> {
     // Whether every value in this set is in `other`.
     pub fn is_subset(self, other: Set<T>) -> bool {
         self.len() <= other.len() && self.iter().all(fn(v) { other.contains(v) })
+    }
+}
+
+impl<T: Hash> IntoIter<T> for Set<T> {
+    // The values, for a `for` loop.
+    fn iter(self) -> Iter<T> {
+        self.to_list().iter()
     }
 }
 
@@ -274,11 +278,6 @@ impl<K: Ord, V> SortedMap<K, V> {
 
     // The values, in the order of their keys.
     pub native fn values(self) -> List<V>;
-
-    // Each key with its value, in order, for a `for` loop.
-    pub fn iter(self) -> Iter<(K, V)> {
-        self.to_list().iter()
-    }
 
     // Each key with its value, in order.
     pub fn to_list(self) -> List<(K, V)> {
@@ -350,6 +349,13 @@ impl<K: Ord, V> SortedMap<K, V> {
     native fn range_values(self, start: K, end: K) -> List<V>;
 }
 
+impl<K: Ord, V> IntoIter<(K, V)> for SortedMap<K, V> {
+    // Each key with its value, in order, for a `for` loop.
+    fn iter(self) -> Iter<(K, V)> {
+        self.to_list().iter()
+    }
+}
+
 impl<T: Ord> SortedSet<T> {
     // An empty sorted set.
     pub native fn new() -> SortedSet<T>;
@@ -380,11 +386,6 @@ impl<T: Ord> SortedSet<T> {
 
     // The values, from smallest to largest.
     pub native fn to_list(self) -> List<T>;
-
-    // The values in order, for a `for` loop.
-    pub fn iter(self) -> Iter<T> {
-        self.to_list().iter()
-    }
 
     // The smallest value, or `None` if the set is empty.
     pub fn first(self) -> Option<T> {
@@ -449,6 +450,13 @@ impl<T: Ord> SortedSet<T> {
 
     native fn first_value(self) -> T;
     native fn last_value(self) -> T;
+}
+
+impl<T: Ord> IntoIter<T> for SortedSet<T> {
+    // The values in order, for a `for` loop.
+    fn iter(self) -> Iter<T> {
+        self.to_list().iter()
+    }
 }
 
 // The keys and values, which are as long as each other, paired up in order.

@@ -2,15 +2,15 @@
 // `trim` and `replace` give a new one.
 //
 // A string can hold expressions in braces, which are turned into strings
-// and put in their place: `"{name} is {age}"`. `str`, `int`, `float`, and
-// `bool` work there as they are, and any other type with a method
-// `to_str(self) -> str`. There are no other implicit conversions:
-// `"n = " + 1` is a type error, and `"n = {1}"` is how to write it.
+// and put in their place: `"{name} is {age}"`. That works for any type that
+// implements the prelude's trait `Show`, as `str`, `int`, `float`, and
+// `bool` do. There are no other implicit conversions: `"n = " + 1` is a
+// type error, and `"n = {1}"` is how to write it.
 
 struct Person { name: str, title: str }
 
-impl Person {
-    // How a Person shows in a template string.
+// How a Person shows in a template string.
+impl Show for Person {
     fn to_str(self) -> str {
         "{self.title} {self.name}"
     }

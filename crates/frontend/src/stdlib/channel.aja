@@ -88,10 +88,12 @@ impl<T> Receiver<T> {
             None
         }
     }
+}
 
+impl<T> IntoIter<T> for Receiver<T> {
     // Each value as it arrives, until the channel is closed and empty, so
     // that `for v in rx` works.
-    pub fn iter(self) -> Iter<T> {
+    fn iter(self) -> Iter<T> {
         Iter::new(fn() -> Option<T> { self.recv() })
     }
 }

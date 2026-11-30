@@ -752,12 +752,13 @@ impl Checker {
         );
     }
 
-    /// Check `e`, an expression in a template string, which must be a
-    /// `str` or have a method `to_str(self) -> str`, as `int`, `float`, and
-    /// `bool` do. The method is recorded for the backends to call.
+    /// Check `e`, an expression in a template string, whose type must
+    /// implement `Show`, as `str`, `int`, `float`, and `bool` do. Its
+    /// `to_str` method is recorded for the backends to call.
     pub fn template_part(&mut self, e: &Expr) {
-        const NOTE: &str = "an expression in a template string must be a str, \
-                            or have a method `to_str(self) -> str`, as int, float, and bool do";
+        const NOTE: &str =
+            "an expression in a template string must be of a type that implements Show, \
+                            as str, int, float, and bool do";
         let t = self.expr(e);
         let name: Id = match self.resolve(&t) {
             Ty::Str | Ty::Error | Ty::Never => return,
@@ -777,7 +778,7 @@ impl Checker {
                         )
                         .help("annotate the variable or parameter it comes from, e.g. `x: int`"),
                         Ty::Param(p) => err.note(format!(
-                            "'{p}' could be any type, and not every type has a `to_str` method"
+                            "'{p}' could be any type, and not every type implements Show"
                         )),
                         _ => err.note(NOTE),
                     };
@@ -788,55 +789,67 @@ impl Checker {
             },
         };
         let to_str = Id::from("to_str");
-        let fits = |c: &mut Self, info: &MethodInfo| {
-            info.has_self
-                && matches!(&info.ty, Ty::Fn(params, ret)
-                    if params.len() == 1 && matches!(c.resolve(ret), Ty::Str))
-        };
-        match self.method(&name, &to_str).cloned() {
-            Some(info) if fits(self, &info) => {
-                if !info.visible(e.span, &self.std_sources) {
-                    self.private_method(&name, &to_str, &info, e.span);
-                }
-                self.templates.insert(key(e.span), info.global.clone());
-            }
-            Some(info) => {
-                let shown = self.show(&info.ty);
-                self.error(
-                    TypeError::new(format!("'{name}' can't be put in a template string"), e.span)
-                        .help(format!("'{name}::to_str' must be a method that takes only `self` and returns a str"))
-                        .note(format!("'{}' has type {shown}", info.global)),
-                );
-            }
-            None => {
-                self.error(
-                    TypeError::new(
-                        format!("'{name}' can't be put in a template string"),
-                        e.span,
-                    )
-                    .help(format!("give '{name}' a method `to_str(self) -> str`"))
-                    .note(NOTE),
-                );
-            }
+        if self.implements(&name, "Show") {
+            let info = self
+                .method(&name, &to_str)
+                .expect("an impl of Show has to_str");
+            self.templates.insert(key(e.span), info.global.clone());
+            return;
         }
+        let short = name.rsplit("::").next().unwrap_or(&name).to_string();
+        let mut err = TypeError::new(
+            format!("'{short}' can't be put in a template string, since it doesn't implement Show"),
+            e.span,
+        );
+        err = if self.method(&name, &to_str).is_some() {
+            err.help(format!(
+                "move its method `to_str` into `impl Show for {short} {{ ... }}`"
+            ))
+            .note("a template calls `to_str` only on a type that implements Show")
+        } else {
+            err.help(format!(
+                "write `impl Show for {short} {{ fn to_str(self) -> str {{ ... }} }}`"
+            ))
+            .note(NOTE)
+        };
+        self.error(err);
+    }
+
+    /// Whether the type named `type_name` has an impl of the prelude's
+    /// trait `trait_name`.
+    fn implements(&self, type_name: &Id, trait_name: &str) -> bool {
+        self.impls
+            .contains_key(&(Id::from(trait_name), type_name.clone()))
     }
 
     /// The type of the values a `for` loop over a value of type `t` (at
     /// `span`) goes over: `T` for an `Iter<T>`, or for a value whose type
-    /// has a method `iter(self) -> Iter<T>`, which the loop then calls.
+    /// implements `IntoIter<T>`, whose `iter` the loop then calls.
     pub fn iter_item(&mut self, t: &Ty, span: Span) -> Ty {
         const HELP: &str = "a for loop goes over an Iter, such as a range `0..n`, \
-                            or a value whose type has a method `iter(self) -> Iter<T>`";
+                            or a value whose type implements IntoIter";
         match self.resolve(t) {
             Ty::Named(n, args) if n == "Iter" => args[0].clone(),
             Ty::Named(n, targs) => {
-                let Some(info) = self.method(&n, &Id::from("iter")).cloned() else {
-                    self.error(
-                        TypeError::new(format!("'{n}' can't be looped over"), span).help(format!(
-                            "give '{n}' a method `iter(self) -> Iter<...>`, or loop over an Iter"
-                        )),
-                    );
-                    return Ty::Error;
+                let iter = Id::from("iter");
+                let info = match self.method(&n, &iter).cloned() {
+                    Some(info) if self.implements(&n, "IntoIter") => info,
+                    found => {
+                        let short = n.rsplit("::").next().unwrap_or(&n).to_string();
+                        let err = TypeError::new(
+                            format!("'{short}' can't be looped over, since it doesn't implement IntoIter"),
+                            span,
+                        );
+                        self.error(if found.is_some() {
+                            err.help(format!("move its method `iter` into `impl IntoIter<...> for {short} {{ ... }}`"))
+                                .note("a for loop calls `iter` only on a type that implements IntoIter")
+                        } else {
+                            err.help(format!(
+                                "write `impl IntoIter<...> for {short} {{ fn iter(self) -> Iter<...> {{ ... }} }}`, or loop over an Iter"
+                            ))
+                        });
+                        return Ty::Error;
+                    }
                 };
                 self.impl_bounds(&n, &info, &targs, span);
                 let map: HashMap<Id, Ty> = info
