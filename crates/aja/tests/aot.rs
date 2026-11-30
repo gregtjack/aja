@@ -114,6 +114,7 @@ fn examples_run_the_same_compiled() {
         "recursion",
         "results",
         "strings",
+        "traits",
         "tuples",
         "modules/main",
         "channels",

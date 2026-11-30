@@ -501,6 +501,7 @@ fn module_completions(analysis: &module::Analysis, alias: &str) -> Option<Vec<Co
                     ItemKind::Function => CompletionItemKind::FUNCTION,
                     ItemKind::Struct => CompletionItemKind::STRUCT,
                     ItemKind::Enum => CompletionItemKind::ENUM,
+                    ItemKind::Trait => CompletionItemKind::INTERFACE,
                 }),
                 detail: analysis.info.signature(&item.global).map(String::from),
                 ..Default::default()

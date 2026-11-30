@@ -1909,3 +1909,193 @@ fn bitwise_operators_take_ints() {
         "to flip an int's bits, write '~'"
     );
 }
+
+const TRAITS: &str = "
+trait Describe { fn name(self) -> str; fn scaled(self, by: int) -> Self; }
+trait Loud: Describe { fn shout(self) -> str; }
+trait Into<T> { fn into(self) -> T; }
+trait Wrap { fn wrap<U>(self, u: U) -> (Self, U); }
+struct Point { x: int, y: int }
+enum Seq<T> { Nil, Cons(T, Seq<T>) }
+";
+
+#[test]
+fn traits_are_implemented_and_called() {
+    let src = format!(
+        "{TRAITS}
+        impl Describe for Point {{
+            fn name(self) -> str {{ \"point\" }}
+            fn scaled(self, by: int) -> Self {{ Point {{ x: self.x * by, y: self.y * by }} }}
+        }}
+        impl Loud for Point {{ fn shout(self) -> str {{ self.name().to_upper() }} }}
+        impl Into<int> for Point {{ fn into(self) -> int {{ self.x + self.y }} }}
+        impl<T> Into<List<T>> for Seq<T> {{
+            fn into(self) -> List<T> {{ match self {{ Seq::Nil => [], Seq::Cons(x, rest) => [x].concat(rest.into()) }} }}
+        }}
+        impl Wrap for Point {{ fn wrap<V>(self, v: V) -> (Point, V) {{ (self, v) }} }}
+        impl Describe for int {{
+            fn name(self) -> str {{ \"int\" }}
+            fn scaled(self, by: int) -> int {{ self * by }}
+        }}
+        fn main() -> int {{
+            let p = Point {{ x: 1, y: 2 }}.scaled(2);
+            let s: str = p.shout();
+            let xs: List<int> = Seq::Cons(1, Seq::Nil).into();
+            let w: (Point, bool) = p.wrap(true);
+            p.into() + xs.len() + 3.scaled(2)
+        }}"
+    );
+    ok(&src);
+}
+
+#[test]
+fn impls_of_traits_are_checked_against_the_trait() {
+    let with = |impls: &str| format!("{TRAITS} {impls} fn main() {{}}");
+    assert_eq!(
+        error(&with(
+            "impl Into<int> for Point { fn into(self) -> str { \"\" } }"
+        )),
+        (
+            "method 'into' doesn't match its declaration in trait 'Into'".into(),
+            "into".into()
+        )
+    );
+    assert_eq!(
+        help(&with(
+            "impl Into<int> for Point { fn into(self) -> str { \"\" } }"
+        )),
+        "write `fn into(self) -> int`"
+    );
+    assert_eq!(
+        help(&with(
+            "impl Describe for Point { fn name(self) -> str { \"\" } }"
+        )),
+        "add `fn scaled(self, by: int) -> Point { ... }`"
+    );
+    assert_eq!(
+        error(&with(
+            "impl Describe for Point { fn name(self) -> str { \"\" } }"
+        ))
+        .0,
+        "the impl of 'Describe' for 'Point' is missing method 'scaled'"
+    );
+    assert_eq!(
+        error(&with(
+            "impl Into<int> for Point { fn into(self) -> int { 1 } fn other(self) {} }"
+        )),
+        (
+            "'other' is not a method of trait 'Into'".into(),
+            "other".into()
+        )
+    );
+    // The method's own type parameters can have other names, but must be there.
+    assert_eq!(
+        help(&with(
+            "impl Wrap for Point { fn wrap(self, u: int) -> (Point, int) { (self, u) } }"
+        )),
+        "write `fn wrap<U>(self, u: U) -> (Point, U)`"
+    );
+    assert_eq!(
+        error(&with("impl Into<int> for Point { fn into(self) -> int { 1 } } impl Into<str> for Point { fn into(self) -> str { \"\" } }")),
+        ("'Point' already implements 'Into'".into(), "Into<str>".into())
+    );
+    assert_eq!(
+        error(&with("impl Into for Point { fn into(self) -> int { 1 } }")).0,
+        "trait 'Into' takes 1 type argument but 0 were given"
+    );
+    assert_eq!(
+        error(&with(
+            "impl Loud for Point { fn shout(self) -> str { \"\" } }"
+        )),
+        (
+            "'Point' implements 'Loud' but not 'Describe', which 'Loud' requires".into(),
+            "Loud".into()
+        )
+    );
+    assert_eq!(
+        error(&with("impl Ord for Point { }")),
+        ("'Ord' can't be implemented by hand".into(), "Ord".into())
+    );
+    assert_eq!(
+        error(&with("impl Point for Point { }")),
+        ("'Point' is a type, not a trait".into(), "Point".into())
+    );
+    assert_eq!(
+        error(&with("impl Descrbe for Point { }")).0,
+        "cannot find trait 'Descrbe'"
+    );
+    // A trait's method can't take the name of one the type already has.
+    assert_eq!(
+        error(&with("impl Point { fn into(self) -> int { 1 } } impl Into<int> for Point { fn into(self) -> int { 1 } }")).0,
+        "'Point' already has a method named 'into'"
+    );
+}
+
+#[test]
+fn traits_are_declared_correctly() {
+    assert_eq!(
+        error("trait A: B { } trait B: A { } fn main() {}").0,
+        "trait 'A' requires itself"
+    );
+    assert_eq!(
+        error("trait A: Nope { } fn main() {}").0,
+        "cannot find trait 'Nope'"
+    );
+    assert_eq!(
+        error("trait A: Ord { } fn main() {}").0,
+        "trait 'A' can't require the built-in trait 'Ord'"
+    );
+    assert_eq!(
+        error("trait A { fn f(self) -> int { 1 } } fn main() {}"),
+        (
+            "method 'f' of trait 'A' can't have a body yet".into(),
+            "f".into()
+        )
+    );
+    assert_eq!(
+        error("trait A { fn f(self); fn f(self); } fn main() {}").0,
+        "trait 'A' declares 'f' more than once"
+    );
+    assert_eq!(
+        error("struct A {} trait A { } fn main() {}").0,
+        "'A' is defined more than once"
+    );
+    assert_eq!(
+        error("trait Eq { } fn main() {}").0,
+        "'Eq' is a built-in trait, so it can't be redefined"
+    );
+    assert_eq!(
+        error("trait A<Self> { } fn main() {}").0,
+        "'Self' can't be the name of a type parameter"
+    );
+}
+
+#[test]
+fn traits_are_not_types_or_bounds_yet() {
+    assert_eq!(
+        error("trait A { } fn f(a: A) {} fn main() {}"),
+        ("'A' is a trait, not a type".into(), "A".into())
+    );
+    assert_eq!(
+        error("trait A { } fn f<T: A>(t: T) {} fn main() {}"),
+        ("trait 'A' can't be a bound yet".into(), "A".into())
+    );
+}
+
+#[test]
+fn self_names_the_impls_type() {
+    ok("struct P { x: int } impl P { fn new(x: int) -> Self { P { x } } fn get(self) -> int { let p: Self = self; p.x } }
+        fn main() -> int { P::new(1).get() }");
+    ok("enum S<T> { A(T) } impl<T> S<T> { fn get(self) -> Self { self } } fn main() {}");
+    assert_eq!(
+        error("fn f() -> Self { 1 } fn main() {}"),
+        (
+            "'Self' can only be used in a trait or an impl".into(),
+            "Self".into()
+        )
+    );
+    assert_eq!(
+        error("struct P {} impl P { fn f(self) -> Self<int> { self } } fn main() {}").0,
+        "'Self' takes no type arguments"
+    );
+}

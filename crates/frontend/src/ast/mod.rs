@@ -166,15 +166,39 @@ pub enum Definition {
         type_params: Vec<TypeParam>,
         variants: Vec<VariantDef>,
     },
+    /// `trait Show { fn to_str(self) -> str; }`, or
+    /// `trait Pretty: Show { ... }`: methods a type can implement, with
+    /// `Self` standing for that type in their signatures.
+    Trait {
+        public: bool,
+        name: Id,
+        name_span: Span,
+        type_params: Vec<TypeParam>,
+        /// The traits it requires of its types (`Show` in `Pretty: Show`),
+        /// with where each appears.
+        supers: Vec<(Id, Span)>,
+        methods: Vec<TraitMethod>,
+    },
     /// `impl Point { fn norm(self) -> int { ... } }`, or
     /// `impl<T> Option<T> { ... }`: methods of the struct or enum `target`
     /// names, which must give exactly the impl's type parameters as its
-    /// arguments.
+    /// arguments. With a `trait_` (`impl Show for Point { ... }`), they are
+    /// the type's implementation of that trait, written as a type so it can
+    /// have arguments (`IntoIter<int>`).
     Impl {
         type_params: Vec<TypeParam>,
+        trait_: Option<Type>,
         target: Type,
         methods: Vec<Method>,
     },
+}
+
+/// A method declared in a trait. Its `body` is empty unless `has_default`,
+/// when it is what impls that don't give the method use.
+#[derive(Debug, Clone)]
+pub struct TraitMethod {
+    pub method: Method,
+    pub has_default: bool,
 }
 
 /// A function in an `impl` block. A method takes `self`, its first

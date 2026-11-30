@@ -1,8 +1,8 @@
 use crate::{
     ast::{
         types::Type, Arm, Definition, Expr, Expression, FieldDef, FieldInit, Id, Import, Location,
-        Method, Pattern, PatternKind, Program, Span, Statement, TemplatePart, TypeParam, Variable,
-        VariantDef,
+        Method, Pattern, PatternKind, Program, Span, Statement, TemplatePart, TraitMethod,
+        TypeParam, Variable, VariantDef,
     },
     diagnostic::Diagnostic,
     lexer::SrcSpan,
@@ -588,12 +588,76 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_traits() {
+        let src = "pub trait Pretty<T>: Show + Eq { fn pretty(self, x: T) -> str; fn d(self) -> int { 1 } }
+                   impl<T> Pretty<T> for List<T> { fn pretty(self, x: T) -> str { \"\" } }
+                   fn trait() {}";
+        let program = create_parser(src).parse().unwrap();
+        match &program.definitions[0] {
+            Definition::Trait {
+                public,
+                name,
+                type_params,
+                supers,
+                methods,
+                ..
+            } => {
+                assert!(*public);
+                assert_eq!(name, "Pretty");
+                assert_eq!(type_params.len(), 1);
+                let supers: Vec<&str> = supers.iter().map(|(s, _)| s.as_str()).collect();
+                assert_eq!(supers, ["Show", "Eq"]);
+                assert_eq!(methods.len(), 2);
+                assert!(!methods[0].has_default && methods[0].method.has_self);
+                assert!(methods[1].has_default);
+            }
+            d => panic!("expected a trait, got {d:?}"),
+        }
+        match &program.definitions[1] {
+            Definition::Impl {
+                trait_: Some(t),
+                target,
+                ..
+            } => {
+                assert_eq!(t.to_string(), "Pretty<T>");
+                assert_eq!(target.to_string(), "List<T>");
+            }
+            d => panic!("expected an impl of a trait, got {d:?}"),
+        }
+        // `trait` is a keyword only where a definition starts.
+        assert!(
+            matches!(&program.definitions[2], Definition::Function { name, .. } if name == "trait")
+        );
+
+        let err = |src: &str| create_parser(src).parse().unwrap_err();
+        assert_eq!(
+            err("trait T { pub fn f(self); }").message,
+            "a trait's methods can't be marked 'pub'"
+        );
+        assert_eq!(
+            err("impl Show for P { pub fn to_str(self) -> str { \"\" } }").message,
+            "the methods of an impl of 'Show' can't be marked 'pub'"
+        );
+        assert_eq!(
+            err("trait T { let x = 1; }").help.as_deref(),
+            Some("a trait can only hold functions: `fn to_str(self) -> str;`")
+        );
+        assert_eq!(
+            err("impl Show for { }").message,
+            "expected a type after 'for', found '{'"
+        );
+        // Outside a trait, a function needs a body.
+        assert!(create_parser("impl P { fn f(self); }").parse().is_err());
+    }
+
+    #[test]
     fn test_parse_impls() {
         let src =
             "impl<T> Option<T> { fn get(self, d: T) -> T { d } fn none() -> Option<T> { None } }";
         let program = create_parser(src).parse().unwrap();
         let Definition::Impl {
             type_params,
+            trait_: None,
             target,
             methods,
         } = &program.definitions[0]
@@ -1099,6 +1163,7 @@ where
                 self,
                 Token::Fn | Token::Struct | Token::Enum | Token::Impl | Token::Pub
             ) || self.at_native()
+                || self.at_trait()
             {
                 ds.push(self.parse_defn()?);
             } else if self.at_test() {
@@ -1200,6 +1265,12 @@ where
     /// as a name (as in `import std::native;`).
     fn at_native(&mut self) -> bool {
         tok_matches!(self, Token::Ident(ref n) if n == "native")
+    }
+
+    /// Whether the next token is `trait`, which starts a trait. Like
+    /// `native`, it is a keyword only where a definition starts.
+    fn at_trait(&mut self) -> bool {
+        tok_matches!(self, Token::Ident(ref n) if n == "trait")
     }
 
     /// Whether the next token is `test`, which starts a test where a
@@ -1305,6 +1376,10 @@ where
 
     fn parse_defn(&mut self) -> ParseResult<Definition> {
         let public = self.parse_pub();
+        if self.at_trait() {
+            self.next();
+            return self.parse_trait(public);
+        }
         let native = self.parse_native();
         match self.next() {
             Some((_, Token::Fn, _)) => self.parse_fn_defn(public, native),
@@ -1320,7 +1395,7 @@ where
             Some(tok @ (_, Token::Import, _)) => Err(self
                 .error(Some(tok), "an import can't be 'pub'".to_string())
                 .help("an import only brings names into this file; code that needs them imports them too")),
-            tok if public => Err(self.error(tok, "expected 'fn', 'struct', or 'enum' after 'pub'".to_string())),
+            tok if public => Err(self.error(tok, "expected 'fn', 'struct', 'enum', or 'trait' after 'pub'".to_string())),
             tok => Err(self.error(tok, "expected a definition".to_string())),
         }
     }
@@ -1341,6 +1416,18 @@ where
 
     /// A function after `fn`; in an `impl` (`in_impl`), it may take `self`.
     fn parse_fn(&mut self, in_impl: bool, public: bool, native: bool) -> ParseResult<Method> {
+        Ok(self.parse_fn_in(in_impl, public, native, false)?.0)
+    }
+
+    /// A function after `fn`, and whether it has a body. In a trait
+    /// (`in_trait`), a `;` can take the place of the body.
+    fn parse_fn_in(
+        &mut self,
+        in_impl: bool,
+        public: bool,
+        native: bool,
+        in_trait: bool,
+    ) -> ParseResult<(Method, bool)> {
         if !tok_matches!(self, Token::Ident(_)) {
             return Err(self.expected("a function name after 'fn'"));
         }
@@ -1355,7 +1442,11 @@ where
         let type_params = self.parse_type_params()?;
         let (params, has_self) = self.parse_params(in_impl)?;
         let rtype = self.parse_fn_return_type_annotation()?;
-        let body = if native {
+        let bodyless = in_trait && tok_matches!(self, Token::Semicolon);
+        let body = if bodyless {
+            self.next();
+            Statement::Block(Vec::new(), None)
+        } else if native {
             // Implemented by each backend, so it has no body.
             if !tok_matches!(self, Token::Semicolon) {
                 return Err(self
@@ -1368,7 +1459,7 @@ where
             self.parse_block()?
         };
 
-        Ok(Method {
+        let method = Method {
             public,
             native,
             name: ident,
@@ -1378,6 +1469,72 @@ where
             has_self,
             body,
             rtype,
+        };
+        Ok((method, !bodyless && !native))
+    }
+
+    /// `trait Show { fn to_str(self) -> str; }`, after `trait`: methods
+    /// with `;` for a body, which impls must give, or with a body, which
+    /// they may.
+    fn parse_trait(&mut self, public: bool) -> ParseResult<Definition> {
+        let (name, name_span) = self.parse_type_def_name("trait")?;
+        let type_params = self.parse_type_params()?;
+        let mut supers = Vec::new();
+        if tok_matches!(self, Token::Colon) {
+            self.next();
+            loop {
+                match self.peek().cloned() {
+                    Some((s, Token::Ident(t), e)) => {
+                        self.next();
+                        supers.push((t, Span::new(s, e)));
+                    }
+                    _ => {
+                        return Err(self.expected("a trait after ':'").help(format!(
+                            "name the traits every type with '{name}' must have, e.g. `trait {name}: Show {{ ... }}`"
+                        )))
+                    }
+                }
+                if tok_matches!(self, Token::Plus) {
+                    self.next();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.consume(Token::LeftBrace)?;
+        let mut methods = Vec::new();
+        while tok_matches!(self, Token::Fn | Token::Pub) || self.at_native() {
+            let tok = self.peek().cloned();
+            if tok_matches!(self, Token::Pub) {
+                return Err(self
+                    .error(tok, "a trait's methods can't be marked 'pub'".to_string())
+                    .help(format!("they can be called wherever '{name}' can be named; to make it public, write `pub trait {name}`")));
+            }
+            if self.at_native() {
+                return Err(self
+                    .error(tok, "a trait's methods can't be 'native'".to_string())
+                    .help("an impl of the trait can give a native method"));
+            }
+            self.next();
+            let (method, has_default) = self.parse_fn_in(true, false, false, true)?;
+            methods.push(TraitMethod {
+                method,
+                has_default,
+            });
+        }
+        if !tok_matches!(self, Token::RightBrace) {
+            return Err(self
+                .expected("'fn' or '}'")
+                .help("a trait can only hold functions: `fn to_str(self) -> str;`"));
+        }
+        self.next();
+        Ok(Definition::Trait {
+            public,
+            name,
+            name_span,
+            type_params,
+            supers,
+            methods,
         })
     }
 
@@ -1387,7 +1544,17 @@ where
         if !tok_matches!(self, Token::Ident(_)) {
             return Err(self.expected("a type after 'impl'"));
         }
-        let target = self.parse_type_name()?;
+        let mut target = self.parse_type_name()?;
+        let mut trait_ = None;
+        if tok_matches!(self, Token::For) {
+            self.next();
+            if !tok_matches!(self, Token::Ident(_)) {
+                return Err(self.expected("a type after 'for'").help(format!(
+                    "an impl of a trait names the type it is for: `impl {target} for Point {{ ... }}`"
+                )));
+            }
+            trait_ = Some(std::mem::replace(&mut target, self.parse_type_name()?));
+        }
         if tok_matches!(self, Token::LeftParen) {
             return Err(self
                 .expected("'{'")
@@ -1396,6 +1563,15 @@ where
         self.consume(Token::LeftBrace)?;
         let mut methods = Vec::new();
         while tok_matches!(self, Token::Fn | Token::Pub) || self.at_native() {
+            if let (Some(t), true) = (&trait_, tok_matches!(self, Token::Pub)) {
+                let tok = self.peek().cloned();
+                return Err(self
+                    .error(
+                        tok,
+                        format!("the methods of an impl of '{t}' can't be marked 'pub'"),
+                    )
+                    .help(format!("they can be called wherever '{t}' can be named")));
+            }
             let public = self.parse_pub();
             let native = self.parse_native();
             if !tok_matches!(self, Token::Fn) {
@@ -1412,6 +1588,7 @@ where
         self.next();
         Ok(Definition::Impl {
             type_params,
+            trait_,
             target,
             methods,
         })

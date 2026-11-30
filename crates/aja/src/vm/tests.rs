@@ -1418,6 +1418,35 @@ fn prelude_values_print_as_written() {
 }
 
 #[test]
+fn trait_methods_run() {
+    let src = "trait Area { fn area(self) -> int; fn grown(self, by: int) -> Self; }
+               trait Into<T> { fn into(self) -> T; }
+               struct Rect { w: int, h: int }
+               enum Seq<T> { Nil, Cons(T, Seq<T>) }
+               impl Area for Rect {
+                   fn area(self) -> int { self.w * self.h }
+                   fn grown(self, by: int) -> Self { Rect { w: self.w + by, h: self.h + by } }
+               }
+               impl Area for int {
+                   fn area(self) -> int { self * self }
+                   fn grown(self, by: int) -> int { self + by }
+               }
+               impl<T> Into<int> for Seq<T> {
+                   fn into(self) -> int { match self { Seq::Nil => 0, Seq::Cons(_, rest) => 1 + rest.into() } }
+               }";
+    let main = |ret: &str, body: &str| value(&format!("{src} fn main() -> {ret} {{ {body} }}"));
+    assert_eq!(
+        main("int", "Rect { w: 2, h: 3 }.grown(1).area()"),
+        "Int(12)"
+    );
+    assert_eq!(main("int", "3.grown(1).area()"), "Int(16)");
+    assert_eq!(
+        main("int", "Seq::Cons(true, Seq::Cons(false, Seq::Nil)).into()"),
+        "Int(2)"
+    );
+}
+
+#[test]
 fn methods_run() {
     let src = "struct Point { x: int, y: int }
                impl Point {

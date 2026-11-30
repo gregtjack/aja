@@ -144,6 +144,7 @@ pub enum ItemKind {
     Function,
     Struct,
     Enum,
+    Trait,
 }
 
 /// The `pub` items of each module that `modules[0]`, the file being
@@ -171,6 +172,7 @@ fn imported_items(modules: &[Module]) -> HashMap<Id, Vec<Item>> {
                     }
                     Definition::Struct { name, public, .. } => (name, *public, ItemKind::Struct),
                     Definition::Enum { name, public, .. } => (name, *public, ItemKind::Enum),
+                    Definition::Trait { name, public, .. } => (name, *public, ItemKind::Trait),
                     Definition::Impl { .. } => return None,
                 };
                 public.then(|| Item {

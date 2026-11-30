@@ -245,7 +245,7 @@ impl Compiler {
                     .collect();
                 self.data.insert(name.clone(), DataDef::Enum { variants });
             }
-            Definition::Function { .. } | Definition::Impl { .. } => {}
+            Definition::Function { .. } | Definition::Impl { .. } | Definition::Trait { .. } => {}
         }
     }
 
@@ -323,7 +323,8 @@ impl Compiler {
                     }
                 }
                 Definition::Struct { .. } | Definition::Enum { .. } => self.define_data(def),
-                Definition::Impl { .. } => {}
+                // A trait's methods are compiled in its impls.
+                Definition::Impl { .. } | Definition::Trait { .. } => {}
             }
         }
         let methods = self.declare_methods(&program.definitions);

@@ -118,6 +118,8 @@ pub struct DeferredBound {
 pub struct EnumInfo {
     pub params: Vec<Generic>,
     pub variants: Vec<(Id, Vec<Ty>)>,
+    /// The file the enum is defined in.
+    pub source: Source,
 }
 
 /// A pattern reduced to what exhaustiveness checking needs: bindings are
@@ -171,7 +173,9 @@ impl Checker {
                     type_params,
                     ..
                 } => (name, *name_span, type_params, false),
-                Definition::Function { .. } | Definition::Impl { .. } => continue,
+                Definition::Function { .. }
+                | Definition::Impl { .. }
+                | Definition::Trait { .. } => continue,
             };
             if Type::try_from(name.to_string()).is_ok() {
                 self.error(
@@ -233,6 +237,7 @@ impl Checker {
                     EnumInfo {
                         params,
                         variants: Vec::new(),
+                        source: span.start.source,
                     },
                 );
             }
@@ -313,7 +318,11 @@ impl Checker {
                     self.require_used(type_params, &used, &format!("enum '{name}'"));
                     self.enums.get_mut(name).unwrap().variants = vs;
                 }
-                Definition::Function { .. } | Definition::Impl { .. } => unreachable!(),
+                Definition::Function { .. }
+                | Definition::Impl { .. }
+                | Definition::Trait { .. } => {
+                    unreachable!()
+                }
             }
             self.type_params.clear();
         }
@@ -393,6 +402,18 @@ impl Checker {
                 let p = params.iter().find(|p| p.name == name).unwrap();
                 let (bounds, unknown) = Self::bounds(p);
                 for (b, span) in unknown {
+                    let user = self
+                        .traits
+                        .keys()
+                        .any(|t| t == b || t.rsplit("::").next() == Some(b.as_str()));
+                    if user {
+                        self.error(
+                            TypeError::new(format!("trait '{b}' can't be a bound yet"), *span)
+                                .help(format!("take a value whose type is known, or a function that does what '{b}' would"))
+                                .note("for now, bounds can name only the built-in traits Eq, Hash, and Ord"),
+                        );
+                        continue;
+                    }
                     let traits = Class::NAMES.iter().map(|(n, _)| *n);
                     let help = match closest_match(b, traits) {
                         Some(t) => format!("did you mean '{t}'?"),
@@ -401,7 +422,7 @@ impl Checker {
                     self.error(
                         TypeError::new(format!("cannot find trait '{b}'"), *span)
                             .help(help)
-                            .note("bounds can name the built-in traits Eq, Hash, and Ord; programs can't define traits yet"),
+                            .note("bounds can name the built-in traits Eq, Hash, and Ord"),
                     );
                 }
                 Generic { name, bounds }
@@ -497,6 +518,18 @@ impl Checker {
                 );
             }
             return Ty::Param(name.clone());
+        }
+        if name == "Self" {
+            return self.self_type(args, span);
+        }
+        if self.traits.contains_key(name) {
+            self.use_at(span, Target::Key(DefKey::Type(name.clone())));
+            self.error(
+                TypeError::new(format!("'{name}' is a trait, not a type"), span)
+                    .help(format!("to take any type that implements it, write a type parameter `<T: {name}>`, and then `T`"))
+                    .note("a value always has one type: there are no trait objects"),
+            );
+            return Ty::Error;
         }
         let params = match (self.structs.get(name), self.enums.get(name)) {
             (Some(s), _) => Some(s.params.clone()),

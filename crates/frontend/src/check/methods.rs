@@ -64,7 +64,7 @@ pub fn builtin_name(t: &Ty) -> Option<&'static str> {
 }
 
 /// The built-in type whose methods are declared under `name`.
-fn builtin_ty(name: &str) -> Option<Ty> {
+pub(super) fn builtin_ty(name: &str) -> Option<Ty> {
     match name {
         "int" => Some(Ty::Int),
         "float" => Some(Ty::Float),
@@ -81,6 +81,8 @@ pub struct MethodBody<'p> {
     params: Vec<Ty>,
     ret: Ty,
     generics: Vec<Generic>,
+    /// The type `Self` names in it.
+    pub(super) self_ty: Option<Ty>,
 }
 
 impl Checker {
@@ -96,41 +98,63 @@ impl Checker {
             })
             .collect();
         let mut bodies = Vec::new();
+        let mut trait_impls = Vec::new();
         for def in &program.definitions {
             let Definition::Impl {
                 type_params,
+                trait_,
                 target,
                 methods,
             } = def
             else {
                 continue;
             };
+            if let Some(t) = trait_ {
+                bodies.extend(self.declare_trait_impl(
+                    type_params,
+                    t,
+                    target,
+                    methods,
+                    &local,
+                    &mut trait_impls,
+                ));
+                continue;
+            }
             let in_prelude = methods
                 .first()
                 .is_some_and(|m| m.name_span.start.source == Source::Prelude);
             let Some((type_name, impl_params)) =
-                self.impl_target(type_params, target, &local, in_prelude, methods)
+                self.impl_target(type_params, target, &local, in_prelude, methods, false)
             else {
                 continue;
             };
+            let this = self.impl_self(&type_name, &impl_params);
             for m in methods {
-                if let Some(body) = self.declare_method(&type_name, &impl_params, m) {
+                self.self_ty = Some(this.clone());
+                let body = self.declare_method(&type_name, &impl_params, m);
+                self.self_ty = None;
+                if let Some(mut body) = body {
+                    body.self_ty = Some(this.clone());
                     bodies.push(body);
                 }
             }
         }
+        self.check_supertraits(&trait_impls);
         bodies
     }
 
     /// The type an impl is for, and the names of its type parameters, or
-    /// `None` (having reported why) if it can't have one.
-    fn impl_target(
+    /// `None` (having reported why) if it can't have one. An impl of a
+    /// trait (`for_trait`) can be for a built-in type or one defined
+    /// elsewhere; [`Checker::declare_trait_impl`] decides whether it may.
+    pub(super) fn impl_target(
         &mut self,
         type_params: &[crate::ast::TypeParam],
         target: &Type,
         local: &HashSet<&Id>,
         in_prelude: bool,
         methods: &[Method],
+        for_trait: bool,
     ) -> Option<(Id, Vec<Generic>)> {
         let builtin = match target {
             Type::Int => Some("int"),
@@ -140,7 +164,7 @@ impl Checker {
             _ => None,
         };
         if let Some(name) = builtin {
-            if in_prelude {
+            if in_prelude || for_trait {
                 return Some((name.into(), Vec::new()));
             }
             if let Some(m) = methods.first() {
@@ -172,7 +196,7 @@ impl Checker {
                 return None;
             }
         };
-        if !local.contains(name) {
+        if !local.contains(name) && !for_trait {
             self.error(
                 TypeError::new(format!("methods for '{name}' can only be defined where '{name}' is defined, in the prelude"), *span)
                     .help("write a function that takes it instead")
@@ -232,7 +256,7 @@ impl Checker {
         Some((name.clone(), declared))
     }
 
-    fn declare_method<'p>(
+    pub(super) fn declare_method<'p>(
         &mut self,
         type_name: &Id,
         impl_params: &[Generic],
@@ -347,6 +371,7 @@ impl Checker {
             params,
             ret,
             generics,
+            self_ty: None,
         })
     }
 
@@ -364,8 +389,10 @@ impl Checker {
                 try_reported: false,
             };
             self.type_params = b.generics;
+            self.self_ty = b.self_ty;
             self.function(ctx, &b.method.params, &b.params, &b.method.body);
             self.type_params.clear();
+            self.self_ty = None;
             self.report_unresolved();
         }
     }

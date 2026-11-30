@@ -280,7 +280,8 @@ by a number with a fractional part.
    doubled. String literals are allocated once and kept as roots; strings
    built at runtime (with `+`) are collected. Nothing is reference-counted.
 5. **Language features for libraries.** Generics ✅, methods ✅, the core traits
-   (as bounds ✅),
+   (as bounds ✅), user-defined traits and `Show` (see
+   [the plan](plans/traits.md)),
    and `for` loops ✅ with `break` and `continue` (see
    [The standard library](#the-standard-library)).
 6. **Modules and packages.** `import` ✅, `pub` ✅ (on functions, types,

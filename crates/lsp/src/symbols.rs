@@ -99,8 +99,37 @@ pub fn outline(text: &str) -> Vec<DocumentSymbol> {
                     Some(variants),
                 )
             }
+            Definition::Trait {
+                name,
+                name_span,
+                methods,
+                ..
+            } => {
+                let children = methods
+                    .iter()
+                    .map(|m| {
+                        let m = &m.method;
+                        let kind = if m.has_self {
+                            SymbolKind::METHOD
+                        } else {
+                            SymbolKind::FUNCTION
+                        };
+                        symbol(m.name.to_string(), kind, None, m.name_span, None)
+                    })
+                    .collect();
+                symbol(
+                    name.to_string(),
+                    SymbolKind::INTERFACE,
+                    None,
+                    *name_span,
+                    Some(children),
+                )
+            }
             Definition::Impl {
-                target, methods, ..
+                trait_,
+                target,
+                methods,
+                ..
             } => {
                 let children: Vec<DocumentSymbol> = methods
                     .iter()
@@ -119,13 +148,11 @@ pub fn outline(text: &str) -> Vec<DocumentSymbol> {
                     (Some(first), Some(last)) => first.name_span.to(last.name_span),
                     _ => target_span(target).unwrap_or_else(empty_span),
                 };
-                symbol(
-                    format!("impl {target}"),
-                    SymbolKind::NAMESPACE,
-                    None,
-                    span,
-                    Some(children),
-                )
+                let title = match trait_ {
+                    Some(t) => format!("impl {t} for {target}"),
+                    None => format!("impl {target}"),
+                };
+                symbol(title, SymbolKind::NAMESPACE, None, span, Some(children))
             }
         })
         .collect()

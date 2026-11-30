@@ -45,6 +45,7 @@ mod info;
 mod methods;
 #[cfg(test)]
 mod tests;
+mod traits;
 
 use data::{DeferredBound, EnumInfo, StructInfo};
 pub use info::{Info, Member, MemberKind};
@@ -467,6 +468,11 @@ pub struct Checker {
     methods: HashMap<Id, HashMap<Id, MethodInfo>>,
     structs: HashMap<Id, StructInfo>,
     enums: HashMap<Id, EnumInfo>,
+    traits: HashMap<Id, traits::TraitInfo>,
+    /// The impls of traits, by trait and then type.
+    impls: HashMap<(Id, Id), traits::ImplInfo>,
+    /// The type `Self` names, in an impl.
+    self_ty: Option<Ty>,
     /// The type parameters in scope: those of the definition being checked.
     type_params: Vec<Generic>,
     /// While struct and enum definitions are declared: the type arguments
@@ -507,6 +513,7 @@ impl Checker {
         let mut checker = Self::bare();
         let prelude = Program::new(prelude::definitions());
         checker.declare_types(&prelude);
+        checker.declare_traits(&prelude);
         checker.declare_impls(&prelude);
         assert!(
             checker.errors.is_empty(),
@@ -535,6 +542,9 @@ impl Checker {
             methods: HashMap::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
+            traits: HashMap::new(),
+            impls: HashMap::new(),
+            self_ty: None,
             type_params: Vec::new(),
             deferred_bounds: None,
             loop_depth: 0,
@@ -625,6 +635,7 @@ impl Checker {
 
     fn program(&mut self, program: &Program) {
         self.declare_types(program);
+        self.declare_traits(program);
         let method_bodies = self.declare_impls(program);
 
         // Declare every function first, so bodies can call functions defined

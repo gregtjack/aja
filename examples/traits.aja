@@ -1,0 +1,59 @@
+// Traits: a trait lists methods a type can have, and `impl Trait for Type`
+// gives them. `Self` in a trait is the type that implements it. A trait's
+// methods are called with `.`, like a type's own.
+
+trait Shape {
+    fn area(self) -> float;
+    fn scaled(self, k: float) -> Self;
+}
+
+// A trait can require others: every `Labelled` type is a `Shape` too.
+trait Labelled: Shape {
+    fn label(self) -> str;
+}
+
+// A trait can take type parameters, which each impl gives once.
+trait Into<T> {
+    fn into(self) -> T;
+}
+
+struct Circle { r: float }
+struct Rect { w: float, h: float }
+
+impl Shape for Circle {
+    fn area(self) -> float { 3.14159 * self.r * self.r }
+    fn scaled(self, k: float) -> Self { Circle { r: self.r * k } }
+}
+
+impl Labelled for Circle {
+    fn label(self) -> str { "circle of radius {self.r}" }
+}
+
+impl Shape for Rect {
+    fn area(self) -> float { self.w * self.h }
+    fn scaled(self, k: float) -> Self { Rect { w: self.w * k, h: self.h * k } }
+}
+
+impl Into<Circle> for Rect {
+    // The circle with the same area.
+    fn into(self) -> Circle { Circle { r: (self.area() / 3.14159).sqrt() } }
+}
+
+// The file that defines a trait can implement it for any type, built-in
+// ones too.
+impl Into<float> for int {
+    fn into(self) -> float { self.to_float() }
+}
+
+fn main() {
+    let c = Circle { r: 1.0 }.scaled(2.0);
+    println(c.label());
+    println("area {c.area().round()}");
+
+    let r = Rect { w: 2.0, h: 8.0 };
+    let same: Circle = r.into();
+    println("a {r.w} by {r.h} rectangle has the area of a circle of radius {same.r.round()}");
+
+    let x: float = 3.into();
+    println(x / 2.0);
+}

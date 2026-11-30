@@ -17,7 +17,7 @@ use std::collections::{HashMap, HashSet};
 use super::{file_name, Module};
 use crate::{
     ast::{
-        types::Type, Definition, Expr, Expression, Id, Pattern, PatternKind, Program, Span,
+        types::Type, Definition, Expr, Expression, Id, Method, Pattern, PatternKind, Program, Span,
         Statement, TypeParam,
     },
     builtins::BUILTINS,
@@ -91,9 +91,9 @@ fn collect_items(module: &Module) -> Items {
     for def in &module.program.definitions {
         let (map, name, public) = match def {
             Definition::Function { name, public, .. } => (&mut items.values, name, *public),
-            Definition::Struct { name, public, .. } | Definition::Enum { name, public, .. } => {
-                (&mut items.types, name, *public)
-            }
+            Definition::Struct { name, public, .. }
+            | Definition::Enum { name, public, .. }
+            | Definition::Trait { name, public, .. } => (&mut items.types, name, *public),
             Definition::Impl { .. } => continue,
         };
         // A second definition of a name keeps the first; the checker
@@ -120,6 +120,9 @@ fn reserved_names(module: &Module, errors: &mut Vec<Diagnostic>) {
                 name, name_span, ..
             }
             | Definition::Enum {
+                name, name_span, ..
+            }
+            | Definition::Trait {
                 name, name_span, ..
             } => (name, *name_span, true),
             Definition::Impl { .. } => continue,
@@ -567,7 +570,7 @@ impl<'a> Resolver<'a> {
                     self.native_here(m.native, m.name_span);
                 }
             }
-            Definition::Enum { .. } => {}
+            Definition::Enum { .. } | Definition::Trait { .. } => {}
         }
         match def {
             Definition::Function {
@@ -624,34 +627,77 @@ impl<'a> Resolver<'a> {
                     }
                 });
             }
+            Definition::Trait {
+                name,
+                type_params,
+                supers,
+                methods,
+                ..
+            } => {
+                *name = self.types[&*name].clone();
+                for (s, span) in supers.iter_mut() {
+                    if let Some(global) = self.type_name(s, *span) {
+                        *s = global;
+                    }
+                }
+                self.with_self(|r| {
+                    r.with_type_params(type_params, |r| {
+                        for m in methods {
+                            r.method(&mut m.method);
+                        }
+                    })
+                });
+            }
             Definition::Impl {
                 type_params,
+                trait_,
                 target,
                 methods,
             } => self.with_type_params(type_params, |r| {
                 let written = target.to_string();
                 r.ty(target);
-                r.impl_here(target, &written);
-                for m in methods {
-                    r.with_type_params(&m.type_params, |r| {
-                        for p in m.params.iter_mut() {
-                            if let Some(t) = &mut p.t {
-                                r.ty(t);
-                            }
-                        }
-                        if let Some(t) = &mut m.rtype {
-                            r.ty(t);
-                        }
-                        r.scoped(|r| {
-                            for p in &m.params {
-                                r.bind(&p.name);
-                            }
-                            r.stmt(&mut m.body);
-                        });
-                    });
+                match trait_ {
+                    // Which file an impl of a trait may be in depends on
+                    // where the trait is too, which the checker decides.
+                    Some(t) => r.ty(t),
+                    None => r.impl_here(target, &written),
                 }
+                r.with_self(|r| {
+                    for m in methods {
+                        r.method(m);
+                    }
+                });
             }),
         }
+    }
+
+    /// A function in an impl or a trait.
+    fn method(&mut self, m: &mut Method) {
+        self.with_type_params(&m.type_params, |r| {
+            for p in m.params.iter_mut() {
+                if let Some(t) = &mut p.t {
+                    r.ty(t);
+                }
+            }
+            if let Some(t) = &mut m.rtype {
+                r.ty(t);
+            }
+            r.scoped(|r| {
+                for p in &m.params {
+                    r.bind(&p.name);
+                }
+                r.stmt(&mut m.body);
+            });
+        });
+    }
+
+    /// Run `f` where `Self` names a type: in an impl or a trait, where the
+    /// checker decides which type it is.
+    fn with_self<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        self.type_params.push(Id::from("Self"));
+        let r = f(self);
+        self.type_params.pop();
+        r
     }
 
     /// Report an impl for a type that another module defines.

@@ -396,6 +396,46 @@ fn methods_live_with_their_type() {
 }
 
 #[test]
+fn traits_are_imported_and_implemented_in_their_modules() {
+    let traits = "pub trait Named { fn name(self) -> str; }
+                  pub struct Tag { pub n: int }
+                  impl Named for Tag { fn name(self) -> str { \"tag\" } }";
+    let boxes = "pub struct Box { pub v: int }";
+    // With the type, or with the trait.
+    let fs = [
+        (
+            "main.aja",
+            "import traits::{Named, Tag}; struct Mine { a: int }
+             impl Named for Mine { fn name(self) -> str { \"mine\" } }
+             fn main() -> int { Mine { a: 1 }.name().len() + Tag { n: 1 }.name().len() }",
+        ),
+        ("traits.aja", traits),
+    ];
+    assert_eq!(value(&fs), "7");
+    // Neither: an impl elsewhere would be one more place to look.
+    let fs = [
+        (
+            "main.aja",
+            "import traits::Named; import boxes::Box;
+             impl Named for Box { fn name(self) -> str { \"box\" } }
+             fn main() {}",
+        ),
+        ("traits.aja", traits),
+        ("boxes.aja", boxes),
+    ];
+    assert_eq!(
+        errors(&fs),
+        ["an impl of 'Named' for 'Box' must be in module 'traits', where 'Named' is defined, or in module 'boxes', where 'Box' is defined"]
+    );
+    // A private trait can't be named elsewhere.
+    let fs = [
+        ("main.aja", "import traits::Hidden; fn main() {}"),
+        ("traits.aja", "trait Hidden { fn f(self); }"),
+    ];
+    assert_eq!(errors(&fs).len(), 1);
+}
+
+#[test]
 fn modules_cannot_take_reserved_names() {
     let fs = [
         ("main.aja", "import m; fn main() {}"),
