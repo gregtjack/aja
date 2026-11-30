@@ -1,80 +1,135 @@
 ---
+title: Values and variables
 order: 1
 ---
 
-# The basics
+# Values and variables
 
-## Types and values
+## Kinds of values
 
-| Type | Literal examples | Notes |
-|------|------------------|-------|
-| `int` | `42`, `-7`, `1_000` | 64-bit signed integer |
-| `float` | `3.14`, `-0.5` | 64-bit float |
-| `bool` | `true`, `false` | |
-| `str` | `"hi\n"`, `"x is {x}"` | UTF-8 text |
-| `void` | `void` | No value: what statements and functions without `-> T` give |
-| `List<T>` | `[1, 2, 3]`, `[]` | Immutable |
+| Type | What it holds | Examples |
+|------|---------------|----------|
+| `int` | Whole numbers | `42`, `-7`, `1_000_000`, `0xff`, `0b1010` |
+| `float` | Numbers with a fractional part | `3.14`, `-0.5`, `2.0` |
+| `bool` | True or false | `true`, `false` |
+| `str` | Text | `"hello"`, `"line\n"` |
+| `void` | Nothing | `void` |
 
-Arithmetic needs both operands to be the same numeric type: there is no
-implicit conversion between `int` and `float`.
+An `int` is a 64-bit signed integer. Underscores in numbers are ignored.
+Integers can also be written in hexadecimal (`0xff`), octal (`0o17`), or
+binary (`0b1010`).
 
-## Variables
+`void` is the value of expressions that produce nothing, such as a call
+to a function with no return type.
 
-`let` declares an immutable variable, and `var` a mutable one, which `=`
-assigns:
+[Lists](lists.md), [structs, enums, and tuples](data.md), and
+[functions](functions.md) have their own pages.
+
+## Naming values: `let` and `var`
+
+`let` names a value:
 
 ```aja
 let name = "Ada";
+let year = 1815;
+```
+
+A `let` can't be reassigned. A `var` can, with `=`:
+
+```aja
 var count = 0;
 count = count + 1;
 ```
 
-Blocks have their own scope, and a later `let` with the same name shadows
-the earlier one.
-
-## Functions and closures
-
-Top-level functions annotate every parameter. A function with no `-> T`
-returns `void`. Blocks are expressions: the last expression, without a `;`,
-is the block's value.
+A variable's type is inferred from its value. You can also write it after
+a colon:
 
 ```aja
-fn apply(f: (int) -> int, x: int) -> int {
-    f(x)
-}
-
-fn main() {
-    let twice = fn(f, x) { f(f(x)) };   // f: (int) -> int, x: int
-    println(twice(fn(y) { y * 2 }, 3));  // 12
-}
+let ratio: float = 0.5;
+let names: List<str> = [];
 ```
 
-Inside a body, types are inferred: closures need no annotations when their
-uses decide them. Calls in tail position are guaranteed tail calls, so tail
-recursion runs in constant space.
-
-## Strings
-
-A string can hold expressions in braces, each turned into a string and put
-in its place:
+Declaring a variable again with the same name shadows the earlier one:
 
 ```aja
-let name = "Ada";
-println("{name} is {age + 1} next year");
-println("a literal \{brace}");
+let input = "  42 ";
+let input = input.trim();
 ```
 
-Strings have methods: `len`, `contains`, `find`, `slice`, `split`, `trim`,
-`replace`, `to_upper`, and more. Positions count characters, not bytes.
+A variable is in scope until the end of the block that declares it.
 
-> **Building a long string a piece at a time?** Push the pieces onto a list
-> and `join` them once. `s = s + piece` in a loop copies all of `s` each
-> time.
+## Arithmetic
 
-## Control flow
+`+`, `-`, `*`, `/`, and `%` (remainder) work on numbers. Both operands
+must have the same type; there is no implicit conversion between `int`
+and `float`:
 
-- `if cond { ... } else { ... }` is an expression; chain with `else if`.
-- `while cond { ... }` and `for x in values { ... }` loop, with `break` and
-  `continue`.
-- `a..b` counts from `a` up to, but not including, `b`.
-- `defer expr;` runs code when its block is left, however it's left.
+```aja
+let items = 7;
+let share = items.to_float() / 2.0;   // 3.5
+let whole = share.to_int();           // 3
+```
+
+Integer division truncates toward zero: `7 / 2` is `3`, and `-7 / 2` is
+`-3`.
+
+Integer division or remainder by zero, and integer overflow, stop the
+program with an error. Float arithmetic follows IEEE 754, so `1.0 / 0.0`
+is infinity.
+
+## Comparing and combining
+
+| Operators | Meaning |
+|-----------|---------|
+| `==`, `!=` | Equal, not equal. Works on almost anything, including lists and structs. |
+| `<`, `<=`, `>`, `>=` | Ordering, for numbers, strings, and more |
+| `&&`, `\|\|`, `!` | And, or, not, on `bool`s |
+
+`&&` and `||` short-circuit, so `i < xs.len() && xs[i] > 0` is safe.
+
+Strings compare alphabetically, by character: `"apple" < "banana"`.
+
+### Bitwise operators
+
+The bitwise operators on `int` are `&`, `|`, `^` (exclusive or), `~`
+(complement), `<<`, and `>>`. Unlike in C, they bind more tightly than
+comparisons: `x & 1 == 0` means `(x & 1) == 0`.
+
+## Number methods
+
+Numbers have methods, called with a dot:
+
+```aja
+println((-5).abs());        // 5
+println(3.max(10));         // 10
+println(15.clamp(0, 10));   // 10
+println(2.pow(10));         // 1024
+println(2.5.floor());       // 2.0
+println(9.0.sqrt());        // 3.0
+```
+
+A minus sign applies after a method call, so write `(-5).abs()`:
+`-5.abs()` means `-(5.abs())`. The [prelude
+reference](../library/prelude.md#numbers) lists every method.
+
+## Printing
+
+`println` prints its arguments separated by spaces, followed by a
+newline. `print` omits the newline.
+
+```aja
+println("total:", 3 + 4);   // total: 7
+print("no newline");
+```
+
+String interpolation, `"total: {3 + 4}"`, is usually clearer. See
+[Strings](strings.md).
+
+## Comments
+
+Comments start with `//` and run to the end of the line:
+
+```aja
+// This whole line is a comment.
+let x = 1;  // So is the rest of this one.
+```

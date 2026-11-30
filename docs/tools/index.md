@@ -1,13 +1,12 @@
 ---
 title: Tools
-order: 2
+order: 3
 ---
 
 # Tools
 
-Programs that come with Aja, or are written in it:
-
-- `aja`, the compiler, interpreter, test runner, and language server (see
-  [Getting started](../getting-started.md)).
-- [ajapress](ajapress.md), the static site generator these pages are built
-  with.
+- [The `aja` command](command.md): running, building, checking, and
+  testing programs, and the REPL.
+- [Editors](editors.md): VS Code and other LSP editors.
+- [ajapress](ajapress.md): the static site generator, written in Aja,
+  that builds these pages.

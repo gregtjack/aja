@@ -1,51 +1,46 @@
 ---
 title: Aja
-description: Aja is a small, statically typed, expression-oriented programming language.
+description: Aja is a small, statically typed programming language.
 ---
 
 # Aja
 
-Aja is a small, expression-oriented programming language. The goal is the
-language that is easiest for humans and agents to write correctly:
-**statically typed with inference**, garbage collected, with **green-thread
-concurrency**, running on a bytecode VM during development and compiled
-ahead of time to native code through Cranelift.
+Aja is a small, statically typed programming language. Types are checked
+before a program runs and inferred inside function bodies. Values are
+immutable, missing values and failures are expressed with `Option` and
+`Result`, and programs compile to native executables.
 
 ```aja
-fn fact(n: int) -> int {
-    if n == 0 { return 1; }
-    n * fact(n - 1)
-}
+import std::collections::{Map};
+
+struct Order { customer: str, total: int }
 
 fn main() {
-    let add = fn(a: int, b: int) -> int { a + b };
-    for i in 0..3 {
-        println("i = {i}");
+    let orders = [
+        Order { customer: "Ada", total: 30 },
+        Order { customer: "Grace", total: 45 },
+        Order { customer: "Ada", total: 12 },
+    ];
+
+    var spent = Map::new();
+    for o in orders {
+        spent = spent.update(o.customer, fn(t) { Some(t.unwrap_or(0) + o.total) });
     }
-    println("5! + 1 = {add(fact(5), 1)}");
+
+    for name in spent.keys().sort() {
+        println("{name} spent {spent.get(name).unwrap_or(0)}");
+    }
 }
 ```
 
-## What it's like
+The standard library covers files, collections, time, TCP, HTTP, and
+testing. Concurrency uses lightweight tasks and channels.
 
-- **Every value has one static type**, worked out for you inside function
-  bodies. There is no `any`, no null, and no exceptions: a value that may be
-  missing is an `Option`, and something that can fail returns a `Result`.
-- **Values don't change.** Lists, maps, and sets are persistent: `push` and
-  `insert` give a new one that shares almost everything with the old.
-  Mutable state is a `var`, and a `var` belongs to one task.
-- **`match` is exhaustive**, so adding a variant points you at every place
-  that has to handle it.
-- **Errors say what to do.** Compile errors point at the code, say what was
-  expected and what was found, and suggest a fix.
+## Documentation
 
-## Where to go next
-
-1. [Get started](getting-started.md): build Aja and run a program.
-2. Read about [the basics](language/basics.md) of the language, then
-   [structs, enums, and `match`](language/data.md).
-3. See how [errors](language/errors.md) work, with `Option`, `Result`,
-   and `?`.
-
-> These pages are built from Markdown by [ajapress](tools/ajapress.md), a
-> static site generator written in Aja.
+- [Getting started](getting-started.md): installing Aja and running a
+  program.
+- [The language](language/index.md): the language, one topic per page.
+- [The standard library](library/index.md): a reference for each module.
+- [Tools](tools/index.md): the `aja` command, editor support, and the
+  REPL.

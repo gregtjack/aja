@@ -1,5 +1,5 @@
 ---
-order: 1
+order: 3
 description: How to write and build documentation pages with ajapress, the static site generator written in Aja.
 ---
 

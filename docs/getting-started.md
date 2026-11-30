@@ -1,23 +1,35 @@
 ---
 order: 1
+description: Install Aja, write your first program, and run it.
 ---
 
 # Getting started
 
-Aja is written in Rust, so building it needs a Rust toolchain. A Nix flake
-(`flake.nix`, with `.envrc` for direnv) gives a shell with Rust and
-`rust-analyzer`.
+## Install Aja
+
+Aja is built from source with Rust (install it from
+[rustup.rs](https://rustup.rs)). In a clone of the repository, run:
 
 ```bash
 cargo build --release
 ```
 
-That builds the `aja` tool, in `target/release/aja`. Compiling to a native
-executable also needs a C compiler, `cc`, to link.
+This builds `target/release/aja`. Add its directory to your `PATH`:
+
+```bash
+export PATH="$PWD/target/release:$PATH"
+```
+
+Compiling programs to executables also needs a C compiler, `cc`, for
+linking. On macOS, install the Xcode command line tools
+(`xcode-select --install`); on Linux, install `gcc` or `clang`.
+
+With Nix, `nix develop` (or direnv, using the `.envrc`) gives you a
+shell with Rust and the other tools needed.
 
 ## Your first program
 
-Save this as `hello.aja`:
+Make a file called `hello.aja`:
 
 ```aja
 fn main() {
@@ -26,30 +38,105 @@ fn main() {
 }
 ```
 
-Then run it:
+and run it:
 
 ```bash
 aja run hello.aja
 ```
 
-Execution starts at `fn main`, which takes no parameters. Its value isn't
-printed, so use `println` for output.
+```text
+Hello, world!
+```
 
-## The `aja` tool
+A program starts at its `main` function. `let` names a value, and
+`{name}` inside a string inserts it.
 
-| Command | What it does |
-|---|---|
-| `aja run main.aja [args]` | Compiles the program to a native executable, runs it, and removes it afterwards |
-| `aja build main.aja [-o out]` | Compiles the program to a native executable and keeps it |
-| `aja check main.aja` | Type-checks the program and the modules it imports, and prints the errors |
-| `aja test main.aja [filter]` | Runs the `test` blocks in the program and its modules |
-| `aja repl` | Starts an interactive session |
-| `aja lsp` | Starts the language server, for an editor to run |
-| `aja main.aja [args]` | Runs the program on the bytecode interpreter |
+`aja run` compiles the program to native code and runs it.
+`aja hello.aja`, without `run`, runs it on the interpreter instead, which
+starts a little sooner. The program behaves the same either way.
 
-## Editors
+## A longer example
 
-`editors/vscode` is a VS Code extension with syntax highlighting and the
-language server. For other editors, point the LSP client at the command
-`aja lsp` for `.aja` files. It gives diagnostics as you type, hover,
-go to definition, find references, completion, and the file's outline.
+This program reads text from standard input and prints its five most
+common words:
+
+```aja
+import std::collections::{Map};
+import std::io;
+
+// How many times each word appears in `text`.
+fn count_words(text: str) -> Map<str, int> {
+    var counts = Map::new();
+    for word in text.to_lower().words() {
+        counts = counts.update(word, fn(n) { Some(n.unwrap_or(0) + 1) });
+    }
+    counts
+}
+
+fn main() -> Result<void, io::Error> {
+    let text = io::stdin().read_to_string()?;
+    let counts = count_words(text);
+    // Most common first, and alphabetically when the counts are equal.
+    let ranked = counts.to_list().sort_by(fn(a, b) {
+        b.1.compare(a.1).then(a.0.compare(b.0))
+    });
+    for (word, n) in ranked.slice(0, ranked.len().min(5)) {
+        println("{n}  {word}");
+    }
+    Ok(void)
+}
+```
+
+```bash
+echo "the cat and the hat and the bat" | aja run words.aja
+```
+
+```text
+3  the
+2  and
+1  bat
+1  cat
+1  hat
+```
+
+[The language](language/index.md) pages explain each part of it.
+
+## When something's wrong
+
+Aja checks the whole program before running it, and reports every error
+it finds:
+
+```aja
+fn main() {
+    let count = 3;
+    println(cuont + 1);
+    let name = "ada";
+    println(name.to_uper());
+}
+```
+
+```text
+error: cannot find variable 'cuont' in this scope
+ --> main.aja:3:13
+  |
+3 |     println(cuont + 1);
+  |             ^^^^^
+  = help: declare it first with `let cuont = ...;`
+
+error: str has no method 'to_uper'
+ --> main.aja:5:18
+  |
+5 |     println(name.to_uper());
+  |                  ^^^^^^^
+  = help: a method with a similar name exists: 'to_upper'
+
+2 errors found
+```
+
+`aja check main.aja` checks a program without running it.
+
+## Where next
+
+- [The language](language/index.md)
+- [The standard library](library/index.md)
+- [Tools](tools/index.md): the `aja` command, editors, and the REPL.
