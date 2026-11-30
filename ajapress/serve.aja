@@ -1,0 +1,202 @@
+// `ajapress serve`: build the site, serve it, and rebuild it when its
+// pages or theme change, reloading the pages open in a browser.
+//
+//     watcher of src ───┐ Changed                 ┌── reply: build number
+//     watcher of theme ─┴──────────► builder task ◄┘ Wait(since, reply)
+//                                    (rebuilds;     ▲
+//                                    owns the       │ GET /__ajapress/reload?since=N
+//                                    build number)  │
+//                                               page in a browser
+//
+// Each page served gets a small script that asks the server for the next
+// build after the one it was served from. The request waits, in its
+// connection's task, until the builder says there is one; then the page
+// reloads.
+
+import site;
+import std::channel;
+import std::fs;
+import std::http::{Request, Response};
+import std::http;
+import std::io;
+import std::net;
+import std::task;
+import std::testing::{assert_eq};
+
+enum Msg {
+    // These paths changed, so the site should be built again.
+    Changed(List<str>),
+    // Send the number of the build after `since` on the channel, now if
+    // there has been one, or once there is. `since` -1 asks for the
+    // current one.
+    Wait(int, channel::Sender<int>),
+}
+
+// Build the site, saying how it went.
+pub fn build(src: str, out: str, theme: Option<str>) -> Result<void, str> {
+    let start = clock();
+    let summary = site::build(src, out, theme)?;
+    let s = if summary.pages == 1 { "" } else { "s" };
+    println("built {summary.pages} page{s} and copied {summary.files} files into {out} in {clock() - start} ms");
+    Ok(void)
+}
+
+fn lift<T>(r: Result<T, io::Error>) -> Result<T, str> {
+    r.map_err(fn(e: io::Error) -> str { e.message })
+}
+
+pub fn serve(src: str, out: str, theme: Option<str>, port: int) -> Result<void, str> {
+    build(src, out, theme)?;
+    let theme_dir = site::theme_dir(src, theme)?;
+    let addr = "127.0.0.1:{port}";
+    let listener = lift(net::listen(addr))?;
+    let pages = lift(fs::watch(src))?;
+    let styles = lift(fs::watch(theme_dir))?;
+    println("serving {out} at http://{addr}/, and rebuilding when {src} or {theme_dir} change (Ctrl-C to stop)");
+
+    let (tx, rx): (channel::Sender<Msg>, channel::Receiver<Msg>) = channel::new(64);
+    task::scope(fn(s) {
+        s.spawn(fn() { builder(rx, src, out, theme) });
+        s.spawn(fn() { forward(pages, out, tx) });
+        s.spawn(fn() { forward(styles, out, tx) });
+        http::serve(listener, fn(req: Request) -> Response { respond(out, tx, req) });
+    });
+    Ok(void)
+}
+
+// Tell the builder about each batch of changes that matter to the site.
+fn forward(watcher: fs::Watcher, out: str, tx: channel::Sender<Msg>) {
+    for changes in watcher {
+        let paths = changes
+            .map(fn(c: fs::Change) -> str { c.path })
+            .filter(fn(p: str) -> bool { matters(watcher.path, out, p) });
+        if !paths.is_empty() {
+            let _ = tx.send(Msg::Changed(paths));
+        }
+    }
+}
+
+// Whether a change to `path`, under the watched `root`, can change the
+// site: not one in the output, nor one whose name, or a directory's on the
+// way to it, starts with `_` or `.`, which builds leave out (and editors
+// use for their temporary files).
+fn matters(root: str, out: str, path: str) -> bool {
+    if path == out || path.starts_with(out + "/") {
+        return false;
+    }
+    let rel = if path.starts_with(root) { path.slice(root.len(), path.len()) } else { path };
+    !rel.split("/").any(fn(part: str) -> bool { part.starts_with("_") || part.starts_with(".") })
+}
+
+// The one task that builds the site after the first build, so two builds
+// never run at once, and that owns the build number.
+fn builder(rx: channel::Receiver<Msg>, src: str, out: str, theme: Option<str>) {
+    var number = 0;
+    var waiting: List<channel::Sender<int>> = [];
+    for msg in rx {
+        match msg {
+            Msg::Changed(paths) => {
+                let more = if paths.len() > 1 { " and {paths.len() - 1} more" } else { "" };
+                println("{paths[0]}{more} changed");
+                match build(src, out, theme) {
+                    Ok(_) => {
+                        number = number + 1;
+                        for w in waiting { let _ = w.send(number); }
+                        waiting = [];
+                    }
+                    // The last site stays, and so do the pages showing it.
+                    Err(e) => println("could not rebuild: {e}"),
+                }
+            }
+            Msg::Wait(since, reply) => {
+                if since != number {
+                    let _ = reply.send(number);
+                } else {
+                    waiting = waiting.push(reply);
+                }
+            }
+        }
+    }
+}
+
+// Ask the builder for the number of the build after `since`, waiting for
+// it if need be.
+fn build_after(tx: channel::Sender<Msg>, since: int) -> int {
+    let (reply, answer): (channel::Sender<int>, channel::Receiver<int>) = channel::new(1);
+    let _ = tx.send(Msg::Wait(since, reply));
+    answer.recv().unwrap_or(since)
+}
+
+fn content_type(path: str) -> str {
+    let ext = path.split(".").last().unwrap_or("");
+    match ext {
+        "html" => "text/html; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        _ => "text/plain; charset=utf-8",
+    }
+}
+
+// The script each page gets, which reloads it once there is a build after
+// `number`. If the server goes away, it tries again each second.
+fn reload_script(number: int) -> str {
+    "<script>(function () \{
+  var built = {number};
+  function wait() \{
+    fetch(\"/__ajapress/reload?since=\" + built, \{ cache: \"no-store\" })
+      .then(function (r) \{ return r.text(); })
+      .then(function (t) \{ if (Number(t) !== built) location.reload(); else wait(); },
+            function () \{ setTimeout(wait, 1000); });
+  }
+  wait();
+})();</script>"
+}
+
+// The page a request asks for, from `out`, or, for the reload script, the
+// number of the next build.
+fn respond(out: str, tx: channel::Sender<Msg>, req: Request) -> Response {
+    if req.method != "GET" && req.method != "HEAD" {
+        return Response::text(405, "only GET and HEAD\n");
+    }
+    if req.path == "/__ajapress/reload" {
+        let since = req.query.get("since").and_then(fn(s: str) -> Option<int> { s.parse_int() }).unwrap_or(-1);
+        return Response::text(200, "{build_after(tx, since)}").with_header("Cache-Control", "no-store");
+    }
+    let rel = req.path.slice(1, req.path.len());
+    if rel.split("/").contains("..") {
+        return Response::text(404, "not found\n");
+    }
+    let path = site::join(out, rel);
+    if rel != "" && !rel.ends_with("/") && fs::is_dir(path) {
+        return Response::redirect(req.path + "/");
+    }
+    let path = if rel == "" || rel.ends_with("/") { site::join(path, "index.html") } else { path };
+    match fs::read_to_string(path) {
+        Ok(body) => {
+            let body = if path.ends_with(".html") {
+                body.replace("</body>", reload_script(build_after(tx, -1)) + "\n</body>")
+            } else {
+                body
+            };
+            Response::new(200, body)
+                .with_header("Content-Type", content_type(path))
+                .with_header("Cache-Control", "no-store")
+        }
+        Err(e) => match e.kind {
+            io::ErrorKind::InvalidData => Response::text(415, "ajapress serve only serves text files, and {rel} isn't one\n"),
+            _ => Response::html(404, "<!doctype html><title>Not found</title><p>There is no page at {req.path}. <a href=\"/\">Home</a></p>"),
+        },
+    }
+}
+
+test "which changes matter" {
+    assert_eq(matters("docs", "docs/_site", "docs/index.md"), true);
+    assert_eq(matters("docs", "docs/_site", "docs/guide/a.md"), true);
+    assert_eq(matters("docs", "docs/_site", "docs/_site/index.html"), false);
+    assert_eq(matters("docs", "docs/_site", "docs/_drafts/a.md"), false);
+    assert_eq(matters("docs", "docs/_site", "docs/.a.md.swp"), false);
+    assert_eq(matters("../theme", "docs/_site", "../theme/assets/style.css"), true);
+}

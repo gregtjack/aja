@@ -1,0 +1,438 @@
+// Building a site: every Markdown page in a source directory becomes an
+// HTML page in the output directory, put in the theme's layout, and every
+// other file is copied as it is.
+//
+//     docs/                      docs/_site/
+//       ajapress.conf              index.html
+//       index.md          ──►      guide/index.html
+//       guide/index.md             guide/strings.html
+//       guide/strings.md           logo.svg
+//       logo.svg                   assets/ (the theme's)
+//
+// Names starting with `_` or `.` are left out, so `_site` and `_drafts`
+// aren't pages.
+
+import html;
+import markdown;
+import std::collections::{Map};
+import std::fs;
+import std::io;
+import std::testing::{assert_eq};
+
+pub struct Config {
+    // The site's name, at the top of every page.
+    pub title: str,
+    // What the site is, for search engines: each page's `description`
+    // unless it gives its own.
+    pub description: str,
+    // The directory with the theme's `layout.html` and `assets/`.
+    pub theme: str,
+}
+
+struct Page {
+    // "guide/strings.md", in the source directory.
+    src: str,
+    // "guide/strings.html", in the output directory.
+    out: str,
+    // "guide" for a page in `guide/`, or "" for one at the top.
+    section: str,
+    title: str,
+    order: int,
+    description: str,
+    doc: markdown::Doc,
+}
+
+// What a build made.
+pub struct Summary {
+    pub pages: int,
+    pub files: int,
+}
+
+// The name of the file that marks a directory as one ajapress made, and
+// can replace.
+fn marker() -> str {
+    ".ajapress"
+}
+
+fn lift<T>(r: Result<T, io::Error>) -> Result<T, str> {
+    r.map_err(fn(e: io::Error) -> str { e.message })
+}
+
+// ---- Paths ----
+
+pub fn join(a: str, b: str) -> str {
+    if a == "" || a == "." { b } else if b == "" { a } else if a.ends_with("/") { a + b } else { a + "/" + b }
+}
+
+fn parent(path: str) -> str {
+    let parts = path.split("/");
+    "/".join(parts.slice(0, parts.len() - 1))
+}
+
+// "guide/strings.md" gives "strings".
+fn stem(path: str) -> str {
+    let name = path.split("/").last().unwrap_or(path);
+    match name.find(".") {
+        Some(k) => name.slice(0, k),
+        None => name,
+    }
+}
+
+// "getting-started" gives "Getting started".
+fn humanize(name: str) -> str {
+    let words = name.replace("-", " ").replace("_", " ").trim();
+    if words == "" { return words; }
+    words.slice(0, 1).to_upper() + words.slice(1, words.len())
+}
+
+// The files under `dir/rel`, as paths relative to `dir`, sorted, leaving
+// out names that start with `_` or `.`, the config file, and `skip`.
+fn walk(dir: str, rel: str, skip: str) -> Result<List<str>, str> {
+    var files: List<str> = [];
+    for name in lift(fs::read_dir(join(dir, rel)))? {
+        let path = join(rel, name);
+        let full = join(dir, path);
+        if name.starts_with("_") || name.starts_with(".") || full == skip {
+            continue;
+        }
+        if fs::is_dir(full) {
+            files = files.concat(walk(dir, path, skip)?);
+        } else if path != "ajapress.conf" {
+            files = files.push(path);
+        }
+    }
+    Ok(files)
+}
+
+fn write_file(path: str, text: str) -> Result<void, str> {
+    lift(fs::create_dir_all(parent(path)))?;
+    lift(fs::write(path, text))
+}
+
+fn copy_file(from: str, to: str) -> Result<void, str> {
+    lift(fs::create_dir_all(parent(to)))?;
+    lift(fs::copy(from, to))
+}
+
+// An empty output directory. One already there is replaced only if a build
+// made it, so a mistyped `--out` can't delete something else.
+fn prepare_out(out: str) -> Result<void, str> {
+    if fs::exists(out) {
+        if !fs::is_dir(out) {
+            return Err("'{out}' is a file, not a directory");
+        }
+        let empty = lift(fs::read_dir(out))?.is_empty();
+        if !empty && !fs::exists(join(out, marker())) {
+            return Err("'{out}' isn't empty, and ajapress didn't make it, so it won't replace it");
+        }
+        lift(fs::remove_dir_all(out))?;
+    }
+    lift(fs::create_dir_all(out))?;
+    lift(fs::write(join(out, marker()), "This directory was made by ajapress, and is replaced by each build.\n"))
+}
+
+// ---- Configuration ----
+
+// `key = value` lines, with `#` comments. Paths are relative to the source
+// directory.
+pub fn load_config(src: str) -> Result<Config, str> {
+    var config = Config { title: "Documentation", description: "", theme: join(src, "_theme") };
+    let path = join(src, "ajapress.conf");
+    if !fs::exists(path) {
+        return Ok(config);
+    }
+    let lines = lift(fs::read_lines(path))?;
+    for k in 0..lines.len() {
+        let line = lines[k].trim();
+        if line == "" || line.starts_with("#") { continue; }
+        let (key, value) = match line.find("=") {
+            Some(e) => (line.slice(0, e).trim(), unquote(line.slice(e + 1, line.len()).trim())),
+            None => return Err("{path}:{k + 1}: expected `key = value`, found '{line}'"),
+        };
+        config = match key {
+            "title" => Config { title: value, ..config },
+            "description" => Config { description: value, ..config },
+            "theme" => Config { theme: if value.starts_with("/") { value } else { join(src, value) }, ..config },
+            _ => return Err("{path}:{k + 1}: unknown setting '{key}' (there are title, description, and theme)"),
+        };
+    }
+    Ok(config)
+}
+
+fn unquote(s: str) -> str {
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") { s.slice(1, s.len() - 1) } else { s }
+}
+
+// The `key: value` lines between `---` lines at the top of a page, and the
+// text after them.
+fn front_matter(text: str) -> (Map<str, str>, str) {
+    let lines = text.replace("\r\n", "\n").split("\n");
+    var meta: Map<str, str> = Map::new();
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return (meta, text);
+    }
+    var i = 1;
+    while i < lines.len() && lines[i].trim() != "---" {
+        match lines[i].find(":") {
+            Some(c) => {
+                meta = meta.insert(lines[i].slice(0, c).trim(), unquote(lines[i].slice(c + 1, lines[i].len()).trim()));
+            }
+            None => {}
+        }
+        i = i + 1;
+    }
+    if i >= lines.len() {
+        // No closing `---`: it wasn't front matter after all.
+        return (Map::new(), text);
+    }
+    (meta, "\n".join(lines.slice(i + 1, lines.len())))
+}
+
+// ---- Pages ----
+
+fn load_page(src: str, path: str, default_description: str) -> Result<Page, str> {
+    let (meta, body) = front_matter(lift(fs::read_to_string(join(src, path)))?);
+    let doc = markdown::to_html(body);
+    let h1 = doc.headings.find(fn(h: markdown::Heading) -> bool { h.level == 1 });
+    let title = match meta.get("title") {
+        Some(t) => t,
+        None => match h1 {
+            Some(h) => html::strip_tags(h.html),
+            None => humanize(stem(path)),
+        },
+    };
+    let order = match meta.get("order") {
+        Some(o) => match o.parse_int() {
+            Some(n) => n,
+            None => return Err("{join(src, path)}: `order` should be a number, but is '{o}'"),
+        },
+        None => 1000,
+    };
+    let parts = path.split("/");
+    Ok(Page {
+        src: path,
+        out: path.slice(0, path.len() - 3) + ".html",
+        section: if parts.len() > 1 { parts[0] } else { "" },
+        title,
+        order,
+        description: meta.get("description").unwrap_or(default_description),
+        doc,
+    })
+}
+
+fn is_section_index(p: Page) -> bool {
+    p.section != "" && p.src == p.section + "/index.md"
+}
+
+// The pages in the order the navigation shows them: those at the top
+// first, then each section, ordered by its `index.md`. Within each, the
+// index page comes first, then pages by `order`, then by title.
+fn sort_pages(pages: List<Page>) -> List<Page> {
+    var section_order: Map<str, int> = Map::new();
+    for p in pages {
+        if is_section_index(p) { section_order = section_order.insert(p.section, p.order); }
+    }
+    let key = fn(p: Page) -> (int, int, str, int, int, str) {
+        let index = p.src == "index.md" || is_section_index(p);
+        (
+            if p.section == "" { 0 } else { 1 },
+            section_order.get(p.section).unwrap_or(1000),
+            p.section,
+            if index { 0 } else { 1 },
+            p.order,
+            p.title.to_lower(),
+        )
+    };
+    pages.sort_by(fn(a: Page, b: Page) -> Ordering { key(a).compare(key(b)) })
+}
+
+// ---- Rendering ----
+
+fn link(root: str, p: Page, current: Page, class: str) -> str {
+    let aria = if p.src == current.src { " aria-current=\"page\"" } else { "" };
+    let class_attr = if class == "" { "" } else { " class=\"{class}\"" };
+    "<a{class_attr} href=\"{root}{p.out}\"{aria}>{html::escape(p.title)}</a>"
+}
+
+// The sidebar: a list of pages for each section, under the section's name,
+// which links to its index page if it has one.
+fn nav_html(pages: List<Page>, current: Page, root: str) -> str {
+    var out: List<str> = [];
+    var section = "";
+    var open = false;
+    for p in pages {
+        if p.section != section || !open {
+            if open { out = out.push("</ul>"); }
+            section = p.section;
+            open = true;
+            if section != "" {
+                let label = match pages.find(fn(q: Page) -> bool { q.section == section && is_section_index(q) }) {
+                    Some(index) => link(root, index, current, "nav-section"),
+                    None => "<span class=\"nav-section\">{html::escape(humanize(section))}</span>",
+                };
+                out = out.push(label);
+            }
+            out = out.push("<ul>");
+        }
+        if !is_section_index(p) {
+            out = out.push("<li>{link(root, p, current, "")}</li>");
+        }
+    }
+    if open { out = out.push("</ul>"); }
+    "\n".join(out)
+}
+
+// "On this page": the page's second- and third-level headings, if it has
+// at least two.
+fn toc_html(headings: List<markdown::Heading>) -> str {
+    let shown = headings.filter(fn(h: markdown::Heading) -> bool { h.level == 2 || h.level == 3 });
+    if shown.len() < 2 { return ""; }
+    let items = shown.map(fn(h: markdown::Heading) -> str {
+        "<li class=\"toc-h{h.level}\"><a href=\"#{h.id}\">{html::escape(html::strip_tags(h.html))}</a></li>"
+    });
+    "<nav class=\"toc\" aria-labelledby=\"toc-title\">\n<p class=\"toc-title\" id=\"toc-title\">On this page</p>\n<ul>\n{"\n".join(items)}\n</ul>\n</nav>"
+}
+
+// Links to the pages before and after this one.
+fn pager_html(pages: List<Page>, k: int, root: str) -> str {
+    let prev = if k > 0 {
+        let p = pages[k - 1];
+        "<a class=\"pager-prev\" href=\"{root}{p.out}\"><span>Previous</span>{html::escape(p.title)}</a>"
+    } else { "<span></span>" };
+    let next = if k + 1 < pages.len() {
+        let p = pages[k + 1];
+        "<a class=\"pager-next\" href=\"{root}{p.out}\"><span>Next</span>{html::escape(p.title)}</a>"
+    } else { "<span></span>" };
+    "<nav class=\"pager\" aria-label=\"Pages\">{prev}{next}</nav>"
+}
+
+fn render_page(layout: str, config: Config, pages: List<Page>, k: int) -> str {
+    let p = pages[k];
+    let root = "../".repeat(p.out.split("/").len() - 1);
+    let has_h1 = p.doc.headings.any(fn(h: markdown::Heading) -> bool { h.level == 1 });
+    let content = if has_h1 { p.doc.html } else { "<h1>{html::escape(p.title)}</h1>\n" + p.doc.html };
+    let page_title = if p.src == "index.md" || p.title == config.title { config.title } else { "{p.title} · {config.title}" };
+    fill(layout, Map::from([
+        ("page_title", html::escape(page_title)),
+        ("title", html::escape(p.title)),
+        ("site_title", html::escape(config.title)),
+        ("description", html::escape(p.description)),
+        ("root", root),
+        ("nav", nav_html(pages, p, root)),
+        ("toc", toc_html(p.doc.headings)),
+        ("pager", pager_html(pages, k, root)),
+        ("content", content),
+    ]))
+}
+
+// The template with each `{{name}}` replaced by `vars`' value for it, in
+// one pass, so a value that has `{{` in it stays as it is. A name with no
+// value is left as written.
+pub fn fill(template: str, vars: Map<str, str>) -> str {
+    let cs = template.chars();
+    let n = cs.len();
+    var out: List<str> = [];
+    var start = 0;
+    var i = 0;
+    while i + 1 < n {
+        if cs[i] == "\{" && cs[i + 1] == "\{" {
+            var j = i + 2;
+            while j + 1 < n && !(cs[j] == "}" && cs[j + 1] == "}") { j = j + 1; }
+            if j + 1 >= n { break; }
+            match vars.get("".join(cs.slice(i + 2, j)).trim()) {
+                Some(value) => {
+                    out = out.push("".join(cs.slice(start, i))).push(value);
+                    start = j + 2;
+                }
+                None => {}
+            }
+            i = j + 2;
+        } else {
+            i = i + 1;
+        }
+    }
+    out = out.push("".join(cs.slice(start, n)));
+    "".join(out)
+}
+
+// ---- Building ----
+
+// The theme directory a build uses: `theme` if it is given, and otherwise
+// the one the config names.
+pub fn theme_dir(src: str, theme: Option<str>) -> Result<str, str> {
+    match theme {
+        Some(t) => Ok(t),
+        None => Ok(load_config(src)?.theme),
+    }
+}
+
+// Build the site in `src` into `out`, with the theme in `theme` if it is
+// given, and otherwise the one the config names. Every page is read before
+// `out` is replaced, so a page that can't be built leaves the last site as
+// it was.
+pub fn build(src: str, out: str, theme: Option<str>) -> Result<Summary, str> {
+    if !fs::is_dir(src) {
+        return Err("there is no directory '{src}' to build");
+    }
+    let config = load_config(src)?;
+    let theme = theme.unwrap_or(config.theme);
+    let layout_path = join(theme, "layout.html");
+    if !fs::is_file(layout_path) {
+        return Err("there is no theme at '{theme}' (it needs a layout.html); set `theme` in {join(src, "ajapress.conf")}, or pass --theme");
+    }
+    let layout = lift(fs::read_to_string(layout_path))?;
+    let files = walk(src, "", out)?;
+    var pages: List<Page> = [];
+    for f in files {
+        if f.ends_with(".md") {
+            pages = pages.push(load_page(src, f, config.description)?);
+        }
+    }
+    prepare_out(out)?;
+
+    var copied = 0;
+    for f in files {
+        if !f.ends_with(".md") {
+            copy_file(join(src, f), join(out, f))?;
+            copied = copied + 1;
+        }
+    }
+    let assets = join(theme, "assets");
+    if fs::is_dir(assets) {
+        for f in walk(assets, "", "")? {
+            copy_file(join(assets, f), join(out, join("assets", f)))?;
+            copied = copied + 1;
+        }
+    }
+
+    let pages = sort_pages(pages);
+    for k in 0..pages.len() {
+        write_file(join(out, pages[k].out), render_page(layout, config, pages, k))?;
+    }
+    Ok(Summary { pages: pages.len(), files: copied })
+}
+
+test "fill" {
+    let vars = Map::from([("a", "1"), ("b", "\{\{a}}")]);
+    assert_eq(fill("x\{\{a}}y\{\{ b }}z\{\{c}}", vars), "x1y\{\{a}}z\{\{c}}");
+    assert_eq(fill("\{ \{\{a", vars), "\{ \{\{a");
+}
+
+test "front matter" {
+    let (meta, body) = front_matter("---\ntitle: \"Hi\"\norder: 2\n---\n# Body");
+    assert_eq(meta.get("title"), Some("Hi"));
+    assert_eq(meta.get("order"), Some("2"));
+    assert_eq(body, "# Body");
+    let (none, same) = front_matter("---\nnot closed");
+    assert_eq(none.len(), 0);
+    assert_eq(same, "---\nnot closed");
+}
+
+test "paths" {
+    assert_eq(join("docs", "a.md"), "docs/a.md");
+    assert_eq(join(".", "a.md"), "a.md");
+    assert_eq(parent("a/b/c.html"), "a/b");
+    assert_eq(parent("c.html"), "");
+    assert_eq(stem("guide/getting-started.md"), "getting-started");
+    assert_eq(humanize("getting-started"), "Getting started");
+}

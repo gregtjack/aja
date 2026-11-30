@@ -1,0 +1,155 @@
+// Syntax highlighting for code blocks, done when the site is built so pages
+// need no script for it. Each token is wrapped in a `<span class="tok-...">`
+// that the theme's style sheet colors.
+
+import html;
+import std::collections::{Set};
+import std::testing::{assert_eq};
+
+// `code` as HTML, highlighted if `lang` is one this knows (Aja, and Rust,
+// which looks enough like it), and only escaped otherwise.
+pub fn highlight(code: str, lang: str) -> str {
+    match lang.to_lower() {
+        "aja" | "rust" | "rs" => highlight_aja(code),
+        "sh" | "bash" | "shell" | "console" => highlight_shell(code),
+        _ => html::escape(code),
+    }
+}
+
+fn span(class: str, text: str) -> str {
+    "<span class=\"tok-{class}\">{html::escape(text)}</span>"
+}
+
+fn keywords() -> Set<str> {
+    Set::from([
+        "fn", "let", "var", "if", "else", "while", "for", "in", "return", "break",
+        "continue", "match", "struct", "enum", "impl", "trait", "pub", "import",
+        "test", "defer", "native", "self", "Self", "mut", "use", "mod", "loop",
+        "where", "type", "as", "const", "static",
+    ])
+}
+
+fn literals() -> Set<str> {
+    Set::from(["true", "false", "void", "None", "Some", "Ok", "Err"])
+}
+
+fn builtin_types() -> Set<str> {
+    Set::from(["int", "float", "bool", "str", "i32", "i64", "u8", "u32", "u64", "usize", "f64", "String"])
+}
+
+fn is_ident(c: str) -> bool {
+    html::is_alnum(c) || c == "_"
+}
+
+// The position after the identifier starting at `i`.
+fn ident_end(cs: List<str>, i: int) -> int {
+    var j = i;
+    while j < cs.len() && is_ident(cs[j]) { j = j + 1; }
+    j
+}
+
+fn text(cs: List<str>, start: int, end: int) -> str {
+    "".join(cs.slice(start, end))
+}
+
+fn highlight_aja(code: str) -> str {
+    let cs = code.chars();
+    let n = cs.len();
+    let kw = keywords();
+    let lit = literals();
+    let types = builtin_types();
+    var out: List<str> = [];
+    var i = 0;
+    while i < n {
+        let c = cs[i];
+        if c == "/" && i + 1 < n && cs[i + 1] == "/" {
+            var j = i;
+            while j < n && cs[j] != "\n" { j = j + 1; }
+            out = out.push(span("com", text(cs, i, j)));
+            i = j;
+        } else if c == "\"" {
+            var j = i + 1;
+            while j < n && cs[j] != "\"" {
+                j = if cs[j] == "\\" { j + 2 } else { j + 1 };
+            }
+            let end = (j + 1).min(n);
+            out = out.push(span("str", text(cs, i, end)));
+            i = end;
+        } else if html::is_digit(c) {
+            var j = i;
+            while j < n && (is_ident(cs[j]) || (cs[j] == "." && j + 1 < n && html::is_digit(cs[j + 1]))) {
+                j = j + 1;
+            }
+            out = out.push(span("num", text(cs, i, j)));
+            i = j;
+        } else if is_ident(c) {
+            let j = ident_end(cs, i);
+            let word = text(cs, i, j);
+            if kw.contains(word) {
+                out = out.push(span("kw", word));
+            } else if lit.contains(word) {
+                out = out.push(span("lit", word));
+            } else if types.contains(word) || html::is_alpha(c) && c == c.to_upper() {
+                out = out.push(span("ty", word));
+            } else if j < n && cs[j] == "(" {
+                out = out.push(span("fn", word));
+            } else {
+                out = out.push(html::escape(word));
+            }
+            i = j;
+        } else {
+            out = out.push(html::escape(c));
+            i = i + 1;
+        }
+    }
+    "".join(out)
+}
+
+// Shell sessions: comments, and the command at the start of each line.
+fn highlight_shell(code: str) -> str {
+    var lines: List<str> = [];
+    for line in code.split("\n") {
+        let t = line.trim_start();
+        if t.starts_with("#") {
+            lines = lines.push(span("com", line));
+        } else {
+            let lead = line.slice(0, line.len() - t.len());
+            match t.find(" ") {
+                Some(k) => {
+                    lines = lines.push(lead + span("fn", t.slice(0, k)) + html::escape(t.slice(k, t.len())));
+                }
+                None => {
+                    lines = lines.push(if t == "" { line } else { lead + span("fn", t) });
+                }
+            }
+        }
+    }
+    "\n".join(lines)
+}
+
+test "keywords, strings, and comments" {
+    assert_eq(
+        highlight("let x = \"a\"; // hi", "aja"),
+        "<span class=\"tok-kw\">let</span> x = <span class=\"tok-str\">&quot;a&quot;</span>; <span class=\"tok-com\">// hi</span>",
+    );
+}
+
+test "numbers, types, and calls" {
+    assert_eq(
+        highlight("f(1.5, Point)", "aja"),
+        "<span class=\"tok-fn\">f</span>(<span class=\"tok-num\">1.5</span>, <span class=\"tok-ty\">Point</span>)",
+    );
+    assert_eq(highlight("0..10", "aja"), "<span class=\"tok-num\">0</span>..<span class=\"tok-num\">10</span>");
+}
+
+test "escaped quotes stay in the string" {
+    assert_eq(highlight("\"a\\\"b\"", "aja"), "<span class=\"tok-str\">&quot;a\\&quot;b&quot;</span>");
+}
+
+test "unknown languages are only escaped" {
+    assert_eq(highlight("<b>", "text"), "&lt;b&gt;");
+}
+
+test "shell" {
+    assert_eq(highlight("# build\ncargo build", "bash"), "<span class=\"tok-com\"># build</span>\n<span class=\"tok-fn\">cargo</span> build");
+}

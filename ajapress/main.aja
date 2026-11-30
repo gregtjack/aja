@@ -1,0 +1,95 @@
+// ajapress: a static site generator for Aja's documentation, written in Aja.
+//
+//     aja ajapress/main.aja build docs           # docs/*.md -> docs/_site/*.html
+//     aja ajapress/main.aja serve docs           # serve on :4000, rebuilding on changes
+//
+// See docs/ajapress.md for how to write pages.
+
+import serve;
+import site;
+import std::env;
+
+struct Options {
+    command: str,
+    src: str,
+    out: Option<str>,
+    theme: Option<str>,
+    port: int,
+}
+
+fn usage() -> str {
+    "usage: ajapress <command> [source] [options]
+
+commands:
+  build    turn the Markdown pages in source (default: docs) into a site
+  serve    build the site and serve it at http://127.0.0.1:4000, rebuilding
+           it and reloading open pages when a page or the theme changes
+
+options:
+  --out DIR      where to write the site (default: source/_site)
+  --theme DIR    the theme to use, instead of the one in ajapress.conf
+  --port N       the port to serve on (default: 4000)"
+}
+
+// The options, or `None` if the usage should be shown instead.
+fn parse_args(args: List<str>) -> Result<Option<Options>, str> {
+    var opts = Options { command: "", src: "docs", out: None, theme: None, port: 4000 };
+    var positional: List<str> = [];
+    var i = 0;
+    while i < args.len() {
+        let a = args[i];
+        if a == "-h" || a == "--help" || a == "help" {
+            return Ok(None);
+        }
+        if a.starts_with("--") {
+            let value = match args.get(i + 1) {
+                Some(v) => v,
+                None => return Err("{a} needs a value"),
+            };
+            opts = match a {
+                "--out" => Options { out: Some(value), ..opts },
+                "--theme" => Options { theme: Some(value), ..opts },
+                "--port" => match value.parse_int() {
+                    Some(p) => Options { port: p, ..opts },
+                    None => return Err("--port needs a number, not '{value}'"),
+                },
+                _ => return Err("unknown option {a} (see --help)"),
+            };
+            i = i + 2;
+        } else {
+            positional = positional.push(a);
+            i = i + 1;
+        }
+    }
+    match positional.len() {
+        0 => Ok(None),
+        1 => Ok(Some(Options { command: positional[0], ..opts })),
+        2 => Ok(Some(Options { command: positional[0], src: positional[1], ..opts })),
+        _ => Err("too many arguments (see --help)"),
+    }
+}
+
+fn out_dir(opts: Options) -> str {
+    opts.out.unwrap_or(site::join(opts.src, "_site"))
+}
+
+fn run() -> Result<void, str> {
+    let opts = match parse_args(env::args())? {
+        Some(opts) => opts,
+        None => {
+            println(usage());
+            return Ok(void);
+        }
+    };
+    match opts.command {
+        "build" => serve::build(opts.src, out_dir(opts), opts.theme),
+        "serve" => serve::serve(opts.src, out_dir(opts), opts.theme, opts.port),
+        other => Err("unknown command '{other}' (see --help)"),
+    }
+}
+
+// An error stops the program with a failure status, after printing the
+// message.
+fn main() -> Result<void, str> {
+    run()
+}

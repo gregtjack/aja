@@ -1,0 +1,796 @@
+// Markdown, a subset of it, turned into HTML.
+//
+// Blocks: ATX headings (`## Title`), paragraphs, fenced code (``` or ~~~,
+// with a language), lists (`-`, `*`, `+`, or `1.`, nested by indenting),
+// block quotes (`>`), rules (`---`), pipe tables, and HTML blocks (a line
+// that starts with a tag, up to the next blank line).
+//
+// Inline: `code`, *emphasis*, **strong**, [links](url "title"),
+// ![images](src), <https://autolinks>, backslash escapes, and a backslash
+// at the end of a line for a line break. A link to a `.md` file goes to
+// the `.html` page it becomes.
+
+import html;
+import highlight;
+import std::collections::{Map};
+import std::testing::{assert_eq};
+
+// A heading on the page, for a table of contents.
+pub struct Heading {
+    pub level: int,
+    // The `id` the heading was given, to link to it with `#id`.
+    pub id: str,
+    // Its text, as HTML.
+    pub html: str,
+}
+
+// A document turned into HTML.
+pub struct Doc {
+    pub html: str,
+    // Every heading, in order.
+    pub headings: List<Heading>,
+}
+
+enum Align { Plain, Left, Center, Right }
+
+enum Block {
+    Heading(int, str),
+    Para(str),
+    // The language (or ""), and the code.
+    Code(str, str),
+    // Whether it is ordered, the number of its first item, and the items.
+    Items(bool, int, List<List<Block>>),
+    Quote(List<Block>),
+    Rule,
+    // Each column's alignment, the header's cells, and the rows.
+    Table(List<Align>, List<str>, List<List<str>>),
+    Html(str),
+}
+
+// Where a list item's marker is, and what it is.
+struct Marker {
+    ordered: bool,
+    start: int,
+    // `-`, `*`, or `+`, or the `.` or `)` after an ordered item's number.
+    bullet: str,
+    // The column the item's text starts at; lines indented this far belong
+    // to the item.
+    offset: int,
+}
+
+// `text` as HTML. Each heading gets an `id` made from its text, with `-1`,
+// `-2`, ... added to make it unique on the page.
+pub fn to_html(text: str) -> Doc {
+    let lines = text.replace("\r\n", "\n").replace("\t", "    ").split("\n");
+    var headings: List<Heading> = [];
+    var seen: Map<str, int> = Map::new();
+    let on_heading = fn(level: int, inner: str) -> str {
+        let base = html::slug(html::strip_tags(inner));
+        let base = if base == "" { "section" } else { base };
+        let n = seen.get(base).unwrap_or(0);
+        seen = seen.insert(base, n + 1);
+        let id = if n == 0 { base } else { "{base}-{n}" };
+        headings = headings.push(Heading { level, id, html: inner });
+        id
+    };
+    let out = render_blocks(parse_blocks(lines), on_heading);
+    Doc { html: out, headings }
+}
+
+// ---- Lines ----
+
+fn is_blank(line: str) -> bool {
+    line.trim() == ""
+}
+
+// The number of spaces the line starts with.
+fn indent(line: str) -> int {
+    line.len() - line.trim_start().len()
+}
+
+// The line without its first `n` columns (or fewer, if it doesn't start
+// with that many spaces).
+fn dedent(line: str, n: int) -> str {
+    let k = indent(line).min(n);
+    line.slice(k, line.len())
+}
+
+// The fence that opens a code block, and the language after it.
+fn fence(line: str) -> Option<(str, str)> {
+    if indent(line) >= 4 { return None; }
+    let t = line.trim();
+    let marker = if t.starts_with("```") { "`" } else if t.starts_with("~~~") { "~" } else { return None; };
+    let cs = t.chars();
+    var k = 0;
+    while k < cs.len() && cs[k] == marker { k = k + 1; }
+    let info = t.slice(k, t.len()).trim();
+    if marker == "`" && info.contains("`") { return None; }
+    let lang = info.words().first().unwrap_or("");
+    Some((marker.repeat(k), lang))
+}
+
+fn closes_fence(line: str, marker: str) -> bool {
+    let t = line.trim();
+    t.starts_with(marker) && t.replace(marker.slice(0, 1), "") == ""
+}
+
+fn heading(line: str) -> Option<(int, str)> {
+    if indent(line) >= 4 { return None; }
+    let t = line.trim();
+    let cs = t.chars();
+    var k = 0;
+    while k < cs.len() && cs[k] == "#" { k = k + 1; }
+    if k == 0 || k > 6 || (k < cs.len() && cs[k] != " ") { return None; }
+    let text = t.slice(k, t.len()).trim();
+    // A closing run of #s is left out, if a space comes before it.
+    let closed = trim_end_char(text, "#");
+    let text = if closed == "" || closed.ends_with(" ") { closed.trim() } else { text };
+    Some((k, text))
+}
+
+fn trim_end_char(s: str, c: str) -> str {
+    let cs = s.chars();
+    var end = cs.len();
+    while end > 0 && cs[end - 1] == c { end = end - 1; }
+    s.slice(0, end)
+}
+
+fn is_rule(line: str) -> bool {
+    if indent(line) >= 4 { return false; }
+    let t = line.replace(" ", "");
+    t.len() >= 3 && (t.replace("-", "") == "" || t.replace("*", "") == "" || t.replace("_", "") == "")
+}
+
+fn is_quote(line: str) -> bool {
+    indent(line) < 4 && line.trim_start().starts_with(">")
+}
+
+fn list_marker(line: str) -> Option<Marker> {
+    let ind = indent(line);
+    if ind >= 4 { return None; }
+    let cs = line.chars();
+    let n = cs.len();
+    if ind >= n { return None; }
+    let c = cs[ind];
+    if c == "-" || c == "*" || c == "+" {
+        if ind + 1 == n || cs[ind + 1] == " " {
+            return Some(Marker { ordered: false, start: 1, bullet: c, offset: ind + 2 });
+        }
+        return None;
+    }
+    var k = ind;
+    while k < n && html::is_digit(cs[k]) { k = k + 1; }
+    if k == ind || k - ind > 9 || k >= n { return None; }
+    if (cs[k] == "." || cs[k] == ")") && (k + 1 == n || cs[k + 1] == " ") {
+        let start = line.slice(ind, k).parse_int().unwrap_or(1);
+        return Some(Marker { ordered: true, start, bullet: cs[k], offset: k + 2 });
+    }
+    None
+}
+
+// Whether the line starts an HTML block: `<div`, `</div`, `<!--`.
+fn is_html_start(line: str) -> bool {
+    if indent(line) >= 4 { return false; }
+    let cs = line.trim_start().chars();
+    if cs.len() < 2 || cs[0] != "<" { return false; }
+    if cs[1] == "!" { return true; }
+    var k = if cs[1] == "/" { 2 } else { 1 };
+    let name_start = k;
+    while k < cs.len() && html::is_alnum(cs[k]) { k = k + 1; }
+    k > name_start && html::is_alpha(cs[name_start]) && (k == cs.len() || cs[k] == " " || cs[k] == ">" || cs[k] == "/")
+}
+
+// Whether the line starts a block that ends a paragraph before it. As in
+// CommonMark, an ordered list does only if it starts at 1, so a line
+// starting "1984." can be in a paragraph.
+fn interrupts_para(line: str) -> bool {
+    if fence(line).is_some() || heading(line).is_some() || is_rule(line) || is_quote(line) || is_html_start(line) {
+        return true;
+    }
+    match list_marker(line) {
+        Some(m) => !m.ordered || m.start == 1,
+        None => false,
+    }
+}
+
+// ---- Blocks ----
+
+fn parse_blocks(lines: List<str>) -> List<Block> {
+    var blocks: List<Block> = [];
+    var i = 0;
+    while i < lines.len() {
+        if is_blank(lines[i]) {
+            i = i + 1;
+        } else {
+            let (block, next) = parse_block(lines, i);
+            blocks = blocks.push(block);
+            i = next;
+        }
+    }
+    blocks
+}
+
+// The block starting at line `i`, which isn't blank, and the line after it.
+fn parse_block(lines: List<str>, i: int) -> (Block, int) {
+    let line = lines[i];
+    match fence(line) {
+        Some((marker, lang)) => return parse_code(lines, i, marker, lang),
+        None => {}
+    }
+    match heading(line) {
+        Some((level, text)) => return (Block::Heading(level, text), i + 1),
+        None => {}
+    }
+    if is_rule(line) { return (Block::Rule, i + 1); }
+    if is_quote(line) { return parse_quote(lines, i); }
+    match list_marker(line) {
+        Some(m) => return parse_list(lines, i, m),
+        None => {}
+    }
+    if is_table_start(lines, i) { return parse_table(lines, i); }
+    if is_html_start(line) { return parse_html(lines, i); }
+    parse_para(lines, i)
+}
+
+fn parse_code(lines: List<str>, i: int, marker: str, lang: str) -> (Block, int) {
+    let ind = indent(lines[i]);
+    var body: List<str> = [];
+    var j = i + 1;
+    while j < lines.len() && !closes_fence(lines[j], marker) {
+        body = body.push(dedent(lines[j], ind));
+        j = j + 1;
+    }
+    (Block::Code(lang, "\n".join(body)), j + 1)
+}
+
+fn parse_quote(lines: List<str>, i: int) -> (Block, int) {
+    var inner: List<str> = [];
+    var j = i;
+    while j < lines.len() && !is_blank(lines[j]) {
+        let l = lines[j];
+        if is_quote(l) {
+            let t = l.trim_start();
+            let t = if t.starts_with("> ") { t.slice(2, t.len()) } else { t.slice(1, t.len()) };
+            inner = inner.push(t);
+        } else if interrupts_para(l) {
+            break;
+        } else {
+            // A lazy line, carrying on the paragraph above.
+            inner = inner.push(l);
+        }
+        j = j + 1;
+    }
+    (Block::Quote(parse_blocks(inner)), j)
+}
+
+fn parse_list(lines: List<str>, i: int, first: Marker) -> (Block, int) {
+    let n = lines.len();
+    // Whether the line is the next item of this list.
+    let sibling = fn(l: str) -> bool {
+        match list_marker(l) {
+            Some(m) => m.ordered == first.ordered && m.bullet == first.bullet && indent(l) < first.offset,
+            None => false,
+        }
+    };
+    var items: List<List<Block>> = [];
+    var offset = first.offset;
+    var item: List<str> = [dedent_marker(lines[i], offset)];
+    var j = i + 1;
+    while j < n {
+        let l = lines[j];
+        if is_blank(l) {
+            // The list goes on past blank lines if what comes next is
+            // indented into the item, or is the next item.
+            var k = j;
+            while k < n && is_blank(lines[k]) { k = k + 1; }
+            if k < n && (indent(lines[k]) >= offset || sibling(lines[k])) {
+                for _ in j..k { item = item.push(""); }
+                j = k;
+            } else {
+                break;
+            }
+        } else if indent(l) >= offset {
+            item = item.push(dedent(l, offset));
+            j = j + 1;
+        } else if sibling(l) {
+            items = items.push(parse_blocks(item));
+            match list_marker(l) {
+                Some(m) => { offset = m.offset; }
+                None => {}
+            }
+            item = [dedent_marker(l, offset)];
+            j = j + 1;
+        } else if !interrupts_para(l) && !item.last().map(is_blank).unwrap_or(true) {
+            // A lazy line, carrying on the item's paragraph.
+            item = item.push(l.trim_start());
+            j = j + 1;
+        } else {
+            break;
+        }
+    }
+    items = items.push(parse_blocks(item));
+    (Block::Items(first.ordered, first.start, items), j)
+}
+
+// An item's first line without its marker.
+fn dedent_marker(line: str, offset: int) -> str {
+    line.slice(offset.min(line.len()), line.len())
+}
+
+fn is_table_start(lines: List<str>, i: int) -> bool {
+    lines[i].contains("|") && i + 1 < lines.len() && is_delimiter_row(lines[i + 1])
+}
+
+fn is_delimiter_row(line: str) -> bool {
+    if !line.contains("|") || !line.contains("-") { return false; }
+    split_row(line).all(fn(c: str) -> bool {
+        c.contains("-") && c.replace("-", "").replace(":", "") == ""
+    })
+}
+
+// The cells of a table row, without the pipes at either end. A `|` in a
+// code span, or written `\|`, is part of its cell.
+fn split_row(line: str) -> List<str> {
+    var t = line.trim();
+    if t.starts_with("|") { t = t.slice(1, t.len()); }
+    if t.ends_with("|") && !t.ends_with("\\|") { t = t.slice(0, t.len() - 1); }
+    let cs = t.chars();
+    var cells: List<str> = [];
+    var cell: List<str> = [];
+    var in_code = false;
+    var i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c == "\\" && i + 1 < cs.len() && cs[i + 1] == "|" {
+            cell = if in_code { cell.push("|") } else { cell.push("\\").push("|") };
+            i = i + 2;
+        } else {
+            if c == "`" { in_code = !in_code; }
+            if c == "|" && !in_code {
+                cells = cells.push("".join(cell).trim());
+                cell = [];
+            } else {
+                cell = cell.push(c);
+            }
+            i = i + 1;
+        }
+    }
+    cells.push("".join(cell).trim())
+}
+
+fn parse_table(lines: List<str>, i: int) -> (Block, int) {
+    let head = split_row(lines[i]);
+    let width = head.len();
+    let aligns = split_row(lines[i + 1]).map(fn(c: str) -> Align {
+        match (c.starts_with(":"), c.ends_with(":")) {
+            (true, true) => Align::Center,
+            (true, false) => Align::Left,
+            (false, true) => Align::Right,
+            (false, false) => Align::Plain,
+        }
+    });
+    var rows: List<List<str>> = [];
+    var j = i + 2;
+    while j < lines.len() && !is_blank(lines[j]) && lines[j].contains("|") {
+        let cells = split_row(lines[j]);
+        var row: List<str> = [];
+        for k in 0..width { row = row.push(cells.get(k).unwrap_or("")); }
+        rows = rows.push(row);
+        j = j + 1;
+    }
+    (Block::Table(aligns, head, rows), j)
+}
+
+fn parse_html(lines: List<str>, i: int) -> (Block, int) {
+    var j = i;
+    while j < lines.len() && !is_blank(lines[j]) { j = j + 1; }
+    (Block::Html("\n".join(lines.slice(i, j))), j)
+}
+
+fn parse_para(lines: List<str>, i: int) -> (Block, int) {
+    var parts = [lines[i].trim()];
+    var j = i + 1;
+    while j < lines.len() && !is_blank(lines[j]) && !interrupts_para(lines[j]) && !is_table_start(lines, j) {
+        parts = parts.push(lines[j].trim());
+        j = j + 1;
+    }
+    (Block::Para("\n".join(parts)), j)
+}
+
+// ---- Rendering ----
+
+fn render_blocks(blocks: List<Block>, on_heading: (int, str) -> str) -> str {
+    "\n".join(blocks.map(fn(b: Block) -> str { render_block(b, on_heading) }))
+}
+
+fn render_block(block: Block, on_heading: (int, str) -> str) -> str {
+    match block {
+        Block::Heading(level, text) => {
+            let inner = inline(text);
+            let id = on_heading(level, inner);
+            "<h{level} id=\"{id}\">{inner}<a class=\"anchor\" href=\"#{id}\" aria-label=\"Link to this section\">#</a></h{level}>"
+        }
+        Block::Para(text) => "<p>{inline(text)}</p>",
+        Block::Code(lang, code) => {
+            let class = if lang == "" { "" } else { " class=\"language-{html::escape(lang)}\"" };
+            "<pre><code{class}>{highlight::highlight(code, lang)}</code></pre>"
+        }
+        Block::Items(ordered, start, items) => {
+            let tag = if ordered { "ol" } else { "ul" };
+            let start_attr = if ordered && start != 1 { " start=\"{start}\"" } else { "" };
+            let lis = items.map(fn(item: List<Block>) -> str { "<li>{render_item(item, on_heading)}</li>" });
+            "<{tag}{start_attr}>\n{"\n".join(lis)}\n</{tag}>"
+        }
+        Block::Quote(blocks) => "<blockquote>\n{render_blocks(blocks, on_heading)}\n</blockquote>",
+        Block::Rule => "<hr>",
+        Block::Table(aligns, head, rows) => render_table(aligns, head, rows),
+        Block::Html(raw) => raw,
+    }
+}
+
+// A list item. Its first paragraph is written without `<p>`, so a list of
+// short items stays tight.
+fn render_item(blocks: List<Block>, on_heading: (int, str) -> str) -> str {
+    match blocks.first() {
+        Some(Block::Para(text)) => {
+            let rest = blocks.slice(1, blocks.len());
+            if rest.is_empty() {
+                inline(text)
+            } else {
+                inline(text) + "\n" + render_blocks(rest, on_heading)
+            }
+        }
+        _ => render_blocks(blocks, on_heading),
+    }
+}
+
+fn render_table(aligns: List<Align>, head: List<str>, rows: List<List<str>>) -> str {
+    let cell = fn(tag: str, k: int, text: str) -> str {
+        let style = match aligns.get(k).unwrap_or(Align::Plain) {
+            Align::Plain => "",
+            Align::Left => " style=\"text-align: left\"",
+            Align::Center => " style=\"text-align: center\"",
+            Align::Right => " style=\"text-align: right\"",
+        };
+        "<{tag}{style}>{inline(text)}</{tag}>"
+    };
+    var ths: List<str> = [];
+    for k in 0..head.len() { ths = ths.push(cell("th", k, head[k])); }
+    var trs: List<str> = [];
+    for row in rows {
+        var tds: List<str> = [];
+        for k in 0..row.len() { tds = tds.push(cell("td", k, row[k])); }
+        trs = trs.push("<tr>{"".join(tds)}</tr>");
+    }
+    let body = if trs.is_empty() { "" } else { "\n<tbody>\n{"\n".join(trs)}\n</tbody>" };
+    "<div class=\"table-wrap\"><table>\n<thead><tr>{"".join(ths)}</tr></thead>{body}\n</table></div>"
+}
+
+// ---- Inline ----
+
+fn is_punct(c: str) -> bool {
+    c.len() == 1 && "!\"#$%&'()*+,-./:;<=>?@[\\]^_`\{|\}~".contains(c)
+}
+
+// The length of the run of `c` starting at `i`.
+fn run(cs: List<str>, i: int, c: str) -> int {
+    var j = i;
+    while j < cs.len() && cs[j] == c { j = j + 1; }
+    j - i
+}
+
+fn text_of(cs: List<str>, start: int, end: int) -> str {
+    "".join(cs.slice(start, end))
+}
+
+// Markdown inline text as HTML.
+pub fn inline(text: str) -> str {
+    let cs = text.chars();
+    let n = cs.len();
+    var out: List<str> = [];
+    var i = 0;
+    while i < n {
+        let c = cs[i];
+        if c == "\\" && i + 1 < n && cs[i + 1] == "\n" {
+            out = out.push("<br>\n");
+            i = i + 2;
+        } else if c == "\\" && i + 1 < n && is_punct(cs[i + 1]) {
+            out = out.push(html::escape(cs[i + 1]));
+            i = i + 2;
+        } else if c == "`" {
+            match code_span(cs, i) {
+                Some((code, next)) => {
+                    out = out.push(code);
+                    i = next;
+                }
+                None => {
+                    let k = run(cs, i, "`");
+                    out = out.push("`".repeat(k));
+                    i = i + k;
+                }
+            }
+        } else if c == "!" && i + 1 < n && cs[i + 1] == "[" {
+            match link(cs, i + 1) {
+                Some((label, url, title, next)) => {
+                    let alt = html::escape(html::strip_tags(inline(label)));
+                    out = out.push("<img src=\"{html::escape(url)}\" alt=\"{alt}\"{title_attr(title)}>");
+                    i = next;
+                }
+                None => {
+                    out = out.push("!");
+                    i = i + 1;
+                }
+            }
+        } else if c == "[" {
+            match link(cs, i) {
+                Some((label, url, title, next)) => {
+                    out = out.push("<a href=\"{html::escape(rewrite_url(url))}\"{title_attr(title)}>{inline(label)}</a>");
+                    i = next;
+                }
+                None => {
+                    out = out.push("[");
+                    i = i + 1;
+                }
+            }
+        } else if c == "<" {
+            match autolink(cs, i) {
+                Some((url, next)) => {
+                    let shown = if url.starts_with("mailto:") { url.slice(7, url.len()) } else { url };
+                    out = out.push("<a href=\"{html::escape(url)}\">{html::escape(shown)}</a>");
+                    i = next;
+                }
+                None => {
+                    out = out.push("&lt;");
+                    i = i + 1;
+                }
+            }
+        } else if c == "*" || c == "_" {
+            match emphasis(cs, i) {
+                Some((em, next)) => {
+                    out = out.push(em);
+                    i = next;
+                }
+                None => {
+                    let k = run(cs, i, c);
+                    out = out.push(c.repeat(k));
+                    i = i + k;
+                }
+            }
+        } else {
+            out = out.push(html::escape(c));
+            i = i + 1;
+        }
+    }
+    "".join(out)
+}
+
+fn title_attr(title: str) -> str {
+    if title == "" { "" } else { " title=\"{html::escape(title)}\"" }
+}
+
+// A link to a page in the site, `guide.md` or `guide.md#lists`, goes to
+// the page it becomes, `guide.html`.
+fn rewrite_url(url: str) -> str {
+    if url.contains("://") || url.starts_with("mailto:") || url.starts_with("#") {
+        return url;
+    }
+    let (path, fragment) = match url.find("#") {
+        Some(k) => (url.slice(0, k), url.slice(k, url.len())),
+        None => (url, ""),
+    };
+    if path.ends_with(".md") {
+        path.slice(0, path.len() - 3) + ".html" + fragment
+    } else {
+        url
+    }
+}
+
+// The code span whose opening backticks start at `i`, and the position
+// after it: it ends at the next run of as many backticks.
+fn code_span(cs: List<str>, i: int) -> Option<(str, int)> {
+    let k = run(cs, i, "`");
+    var j = i + k;
+    while j < cs.len() {
+        if cs[j] == "`" {
+            let m = run(cs, j, "`");
+            if m == k {
+                var code = text_of(cs, i + k, j).replace("\n", " ");
+                if code.len() >= 2 && code.starts_with(" ") && code.ends_with(" ") && code.trim() != "" {
+                    code = code.slice(1, code.len() - 1);
+                }
+                return Some(("<code>{html::escape(code)}</code>", j + m));
+            }
+            j = j + m;
+        } else {
+            j = j + 1;
+        }
+    }
+    None
+}
+
+// The `]` that closes the `[` at `i`, skipping nested brackets, escapes,
+// and code spans.
+fn close_bracket(cs: List<str>, i: int) -> Option<int> {
+    var depth = 0;
+    var j = i;
+    while j < cs.len() {
+        let c = cs[j];
+        if c == "\\" {
+            j = j + 2;
+        } else if c == "`" {
+            match code_span(cs, j) {
+                Some((_, next)) => { j = next; }
+                None => { j = j + run(cs, j, "`"); }
+            }
+        } else {
+            if c == "[" { depth = depth + 1; }
+            if c == "]" {
+                depth = depth - 1;
+                if depth == 0 { return Some(j); }
+            }
+            j = j + 1;
+        }
+    }
+    None
+}
+
+// The link `[label](url "title")` starting at `i`: its label, URL, title,
+// and the position after it.
+fn link(cs: List<str>, i: int) -> Option<(str, str, str, int)> {
+    let close = close_bracket(cs, i)?;
+    if close + 1 >= cs.len() || cs[close + 1] != "(" { return None; }
+    var depth = 0;
+    var j = close + 1;
+    while j < cs.len() {
+        let c = cs[j];
+        if c == "\\" {
+            j = j + 1;
+        } else if c == "(" {
+            depth = depth + 1;
+        } else if c == ")" {
+            depth = depth - 1;
+            if depth == 0 { break; }
+        }
+        j = j + 1;
+    }
+    if j >= cs.len() { return None; }
+    let dest = text_of(cs, close + 2, j).trim();
+    let (url, title) = match dest.find(" \"") {
+        Some(k) if dest.ends_with("\"") => (dest.slice(0, k), dest.slice(k + 2, dest.len() - 1)),
+        _ => (dest, ""),
+    };
+    let url = if url.starts_with("<") && url.ends_with(">") { url.slice(1, url.len() - 1) } else { url };
+    Some((text_of(cs, i + 1, close), url, title, j + 1))
+}
+
+// `<https://example.com>` or `<mailto:a@example.com>` at `i`.
+fn autolink(cs: List<str>, i: int) -> Option<(str, int)> {
+    var j = i + 1;
+    while j < cs.len() && cs[j] != ">" {
+        if html::is_space(cs[j]) || cs[j] == "<" { return None; }
+        j = j + 1;
+    }
+    if j >= cs.len() { return None; }
+    let url = text_of(cs, i + 1, j);
+    if url.contains("://") || url.starts_with("mailto:") { Some((url, j + 1)) } else { None }
+}
+
+// Emphasis starting at the run of `*` or `_` at `i`: one for `<em>`, two
+// for `<strong>`, three for both. It closes at the next run as long, with
+// no space just inside either end. `_` only opens and closes at the edge
+// of a word, so snake_case_names stay as they are.
+fn emphasis(cs: List<str>, i: int) -> Option<(str, int)> {
+    let n = cs.len();
+    let c = cs[i];
+    let k = run(cs, i, c).min(3);
+    let start = i + k;
+    if start >= n || html::is_space(cs[start]) { return None; }
+    if c == "_" && i > 0 && html::is_alnum(cs[i - 1]) { return None; }
+    var j = start;
+    while j < n {
+        if cs[j] == "\\" {
+            j = j + 2;
+        } else if cs[j] == "`" {
+            match code_span(cs, j) {
+                Some((_, next)) => { j = next; }
+                None => { j = j + run(cs, j, "`"); }
+            }
+        } else if cs[j] == c {
+            let m = run(cs, j, c);
+            let before = cs[j - 1];
+            let after_ok = c == "*" || j + m >= n || !html::is_alnum(cs[j + m]);
+            // A run of three can close a run of one or two with its last
+            // marks, as in `**a *b***`.
+            if (m == k || m >= 3) && !html::is_space(before) && after_ok && j > start {
+                let close = j + m - k;
+                let inner = inline(text_of(cs, start, close));
+                let em = match k {
+                    1 => "<em>{inner}</em>",
+                    2 => "<strong>{inner}</strong>",
+                    _ => "<strong><em>{inner}</em></strong>",
+                };
+                return Some((em, close + k));
+            }
+            j = j + m;
+        } else {
+            j = j + 1;
+        }
+    }
+    None
+}
+
+// ---- Tests ----
+
+fn md(text: str) -> str {
+    to_html(text).html
+}
+
+test "headings get ids and anchors" {
+    assert_eq(md("## Hello, world ##"), "<h2 id=\"hello-world\">Hello, world<a class=\"anchor\" href=\"#hello-world\" aria-label=\"Link to this section\">#</a></h2>");
+    assert_eq(md("#nope"), "<p>#nope</p>");
+}
+
+test "repeated headings get unique ids" {
+    let doc = to_html("# A\n## A\n## A");
+    assert_eq(doc.headings.map(fn(h: Heading) -> str { h.id }), ["a", "a-1", "a-2"]);
+}
+
+test "paragraphs" {
+    assert_eq(md("one\ntwo\n\nthree"), "<p>one\ntwo</p>\n<p>three</p>");
+}
+
+test "inline markup" {
+    assert_eq(inline("a *b* **c** ***d***"), "a <em>b</em> <strong>c</strong> <strong><em>d</em></strong>");
+    assert_eq(inline("*a **b** c*"), "<em>a <strong>b</strong> c</em>");
+    assert_eq(inline("snake_case_name and _em_"), "snake_case_name and <em>em</em>");
+    assert_eq(inline("2 * 3 * 4"), "2 * 3 * 4");
+    assert_eq(inline("`a < b` and ``x ` y``"), "<code>a &lt; b</code> and <code>x ` y</code>");
+    assert_eq(inline("`*not em*`"), "<code>*not em*</code>");
+    assert_eq(inline("\\*literal\\* & <b>"), "*literal* &amp; &lt;b&gt;");
+}
+
+test "links and images" {
+    assert_eq(inline("[the *guide*](guide.md#lists)"), "<a href=\"guide.html#lists\">the <em>guide</em></a>");
+    assert_eq(inline("[x](https://e.com/a.md \"T\")"), "<a href=\"https://e.com/a.md\" title=\"T\">x</a>");
+    assert_eq(inline("![a logo](logo.svg)"), "<img src=\"logo.svg\" alt=\"a logo\">");
+    assert_eq(inline("<https://aja.dev>"), "<a href=\"https://aja.dev\">https://aja.dev</a>");
+    assert_eq(inline("[not a link] (x)"), "[not a link] (x)");
+}
+
+test "code blocks" {
+    assert_eq(md("```\na < b\n\n  c\n```"), "<pre><code>a &lt; b\n\n  c</code></pre>");
+    assert_eq(md("~~~text\nx\n~~~"), "<pre><code class=\"language-text\">x</code></pre>");
+}
+
+test "lists" {
+    assert_eq(md("- a\n- b\n  more\n- c"), "<ul>\n<li>a</li>\n<li>b\nmore</li>\n<li>c</li>\n</ul>");
+    assert_eq(md("3. x\n4. y"), "<ol start=\"3\">\n<li>x</li>\n<li>y</li>\n</ol>");
+    assert_eq(md("- a\n  - b\n- c"), "<ul>\n<li>a\n<ul>\n<li>b</li>\n</ul></li>\n<li>c</li>\n</ul>");
+    assert_eq(md("- a\n\n  second\n- b"), "<ul>\n<li>a\n<p>second</p></li>\n<li>b</li>\n</ul>");
+    assert_eq(md("- a\n\npara"), "<ul>\n<li>a</li>\n</ul>\n<p>para</p>");
+    assert_eq(md("text\n- item"), "<p>text</p>\n<ul>\n<li>item</li>\n</ul>");
+    assert_eq(md("in 1984.\n2. not a list"), "<p>in 1984.\n2. not a list</p>");
+}
+
+test "code in a list item" {
+    assert_eq(md("1. run:\n\n   ```\n   x\n   ```"), "<ol>\n<li>run:\n<pre><code>x</code></pre></li>\n</ol>");
+}
+
+test "quotes" {
+    assert_eq(md("> a\n> - b\n\nc"), "<blockquote>\n<p>a</p>\n<ul>\n<li>b</li>\n</ul>\n</blockquote>\n<p>c</p>");
+}
+
+test "rules" {
+    assert_eq(md("a\n\n---\n\n* * *"), "<p>a</p>\n<hr>\n<hr>");
+}
+
+test "tables" {
+    assert_eq(
+        md("| A | B |\n|:--|--:|\n| `a | b` | 2 |\n| x \\| y |"),
+        "<div class=\"table-wrap\"><table>\n<thead><tr><th style=\"text-align: left\">A</th><th style=\"text-align: right\">B</th></tr></thead>\n<tbody>\n<tr><td style=\"text-align: left\"><code>a | b</code></td><td style=\"text-align: right\">2</td></tr>\n<tr><td style=\"text-align: left\">x | y</td><td style=\"text-align: right\"></td></tr>\n</tbody>\n</table></div>",
+    );
+}
+
+test "html blocks pass through" {
+    assert_eq(md("<div class=\"note\">\n*hi*\n</div>\n\n<https://x.y>"), "<div class=\"note\">\n*hi*\n</div>\n<p><a href=\"https://x.y\">https://x.y</a></p>");
+}
