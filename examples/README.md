@@ -32,6 +32,7 @@ Run any of these with `cargo run -- examples/<name>.aja`.
 | [net/echo_server.aja](net/echo_server.aja) | An echo server with a task per connection. Run `cargo run -- examples/net/echo_server.aja`, then `nc 127.0.0.1 7000` in another terminal |
 | [net/http_server.aja](net/http_server.aja) | An HTTP server on `std::http`: routing, query strings, HTML, and a hit counter owned by one task, which the handler sends requests over a channel. Run `cargo run -- examples/net/http_server.aja`, then `curl http://127.0.0.1:8080/` |
 | [fs/notes.aja](fs/notes.aja) | `std::fs`: appending to a file, checking it exists, its size, and reading its lines. Run `echo "buy milk" \| cargo run -- examples/fs/notes.aja` (it writes `notes.txt` in the working directory) |
+| [fs/watch.aja](fs/watch.aja) | `std::fs::watch`: what was created, modified, and removed in a directory, a batch at a time (it makes and removes `watched/` in the working directory) |
 | [io/greet.aja](io/greet.aja) | `std::io`: a prompt, reading lines until the input ends, standard error, and `main` returning a `Result`. Run `printf 'Ada\nfirst\nsecond\n' \| cargo run -- examples/io/greet.aja` |
 | [modules/](modules) | A program in several files: `import`, `pub`, and a struct whose private field keeps an invariant. Run `cargo run -- examples/modules/main.aja` |
 

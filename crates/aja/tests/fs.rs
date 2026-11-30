@@ -167,3 +167,57 @@ fn main() {
          NotFound: could not read the size of 'missing.txt': no such file or directory\n"
     );
 }
+
+#[test]
+fn watching_reports_changes_and_blocks_only_its_task() {
+    let dir = TempDir::new("watch");
+    let out = run_program(
+        dir.path(),
+        r#"
+import std::fs;
+import std::io;
+import std::task;
+
+fn main() -> Result<void, io::Error> {
+    match fs::watch("missing") {
+        Ok(_) => println("watched nothing?"),
+        Err(e) => println("{e.kind == io::ErrorKind::NotFound}: {e.message}"),
+    }
+
+    fs::create_dir("w")?;
+    let watcher = fs::watch("w")?;
+    task::scope(fn(s) {
+        // Waits in `next` while the main task carries on.
+        let waiting = s.spawn(fn() {
+            var seen: List<str> = [];
+            for changes in watcher {
+                for c in changes { seen = seen.push("{c}"); }
+            }
+            seen
+        });
+        println("the watching task is waiting");
+        let _ = fs::write("w/a.txt", "a");
+        let _ = fs::create_dir_all("w/sub/deeper");
+        let _ = fs::write("w/sub/deeper/b.txt", "b");
+        // Long enough for the watcher to look a few times.
+        sleep(600);
+        watcher.close();
+        for c in waiting.join() { println(c); }
+    });
+    println("after close: {watcher.next().is_none()}");
+    Ok(void)
+}
+"#,
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(
+        text(&out.stdout),
+        "true: could not watch 'missing': no such file or directory\n\
+         the watching task is waiting\n\
+         created w/a.txt\n\
+         created w/sub\n\
+         created w/sub/deeper\n\
+         created w/sub/deeper/b.txt\n\
+         after close: true\n"
+    );
+}

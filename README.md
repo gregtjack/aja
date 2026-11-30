@@ -1005,6 +1005,9 @@ fn main() -> Result<void, io::Error> {
 | `remove_dir(path)`, `remove_dir_all(path)` | Delete an empty directory, or one and everything in it |
 | `exists(path)`, `is_file(path)`, `is_dir(path)` | `bool`, never failing |
 | `size(path)`                               | `Result<int, io::Error>`: a file's size in bytes |
+| `watch(path)`                              | `Result<Watcher, io::Error>`: a watcher of a file, or of a directory and everything under it |
+| `watcher.next()`                           | `Option<List<Change>>`: what changed since the last call, waiting until something has; `None` once closed |
+| `for changes in watcher`, `watcher.close()` | Each batch of changes, until the watcher is closed |
 
 - Paths are `str`s, relative to the working directory. Errors are
   `io::Error`s whose message names the path: `could not read 'notes.txt':
@@ -1012,6 +1015,24 @@ fn main() -> Result<void, io::Error> {
 - Each function opens and closes the file itself, so there are no file
   handles to close. Reading a file a piece at a time can come with
   handles once there's a way to be sure they get closed.
+- **Watching:** a `Change` is a `path`, starting with the watched path,
+  and a `kind`: `ChangeKind::Created`, `Modified`, or `Removed`; it shows
+  as `modified docs/index.md`. Each path comes once in a batch, its changes
+  since the last one made into one. Waiting in `next` blocks only its task,
+  so a server can watch its files in a task of its own:
+
+  ```rust
+  for changes in fs::watch("docs")? {
+      for c in changes { println("{c}"); }
+  }
+  ```
+
+  A watcher has a thread that looks over its files every 200 ms, comparing
+  each one's modification time and size, so a change takes up to that long
+  to be seen, and watching a large tree costs a look at every file in it
+  that often. (The operating systems' own change notifications can replace
+  this later without changing the API.) See
+  [examples/fs/watch.aja](examples/fs/watch.aja).
 - Underneath, the library calls a few **intrinsics** in the module
   `std::native` (`read_line`, `write`, `flush`, ...), in
   `crates/frontend/src/stdlib/native.aja`. Only the standard library can import it.

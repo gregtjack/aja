@@ -121,3 +121,100 @@ pub fn is_dir(path: str) -> bool {
 pub fn size(path: str) -> Result<int, io::Error> {
     io::checked(native::file_size(path))
 }
+
+// ---- Watching ------------------------------------------------------------------
+//
+//     let watcher = fs::watch("docs")?;
+//     for changes in watcher {
+//         for c in changes { println("{c}"); }     // modified docs/index.md
+//     }
+//
+// A watcher looks over a file, or a directory and everything under it, a
+// few times a second, and keeps what changed until the program asks.
+// Waiting for changes blocks only the task that waits.
+
+// How a path changed.
+pub enum ChangeKind {
+    Created,
+    Modified,
+    Removed,
+}
+
+// A path that changed, starting with the path that was watched:
+// `docs/guide/index.md` for a watcher of `docs`.
+pub struct Change {
+    pub path: str,
+    pub kind: ChangeKind,
+}
+
+impl Show for ChangeKind {
+    // "created", "modified", or "removed".
+    fn to_str(self) -> str {
+        match self {
+            ChangeKind::Created => "created",
+            ChangeKind::Modified => "modified",
+            ChangeKind::Removed => "removed",
+        }
+    }
+}
+
+impl Show for Change {
+    // "modified docs/index.md".
+    fn to_str(self) -> str {
+        "{self.kind} {self.path}"
+    }
+}
+
+// Watches a file or directory for changes; see `watch`.
+pub struct Watcher {
+    id: int,
+    // The path being watched.
+    pub path: str,
+}
+
+// A watcher of `path`: a file, or a directory and everything in it, however
+// deep. Changes made from when this returns are seen. Fails with `NotFound`
+// if there is nothing at `path`.
+pub fn watch(path: str) -> Result<Watcher, io::Error> {
+    let id = native::watch_open(path);
+    io::checked(Watcher { id, path })
+}
+
+impl Watcher {
+    // What has changed since the last call, waiting until something has:
+    // each path once, in order, with changes to it since the last call
+    // made into one (a file created and then written is `Created`; one
+    // created and then removed isn't there). `None` once the watcher is
+    // closed.
+    //
+    // An editor saving a file may change it in more than one step, and
+    // the steps can come in different calls.
+    pub fn next(self) -> Option<List<Change>> {
+        let marks = native::watch_next(self.id);
+        if native::status() != 0 {
+            return None;
+        }
+        Some(marks.map(fn(m: str) -> Change {
+            let kind = match m.slice(0, 1) {
+                "+" => ChangeKind::Created,
+                "-" => ChangeKind::Removed,
+                _ => ChangeKind::Modified,
+            };
+            Change { path: m.slice(1, m.len()), kind }
+        }))
+    }
+
+    // Stop watching. Tasks waiting in `next` get `None`, and so does every
+    // call after this one.
+    pub fn close(self) {
+        native::watch_close(self.id);
+    }
+}
+
+impl IntoIter<List<Change>> for Watcher {
+    // Each batch of changes as `next` gives them, until the watcher is
+    // closed.
+    fn iter(self) -> Iter<List<Change>> {
+        Iter::new(fn() -> Option<List<Change>> { self.next() })
+    }
+}

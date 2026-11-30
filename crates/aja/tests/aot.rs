@@ -117,6 +117,7 @@ fn examples_run_the_same_compiled() {
         "traits",
         "tuples",
         "modules/main",
+        "fs/watch",
         "channels",
         "tasks",
         "shutdown",

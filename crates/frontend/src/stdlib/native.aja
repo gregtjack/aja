@@ -131,3 +131,21 @@ pub native fn tcp_local_addr(id: int) -> str;
 pub native fn tcp_set_timeout(id: int, nanos: int);
 
 pub native fn tcp_peer_addr(id: int) -> str;
+
+// ---- Watching files (`std::fs::watch`) ------------------------------------------
+//
+// A watcher is an `int` handle from the same table as sockets. A thread
+// looks over what it watches a few times a second; `watch_next` blocks only
+// its task.
+
+// A watcher of the file or directory tree at `path`. Fails if there is
+// nothing there.
+pub native fn watch_open(path: str) -> int;
+
+// The changes watcher `id` has seen since the last call, waiting for at
+// least one: each its kind's mark (`+` created, `~` modified, `-` removed)
+// and then its path. Once the watcher is closed, the status is 1.
+pub native fn watch_next(id: int) -> List<str>;
+
+// Stop watcher `id`. Tasks waiting in `watch_next` get the status 1.
+pub native fn watch_close(id: int);

@@ -1,0 +1,48 @@
+// Watch a directory for changes: `fs::watch` gives what was created,
+// modified, and removed under it, a batch at a time.
+//
+//     aja examples/fs/watch.aja
+//
+// To watch a directory of your own, loop over the watcher, which waits
+// (blocking only its task) until something changes:
+//
+//     for changes in fs::watch("docs")? {
+//         for c in changes { println("{c}"); }
+//     }
+
+import std::fs;
+import std::io;
+
+fn main() -> Result<void, io::Error> {
+    let dir = "watched";
+    fs::create_dir_all(dir)?;
+    defer {
+        let _ = fs::remove_dir_all(dir);
+    }
+    let watcher = fs::watch(dir)?;
+    println("watching {watcher.path}");
+
+    // Make each change, then wait until the watcher has seen it.
+    let show = fn(what: str) {
+        println(what);
+        match watcher.next() {
+            Some(changes) => {
+                for c in changes { println("  {c}"); }
+            }
+            None => println("  (closed)"),
+        }
+    };
+    fs::write("{dir}/notes.txt", "one\n")?;
+    show("write notes.txt:");
+    fs::append("{dir}/notes.txt", "two\n")?;
+    show("add a line:");
+    fs::create_dir("{dir}/old")?;
+    fs::rename("{dir}/notes.txt", "{dir}/old/notes.txt")?;
+    show("move it into old/:");
+    fs::remove_dir_all("{dir}/old")?;
+    show("remove old/:");
+
+    watcher.close();
+    show("after closing it:");
+    Ok(void)
+}

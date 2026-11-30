@@ -1,5 +1,7 @@
 //! TCP for `std::net`: the socket table, and the poller that lets a socket
-//! operation block only its task.
+//! operation block only its task. Watchers for `std::fs::watch` (see
+//! [`watch`](super::watch)) wait on the same poller, so a task waiting for
+//! changes to files blocks only itself too.
 //!
 //! Sockets are non-blocking. An operation that would block adds its task to
 //! the socket's readers or writers, asks the poller to report the socket
@@ -30,6 +32,7 @@ use super::{
     native::{record_as, set_status, str_value, END_OF_INPUT, NOT_CONNECTED, OK, TIMED_OUT},
     scheduler::{Outcome, TaskId},
     value::Value,
+    watch::{Found, Watch},
 };
 
 /// The functions of `std::native` for TCP, which the runtime implements
@@ -49,10 +52,13 @@ pub enum Op {
     LocalAddr,
     PeerAddr,
     SetTimeout,
+    WatchOpen,
+    WatchNext,
+    WatchClose,
 }
 
 impl Op {
-    pub const ALL: [(Op, &'static str); 13] = [
+    pub const ALL: [(Op, &'static str); 16] = [
         (Op::Listen, "std::native::tcp_listen"),
         (Op::Accept, "std::native::tcp_accept"),
         (Op::Connect, "std::native::tcp_connect"),
@@ -66,6 +72,9 @@ impl Op {
         (Op::LocalAddr, "std::native::tcp_local_addr"),
         (Op::PeerAddr, "std::native::tcp_peer_addr"),
         (Op::SetTimeout, "std::native::tcp_set_timeout"),
+        (Op::WatchOpen, "std::native::watch_open"),
+        (Op::WatchNext, "std::native::watch_next"),
+        (Op::WatchClose, "std::native::watch_close"),
     ];
 
     /// How many arguments it takes.
@@ -151,7 +160,11 @@ pub struct Net {
     pending: HashMap<TaskId, Pending>,
     /// Finished connects, from their threads.
     connected: (Sender<Connected>, Receiver<Connected>),
-    /// How many tasks are waiting, on a socket or a connect.
+    /// Watchers of files, by handle, from the same counter as sockets.
+    watches: HashMap<i64, Watch>,
+    /// What watchers' threads have found.
+    found: (Sender<Found>, Receiver<Found>),
+    /// How many tasks are waiting, on a socket, a connect, or a watcher.
     waiting: usize,
     /// Tasks that an operation has woken, for the scheduler to queue.
     woken: Vec<TaskId>,
@@ -173,6 +186,8 @@ impl Net {
             next_id: 1,
             pending: HashMap::new(),
             connected: mpsc::channel(),
+            watches: HashMap::new(),
+            found: mpsc::channel(),
             waiting: 0,
             woken: Vec::new(),
             tickets: 0,
@@ -190,10 +205,29 @@ impl Net {
                 self.waiting -= before - list.len();
             }
         }
+        for watch in self.watches.values_mut() {
+            let before = watch.waiters.len();
+            watch.waiters.retain(|&t| t != task);
+            self.waiting -= before - watch.waiters.len();
+        }
         if let Some(Pending::Connect { result: None, .. }) = self.pending.remove(&task) {
             self.waiting -= 1;
         }
         self.deadlines.remove(&task);
+    }
+
+    /// Give each watcher what its thread has found, and give the tasks
+    /// that were waiting for it. They are still counted as waiting.
+    fn collect_found(&mut self) -> Vec<TaskId> {
+        let mut woken = Vec::new();
+        while let Ok((id, changes)) = self.found.1.try_recv() {
+            // A watcher closed since its thread looked has no one to tell.
+            if let Some(watch) = self.watches.get_mut(&id) {
+                watch.add(changes);
+                woken.append(&mut watch.waiters);
+            }
+        }
+        woken
     }
 
     /// Stop the tasks whose calls have timed out waiting, and give them, so
@@ -280,6 +314,7 @@ impl Net {
                 }
             }
         }
+        woken.append(&mut self.collect_found());
         self.waiting -= woken.len();
         // `expired` counts the tasks it stops waiting itself.
         woken.append(&mut self.expired());
@@ -366,6 +401,40 @@ impl Net {
                 }
                 Done::Void
             }
+            Op::WatchOpen => Done::Int(self.watch_open(&text(heap, 0))),
+            Op::WatchNext => {
+                let id = int(0);
+                let mut woken = self.collect_found();
+                self.waiting -= woken.len();
+                // This task wasn't waiting, so isn't among them.
+                self.woken.append(&mut woken);
+                match self.watches.get_mut(&id) {
+                    Some(watch) if watch.has_changes() => {
+                        set_status(OK, String::new());
+                        Done::Strs(watch.take())
+                    }
+                    Some(watch) => {
+                        watch.waiters.push(task);
+                        self.waiting += 1;
+                        return Outcome::Wait;
+                    }
+                    // Closed: the end of its changes.
+                    None => {
+                        set_status(END_OF_INPUT, String::new());
+                        Done::Strs(Vec::new())
+                    }
+                }
+            }
+            Op::WatchClose => {
+                set_status(OK, String::new());
+                if let Some(mut watch) = self.watches.remove(&int(0)) {
+                    watch.stop();
+                    // They run again, and find it closed.
+                    self.waiting -= watch.waiters.len();
+                    self.woken.append(&mut watch.waiters);
+                }
+                Done::Void
+            }
         };
         // The call is over, so its deadline is too.
         self.deadlines.remove(&task);
@@ -380,8 +449,31 @@ impl Net {
                     bytes.into_iter().map(|b| Value::Int(b as i64)).collect();
                 Value::List(heap.alloc_list(list))
             }
+            Done::Strs(strs) => {
+                let mut values = Vec::with_capacity(strs.len());
+                for s in strs {
+                    match str_value(heap, s) {
+                        Ok(v) => values.push(v),
+                        Err(msg) => return Outcome::Error(msg),
+                    }
+                }
+                let list: super::list::List = values.into_iter().collect();
+                Value::List(heap.alloc_list(list))
+            }
             Done::Void => Value::Void,
         })
+    }
+
+    /// Start watching `path`, giving the watcher's handle (0 if it failed).
+    fn watch_open(&mut self, path: &str) -> i64 {
+        let result = self.poller().and_then(|poller| {
+            let id = self.next_id;
+            let watch = Watch::start(id, path, poller, self.found.0.clone())?;
+            self.next_id += 1;
+            self.watches.insert(id, watch);
+            Ok(id)
+        });
+        record_as(result, |e| format!("could not watch '{path}': {e}"))
     }
 
     /// Make `task` wait for its pending connect, which `poll` sees finish.
@@ -757,6 +849,9 @@ impl Drop for Net {
         for id in ids {
             self.close(id);
         }
+        for watch in self.watches.values() {
+            watch.stop();
+        }
     }
 }
 
@@ -770,6 +865,7 @@ enum Done {
     Int(i64),
     Str(String),
     Bytes(Vec<u8>),
+    Strs(Vec<String>),
     Void,
 }
 
