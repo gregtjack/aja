@@ -90,6 +90,11 @@ impl List {
         self.len
     }
 
+    /// Whether it has no values.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// The index of the first value in the tail.
     fn tail_offset(&self) -> usize {
         if self.len < WIDTH {

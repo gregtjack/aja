@@ -323,7 +323,7 @@ impl Checker {
             .enumerate()
             .map(|(i, p)| match &p.t {
                 _ if i == 0 && m.has_self => this.clone(),
-                Some(t) => self.from_ast(t),
+                Some(t) => self.ty_from_ast(t),
                 None => {
                     self.error(
                         TypeError::new(format!("parameter '{}' of '{global}' needs a type annotation", p.name), p.span)
@@ -334,7 +334,7 @@ impl Checker {
                 }
             })
             .collect();
-        let ret = m.rtype.as_ref().map_or(Ty::Void, |t| self.from_ast(t));
+        let ret = m.rtype.as_ref().map_or(Ty::Void, |t| self.ty_from_ast(t));
         self.type_params.clear();
         let ty = Ty::Fn(params.clone(), Box::new(ret.clone()));
         self.require_used(&m.type_params, &[&ty], &format!("function '{global}'"));

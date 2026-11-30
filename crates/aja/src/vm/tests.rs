@@ -3455,7 +3455,7 @@ fn std_failure(src: &str, stress: bool) -> String {
     let e = result.expect_err("program should fail");
     let mut text = e.message.clone();
     for n in e.to_diagnostic().notes {
-        text.push_str("\n");
+        text.push('\n');
         text.push_str(&n);
     }
     text

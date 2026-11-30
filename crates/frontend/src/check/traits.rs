@@ -253,7 +253,7 @@ impl Checker {
                 .enumerate()
                 .map(|(i, p)| match &p.t {
                     _ if i == 0 && m.has_self => Ty::Param(SELF.into()),
-                    Some(t) => self.from_ast(t),
+                    Some(t) => self.ty_from_ast(t),
                     None => {
                         self.error(
                             TypeError::new(
@@ -269,7 +269,7 @@ impl Checker {
                     }
                 })
                 .collect();
-            let ret = m.rtype.as_ref().map_or(Ty::Void, |t| self.from_ast(t));
+            let ret = m.rtype.as_ref().map_or(Ty::Void, |t| self.ty_from_ast(t));
             self.type_params.clear();
             let ty = Ty::Fn(params, Box::new(ret));
             self.require_used(
@@ -409,7 +409,7 @@ impl Checker {
         }
 
         self.type_params = impl_params.clone();
-        let args: Vec<Ty> = trait_args.iter().map(|a| self.from_ast(a)).collect();
+        let args: Vec<Ty> = trait_args.iter().map(|a| self.ty_from_ast(a)).collect();
         self.type_params.clear();
         if args.len() != info.params.len() {
             let declared: Vec<String> = info.params.iter().map(Generic::declared).collect();

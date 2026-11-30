@@ -261,7 +261,7 @@ impl Checker {
                     let mut tys = Vec::new();
                     let mut private = HashSet::new();
                     for f in fields {
-                        let t = self.from_ast(&f.t);
+                        let t = self.ty_from_ast(&f.t);
                         if !seen.insert(f.name.clone()) {
                             self.error(TypeError::new(
                                 format!(
@@ -300,7 +300,7 @@ impl Checker {
                     let mut seen = HashSet::new();
                     let mut vs = Vec::new();
                     for v in variants {
-                        let tys: Vec<Ty> = v.fields.iter().map(|t| self.from_ast(t)).collect();
+                        let tys: Vec<Ty> = v.fields.iter().map(|t| self.ty_from_ast(t)).collect();
                         if !seen.insert(v.name.clone()) {
                             self.error(TypeError::new(
                                 format!(
@@ -539,7 +539,7 @@ impl Checker {
         if let Some(params) = params {
             self.use_at(span, Target::Key(DefKey::Type(name.clone())));
             self.show_at(span, Shown::Type(name.clone()));
-            let args: Vec<Ty> = args.iter().map(|a| self.from_ast(a)).collect();
+            let args: Vec<Ty> = args.iter().map(|a| self.ty_from_ast(a)).collect();
             if args.len() == params.len() {
                 for (i, (a, g)) in args.iter().zip(&params).enumerate() {
                     if g.bounds == Class::ANY {
@@ -597,7 +597,7 @@ impl Checker {
             .map(|n| n.as_str())
             .chain(builtin)
             .collect();
-        let help = match closest_match(name, names.into_iter()) {
+        let help = match closest_match(name, names) {
             Some(s) => format!("a type with a similar name exists: '{s}'"),
             None => format!("define it with `struct {name} {{ ... }}` or `enum {name} {{ ... }}`"),
         };
@@ -1508,7 +1508,10 @@ impl Checker {
 
         let mut matrix: Vec<Vec<Pat>> = Vec::new();
         for row in rows {
-            if self.useful(&matrix, &[row.pat.clone()], &tys).is_none() {
+            if self
+                .useful(&matrix, std::slice::from_ref(&row.pat), &tys)
+                .is_none()
+            {
                 self.error(
                     TypeError::new("unreachable pattern", row.span)
                         .help("remove this arm")

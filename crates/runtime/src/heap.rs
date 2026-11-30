@@ -735,11 +735,9 @@ impl Heap {
 
         // Sweep.
         for (i, (obj, marked)) in self.objects.iter_mut().zip(&mut self.marks).enumerate() {
-            if !*marked {
-                if obj.take().is_some() {
-                    self.free.push(i as u32);
-                    self.live -= 1;
-                }
+            if !*marked && obj.take().is_some() {
+                self.free.push(i as u32);
+                self.live -= 1;
             }
             *marked = false;
         }
@@ -885,5 +883,11 @@ impl Heap {
             out.push_str(&value);
         }
         out
+    }
+}
+
+impl Default for Heap {
+    fn default() -> Self {
+        Self::new()
     }
 }

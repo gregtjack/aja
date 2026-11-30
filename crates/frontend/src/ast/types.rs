@@ -1,6 +1,6 @@
 use std::fmt::Display;
 
-use color_eyre::eyre::bail;
+use color_eyre::eyre::eyre;
 
 use super::{Id, Span};
 
@@ -64,7 +64,7 @@ impl TryFrom<String> for Type {
             "bool" => Ok(Self::Bool),
             "str" => Ok(Self::String),
             "void" => Ok(Self::Void),
-            _ => bail!("'{value}' is not a valid type"),
+            _ => Err(eyre!("'{value}' is not a valid type")),
         }
     }
 }

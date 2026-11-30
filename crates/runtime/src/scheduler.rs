@@ -686,3 +686,9 @@ impl<S: TaskStack> Scheduler<S> {
         self.switches.push(id);
     }
 }
+
+impl<S: TaskStack> Default for Scheduler<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}

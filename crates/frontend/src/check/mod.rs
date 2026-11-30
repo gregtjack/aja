@@ -506,6 +506,12 @@ pub struct Checker {
     recorder: Option<Box<info::Recorder>>,
 }
 
+impl Default for Checker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Checker {
     /// A checker that knows the built-ins and the prelude's types and
     /// functions, ready to check a program or REPL inputs.
@@ -569,8 +575,8 @@ impl Checker {
                 Params::Fixed(params) => {
                     let names = params.iter().map(|(n, _)| Id::from(*n)).collect();
                     checker.param_names.insert(Id::from(builtin.name), names);
-                    let params = params.iter().map(|(_, t)| checker.from_ast(t)).collect();
-                    let ty = Ty::Fn(params, Box::new(checker.from_ast(&builtin.returns)));
+                    let params = params.iter().map(|(_, t)| checker.ty_from_ast(t)).collect();
+                    let ty = Ty::Fn(params, Box::new(checker.ty_from_ast(&builtin.returns)));
                     Binding {
                         ty,
                         kind: BindingKind::Function,
@@ -658,11 +664,11 @@ impl Checker {
             let param_tys: Vec<Ty> = params
                 .iter()
                 .map(|p| match &p.t {
-                    Some(t) => self.from_ast(t),
+                    Some(t) => self.ty_from_ast(t),
                     None => self.fresh(Class::ANY),
                 })
                 .collect();
-            let ret = rtype.as_ref().map_or(Ty::Void, |t| self.from_ast(t));
+            let ret = rtype.as_ref().map_or(Ty::Void, |t| self.ty_from_ast(t));
             self.type_params.clear();
             let sig = Ty::Fn(param_tys.clone(), Box::new(ret.clone()));
             self.require_used(type_params, &[&sig], &format!("function '{name}'"));
@@ -935,7 +941,7 @@ impl Checker {
                 // placeholder type that the closure's type must then match.
                 let placeholder = value.is_closure().then(|| {
                     let t = match &var.t {
-                        Some(annotation) => self.from_ast(annotation),
+                        Some(annotation) => self.ty_from_ast(annotation),
                         None => self.fresh(Class::ANY),
                     };
                     self.define(var.name.clone(), t.clone(), kind, Some(var.span));
@@ -957,7 +963,7 @@ impl Checker {
                 }
                 let ty = match &var.t {
                     Some(annotation) => {
-                        let declared = self.from_ast(annotation);
+                        let declared = self.ty_from_ast(annotation);
                         self.expect(&declared, &found, value.span, |e, f| {
                             format!(
                                 "mismatched types: '{}' is declared as {e} but was given {f}",
@@ -1000,7 +1006,7 @@ impl Checker {
                 let found = self.expr(value);
                 let ty = match t {
                     Some(annotation) => {
-                        let declared = self.from_ast(annotation);
+                        let declared = self.ty_from_ast(annotation);
                         self.expect(&declared, &found, value.span, |e, f| {
                             format!("mismatched types: this pattern is declared as {e} but was given {f}")
                         });
@@ -1356,7 +1362,7 @@ impl Checker {
                     .iter()
                     .enumerate()
                     .map(|(i, p)| match &p.t {
-                        Some(t) => self.from_ast(t),
+                        Some(t) => self.ty_from_ast(t),
                         None => {
                             let t = self.fresh(Class::ANY);
                             if let Some(ps) = &hinted {
@@ -1375,7 +1381,7 @@ impl Checker {
                     })
                     .collect();
                 let ret = match rtype {
-                    Some(t) => self.from_ast(t),
+                    Some(t) => self.ty_from_ast(t),
                     None => self.fresh(Class::ANY),
                 };
                 let ctx = FnContext {
@@ -2226,7 +2232,7 @@ impl Checker {
 
     // ---- Conversions and display ---------------------------------------------
 
-    fn from_ast(&mut self, t: &Type) -> Ty {
+    fn ty_from_ast(&mut self, t: &Type) -> Ty {
         match t {
             Type::Int => Ty::Int,
             Type::Float => Ty::Float,
@@ -2237,10 +2243,10 @@ impl Checker {
                 param_types,
                 ret_type,
             } => Ty::Fn(
-                param_types.iter().map(|t| self.from_ast(t)).collect(),
-                Box::new(self.from_ast(ret_type)),
+                param_types.iter().map(|t| self.ty_from_ast(t)).collect(),
+                Box::new(self.ty_from_ast(ret_type)),
             ),
-            Type::Tuple(items) => Ty::Tuple(items.iter().map(|t| self.from_ast(t)).collect()),
+            Type::Tuple(items) => Ty::Tuple(items.iter().map(|t| self.ty_from_ast(t)).collect()),
             Type::Named(name, args, span) => self.named_type(name, args, *span),
             Type::Error => Ty::Error,
         }

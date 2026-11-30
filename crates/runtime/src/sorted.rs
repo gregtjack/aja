@@ -204,6 +204,11 @@ impl Tree {
         size(&self.root)
     }
 
+    /// Whether it has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.root.is_none()
+    }
+
     /// The value for `key`.
     pub fn get(&self, key: &Value, cmp: Cmp) -> Option<&Value> {
         let mut t = &self.root;

@@ -228,16 +228,11 @@ where
 
     /// Advance self if the current char is a match
     fn match_advance(&mut self, expect: char) -> bool {
-        match self.inner_peek() {
-            None => false,
-            Some(&c) => {
-                if c == expect {
-                    self.inner_next();
-                    true
-                } else {
-                    false
-                }
-            }
+        if self.inner_peek() == Some(&expect) {
+            self.inner_next();
+            true
+        } else {
+            false
         }
     }
 
@@ -629,7 +624,7 @@ where
         }
 
         match self.token() {
-            Ok(t) => return Some(t),
+            Ok(t) => Some(t),
             Err(e) => panic!("{}", e),
         }
     }

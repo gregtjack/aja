@@ -132,6 +132,12 @@ pub struct Vm {
     library: Vec<crate::ast::Source>,
 }
 
+impl Default for Vm {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Vm {
     /// A VM with the built-ins defined, in the slots [`Compiler::new`] expects.
     pub fn new() -> Self {

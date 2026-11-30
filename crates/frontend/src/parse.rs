@@ -38,11 +38,11 @@ mod tests {
 
     #[test]
     fn test_parse_float_literal() {
-        let mut parser = create_parser("3.14");
+        let mut parser = create_parser("2.5");
         let result = parser.parse_expr_only().unwrap();
         match result.kind {
-            Expression::Float(f) => assert!((f - 3.14).abs() < 0.001),
-            _ => panic!("Expected Expression::Float(3.14), got {:?}", result),
+            Expression::Float(f) => assert_eq!(f, 2.5),
+            _ => panic!("Expected Expression::Float(2.5), got {:?}", result),
         }
     }
 
@@ -1341,7 +1341,7 @@ where
             name_span: Span::new(start, end),
             type_params: Vec::new(),
             params: Vec::new(),
-            body,
+            body: Box::new(body),
             rtype,
         })
     }
@@ -1409,7 +1409,7 @@ where
             name_span: m.name_span,
             type_params: m.type_params,
             params: m.params,
-            body: m.body,
+            body: Box::new(m.body),
             rtype: m.rtype,
         })
     }
@@ -2500,7 +2500,7 @@ where
             }
         }
 
-        return Ok(expr);
+        Ok(expr)
     }
 
     fn parse_primary(&mut self) -> ParseResult<Expr> {
@@ -3166,7 +3166,7 @@ where
 
     fn next(&mut self) -> Option<SrcSpan> {
         self.position += 1;
-        self.prev_token = self.peek().map(|t| t.clone());
+        self.prev_token = self.peek().cloned();
         self.tokens.next()
     }
 

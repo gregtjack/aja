@@ -72,7 +72,7 @@ fn run(command: &mut Command, input: &str) -> (String, String, Option<i32>) {
 #[test]
 fn run_compiles_and_runs_a_program_and_leaves_nothing() {
     let dir = Dir::new("run");
-    let file = dir.program(
+    dir.program(
         "import std::env;
 import std::io;
 fn main() -> Result<void, io::Error> {

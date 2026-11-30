@@ -1,4 +1,4 @@
-use color_eyre::eyre::{bail, Result};
+use color_eyre::eyre::{eyre, Result};
 use ecow::EcoString;
 use std::fmt::Display;
 use types::Type;
@@ -140,7 +140,7 @@ pub enum Definition {
         name_span: Span,
         type_params: Vec<TypeParam>,
         params: Vec<Variable>,
-        body: Statement,
+        body: Box<Statement>,
         /// The declared return type; `None` means `void`.
         rtype: Option<Type>,
     },
@@ -426,7 +426,7 @@ impl TryFrom<Token> for Op1 {
             Token::Bang => Ok(Self::Not),
             Token::Minus => Ok(Self::Negate),
             Token::Tilde => Ok(Self::BitNot),
-            _ => bail!("Token {:?} is not a valid op1", value),
+            _ => Err(eyre!("Token {:?} is not a valid op1", value)),
         }
     }
 }
@@ -491,7 +491,7 @@ impl TryFrom<Token> for Op2 {
             Token::Caret => Ok(Self::BitXor),
             Token::ShiftLeft => Ok(Self::ShiftLeft),
             Token::ShiftRight => Ok(Self::ShiftRight),
-            _ => bail!("Token {:?} is not a valid op2", value),
+            _ => Err(eyre!("Token {:?} is not a valid op2", value)),
         }
     }
 }

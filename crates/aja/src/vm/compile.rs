@@ -123,6 +123,12 @@ pub struct ReplInput {
     pub natives: Vec<(u32, Id)>,
 }
 
+impl Default for Compiler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Compiler {
     /// A compiler that knows the built-ins, in the slots the VM puts them.
     pub fn new() -> Self {

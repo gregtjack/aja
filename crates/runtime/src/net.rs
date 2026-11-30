@@ -745,6 +745,12 @@ impl Net {
     }
 }
 
+impl Default for Net {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Drop for Net {
     fn drop(&mut self) {
         let ids: Vec<i64> = self.sockets.keys().copied().collect();

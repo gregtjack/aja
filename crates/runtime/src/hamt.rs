@@ -68,6 +68,11 @@ impl Hamt {
         self.len
     }
 
+    /// Whether it has no entries.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// The value for `key`, whose hash is `hash`, using `eq` to compare keys.
     pub fn get(
         &self,
