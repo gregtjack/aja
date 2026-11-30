@@ -1,0 +1,70 @@
+// Errors are values. Aja has no null and no exceptions: a value that may be
+// missing is an `Option`, and an operation that can fail returns a `Result`.
+// Both come from the prelude, so `Some`, `None`, `Ok`, and `Err` can be used
+// anywhere.
+//
+//     enum Option<T> { Some(T), None }
+//     enum Result<T, E> { Ok(T), Err(E) }
+
+struct Item { name: str, price: int }
+
+enum Catalog {
+    Empty,
+    Entry(Item, Catalog),
+}
+
+fn find(c: Catalog, name: str) -> Option<Item> {
+    match c {
+        Catalog::Empty => None,
+        Catalog::Entry(item, _) if item.name == name => Some(item),
+        Catalog::Entry(_, rest) => find(rest, name),
+    }
+}
+
+fn digit(s: str) -> Result<int, str> {
+    match s {
+        "0" => Ok(0), "1" => Ok(1), "2" => Ok(2), "3" => Ok(3), "4" => Ok(4),
+        "5" => Ok(5), "6" => Ok(6), "7" => Ok(7), "8" => Ok(8), "9" => Ok(9),
+        _ => Err("'{s}' is not a digit"),
+    }
+}
+
+// `?` takes the value out of an `Ok`, or returns the `Err` from the function
+// right away, so failures are passed on without a `match` at every step.
+fn total(c: Catalog, a: str, qty: str) -> Result<int, str> {
+    let n = digit(qty)?;
+    let item = match find(c, a) {
+        Some(item) => item,
+        None => {
+            return Err("no item called '{a}'");
+        }
+    };
+    Ok(item.price * n)
+}
+
+// `?` works on an `Option` too, in a function that returns one.
+fn cheaper(c: Catalog, a: str, b: str) -> Option<str> {
+    let x = find(c, a)?;
+    let y = find(c, b)?;
+    Some(if x.price <= y.price { x.name } else { y.name })
+}
+
+fn show(r: Result<int, str>) -> str {
+    match r {
+        Ok(_) => "ok",
+        Err(e) => "error: {e}",
+    }
+}
+
+fn main() {
+    let c = Catalog::Entry(
+        Item { name: "tea", price: 3 },
+        Catalog::Entry(Item { name: "cake", price: 5 }, Catalog::Empty)
+    );
+
+    println(total(c, "cake", "4"));
+    println(show(total(c, "cake", "lots")));
+    println(show(total(c, "pie", "1")));
+
+    println(cheaper(c, "tea", "cake"), cheaper(c, "tea", "pie"));
+}

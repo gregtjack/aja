@@ -1,4 +1,4 @@
 /.direnv
 /target
-result*
+/result*
 /docs/_site
