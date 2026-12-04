@@ -2,3 +2,5 @@
 /target
 /result*
 /docs/_site
+
+.DS_Store
