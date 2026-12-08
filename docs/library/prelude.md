@@ -126,7 +126,7 @@ work until values are asked for. A range, `a..b`, is an `Iter<int>`.
 | `repeat(n)` | It, `n` times over |
 | `sep.join(parts)` | The strings in `parts` with `sep` between them |
 | `parse_int()`, `parse_float()` | The number it holds, as an `Option` |
-| `bytes()` | Its UTF-8 bytes, as a list of `int`s |
+| `bytes()` | Its UTF-8 bytes, as a `List<u8>` |
 | `str::from_utf8(bytes)` | The text a list of bytes encodes, as an `Option` |
 | `to_str()` | Itself |
 
@@ -141,6 +141,18 @@ work until values are asked for. A range, `a..b`, is an `Iter<int>`.
 | `min(m)`, `max(m)` | The smaller or larger of the two |
 | `clamp(low, high)` | It, kept between `low` and `high` |
 | `pow(e)` | It to the power `e` |
+
+The sized integer types (`u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`)
+have the same methods, except `to_char()`, and `abs()` on the unsigned
+ones. Every integer type, `int` included, also has:
+
+| On an integer | Gives |
+|---------------|-------|
+| `to_int()`, `to_u8()`, `to_i32()`, ... | It as another integer type. Stops the program if that type doesn't have its value |
+| `try_to_u8()`, ... | The same as an `Option`: `None` if the type doesn't have its value. Only where that can happen: a `u8` has `to_int()` but no `try_to_int()` |
+| `wrap_to_u8()`, ... | The value of the other type with its lowest bits: `300.wrap_to_u8()` is `44`. Only where the value might not fit |
+| `wrapping_add(n)`, `wrapping_sub(n)`, `wrapping_mul(n)` | The sum, difference, or product, keeping its lowest bits where `+`, `-`, or `*` would stop the program |
+| `u8::min_value()`, `u8::max_value()` | The least and greatest value of the type |
 
 | On `float` | Gives |
 |------------|-------|

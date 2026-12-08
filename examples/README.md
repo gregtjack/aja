@@ -10,6 +10,7 @@ Run any of these with `cargo run -- examples/<name>.aja`.
 | [closures.aja](closures.aja) | Functions as values, counters, `compose`, shared captured variables |
 | [inference.aja](inference.aja) | Type inference inside function bodies, including closure parameters |
 | [math.aja](math.aja) | Float math (Newton's method), primes, Collatz |
+| [integers.aja](integers.aja) | Sized integers (`u8`, `u32`, `u64`, ...): literals that take the type they are used as, converting with `to_`, `try_to_`, and `wrap_to_`, bitwise operators within a width, and a hash that needs `wrapping_mul` |
 | [garbage.aja](garbage.aja) | The garbage collector freeing a million self-referencing closures |
 | [strings.aja](strings.aja) | Template strings (`"{name} is {age}"`), a `to_str` method for a struct, string methods (`split`, `trim`, `join`, `parse_int`, ...), and the collector freeing big strings |
 | [data.aja](data.aja) | Structs, enums with data, recursive types, and `match` with nested patterns and guards |
@@ -51,6 +52,8 @@ there.
 | [typo.aja](errors/typo.aja) | A misspelled name with a suggestion, and several errors reported at once |
 | [call_trace.aja](errors/call_trace.aja) | Division by zero, with the call trace (recursion collapsed) |
 | [overflow.aja](errors/overflow.aja) | Integer overflow, which is an error rather than a wraparound |
+| [narrow_overflow.aja](errors/narrow_overflow.aja) | Overflow in a `u8`, and `wrapping_add` for when wrapping around is wanted |
+| [integer_types.aja](errors/integer_types.aja) | A literal that doesn't fit its type, and mixing integer types without converting |
 | [assert.aja](errors/assert.aja) | A failed `assert` |
 | [task_failure.aja](errors/task_failure.aja) | An error inside a task, which stops the program |
 | [cancelled_join.aja](errors/cancelled_join.aja) | `join` on a cancelled task, which has no value to give, and `try_join`, which gives `None` |

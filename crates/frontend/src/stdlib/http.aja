@@ -37,7 +37,7 @@
 // The server takes care of the protocol: `Content-Length` and chunked
 // bodies, `Expect: 100-continue`, `HEAD` (the response without its body),
 // and answering requests it can't read with 400, 408, 413, 431, 501, or
-// 505. Bodies are text, which must be UTF-8; bytes wait for a bytes type.
+// 505. Bodies are text, which must be UTF-8.
 //
 // There is no TLS, so the client speaks `http://` only.
 
@@ -463,7 +463,8 @@ fn parse_hex(s: str) -> Option<int> {
 }
 
 // The value of the hex digit with ASCII code `b`.
-fn hex_digit(b: int) -> Option<int> {
+fn hex_digit(b: u8) -> Option<int> {
+    let b = b.to_int();
     if b >= 48 && b <= 57 {
         Some(b - 48)        // 0-9
     } else if b >= 97 && b <= 102 {
@@ -612,7 +613,7 @@ pub fn percent_encode(s: str) -> str {
         if plain {
             out = out.push(b);
         } else {
-            out = out.push(37).push(digits[b / 16]).push(digits[b % 16]);
+            out = out.push(37).push(digits[(b / 16).to_int()]).push(digits[(b % 16).to_int()]);
         }
     }
     str::from_utf8(out).unwrap_or("")
@@ -628,7 +629,7 @@ pub fn percent_decode(s: str) -> str {
         let b = bytes[i];
         let escape = if b == 37 && i + 2 < bytes.len() {
             match (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2])) {
-                (Some(h), Some(l)) => Some(h * 16 + l),
+                (Some(h), Some(l)) => Some((h * 16 + l).to_u8()),
                 _ => None,
             }
         } else {

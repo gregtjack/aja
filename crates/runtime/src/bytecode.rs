@@ -16,6 +16,28 @@ use crate::ast::{Id, Span};
 /// A register number, relative to the current call's window.
 pub type Reg = u16;
 
+/// An operation on two `u64`s (`Not` on one, `a`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    And,
+    Or,
+    Xor,
+    Not,
+    /// `a << b`; fails unless `b` is from 0 to 63.
+    Shl,
+    /// `a >> b`, filling the top with zeros; fails unless `b` is from 0
+    /// to 63.
+    Shr,
+    Lt,
+    Le,
+    Eq,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Op {
     // ---- Constants and moves ----------------------------------------------
@@ -29,6 +51,11 @@ pub enum Op {
     LoadInt {
         dst: Reg,
         value: i64,
+    },
+    /// Load a `u64`.
+    LoadUInt {
+        dst: Reg,
+        value: u64,
     },
     LoadFloat {
         dst: Reg,
@@ -184,15 +211,46 @@ pub enum Op {
         src: Reg,
     },
     /// `a << b`, losing the bits moved past the top. Fails unless `b` is
-    /// from 0 to 63.
+    /// from 0 to `bits - 1`, where `bits` is the width of the operands' type.
     ShlI {
         dst: Reg,
         a: Reg,
         b: Reg,
+        bits: u8,
     },
     /// `a >> b`, filling the top with copies of the sign bit. Fails unless
-    /// `b` is from 0 to 63.
+    /// `b` is from 0 to `bits - 1`.
     ShrI {
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+        bits: u8,
+    },
+
+    // ---- Sized integers ---------------------------------------------------------
+    // A value of an integer type narrower than 64 bits is an int that is one
+    // of the type's values. The int instructions above do its arithmetic,
+    // and one of these two follows any that could leave the type's range.
+    /// Stop the program with error `error` (one of `rt::ERR_ADD` and the
+    /// like) unless the int in `reg` is a value of the type `bits` wide
+    /// that is or isn't `signed`: the result of its `+`, say, overflowed.
+    Fit {
+        reg: Reg,
+        bits: u8,
+        signed: bool,
+        error: u8,
+    },
+    /// Keep the lowest `bits` bits of the int in `reg`, as a value of the
+    /// type that wide: what `<<` and `~` leave of what they made.
+    Wrap {
+        reg: Reg,
+        bits: u8,
+        signed: bool,
+    },
+    /// `op` on the `u64`s in `a` and `b`, which no int instruction can do:
+    /// a `u64` is a value of its own kind.
+    UInt {
+        op: UOp,
         dst: Reg,
         a: Reg,
         b: Reg,

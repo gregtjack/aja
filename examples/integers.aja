@@ -1,0 +1,72 @@
+// Sized integers: `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, and `i32`, beside
+// `int`, for data whose width matters: bytes, checksums, binary formats.
+
+// The FNV-1a hash of a string's bytes, which multiplies modulo 2^32:
+// `wrapping_mul` keeps the low 32 bits where `*` would stop the program.
+fn fnv1a(text: str) -> u32 {
+    var hash: u32 = 0x811c9dc5;
+    for byte in text.bytes() {
+        hash = (hash ^ byte.to_u32()).wrapping_mul(16777619);
+    }
+    hash
+}
+
+// The four bytes of `n`, most significant first, as a network sends them.
+fn big_endian(n: u32) -> List<u8> {
+    [
+        (n >> 24).to_u8(),
+        (n >> 16 & 0xff).to_u8(),
+        (n >> 8 & 0xff).to_u8(),
+        (n & 0xff).to_u8(),
+    ]
+}
+
+// The number four big-endian bytes spell.
+fn from_big_endian(bytes: List<u8>) -> u32 {
+    bytes.fold(0, fn(n: u32, byte: u8) -> u32 { n << 8 | byte.to_u32() })
+}
+
+// A red, green, or blue level, brightened by `amount` but never past 255.
+fn brighten(level: u8, amount: u8) -> u8 {
+    if level > 255 - amount {
+        255
+    } else {
+        level + amount
+    }
+}
+
+fn describe(byte: u8) -> str {
+    match byte {
+        0 => "nothing",
+        255 => "everything",
+        _ => "something",
+    }
+}
+
+fn main() {
+    // An integer literal is whatever integer type it is used as, and an
+    // int otherwise.
+    let level: u8 = 200;
+    let wide = 200;
+    println(level + 55, wide + 56);
+    println(brighten(level, 100), describe(level), describe(255));
+
+    // Conversions are always written. One that might not fit comes three
+    // ways: stopping the program, giving an Option, or keeping the low bits.
+    let n = 1000;
+    println(level.to_int() + n, 77.to_u8(), n.try_to_u8(), n.wrap_to_u8());
+    println((-1).wrap_to_u8(), (-1).wrap_to_u64(), 200.to_u8().wrap_to_i8());
+
+    // The bitwise operators work within the type's width.
+    let flags: u8 = 0b0000_1111;
+    println(~flags, flags << 6, flags >> 2, flags ^ 0xff);
+
+    // A u64 has the top half an int lacks.
+    let big: u64 = 18446744073709551615;
+    println(big, big / 1000, big > 9223372036854775807, big == u64::max_value());
+    println(i8::min_value(), i8::max_value(), u16::max_value(), int::min_value());
+
+    println(fnv1a(""), fnv1a("hello"));
+    let bytes = big_endian(0xdeadbeef);
+    println(bytes, from_big_endian(bytes) == 0xdeadbeef);
+}

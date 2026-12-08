@@ -2121,3 +2121,152 @@ fn self_names_the_impls_type() {
         "'Self' takes no type arguments"
     );
 }
+
+// ---- Sized integers ---------------------------------------------------------
+
+#[test]
+fn integer_literals_take_the_type_they_are_used_as() {
+    ok("fn main() -> u8 { let a: u8 = 200; a + 55 }");
+    ok("fn f(b: u8) -> u8 { b }\nfn main() -> u8 { f(7) | 0x80 }");
+    ok("fn main() -> List<u16> { [1, 2, 65535] }");
+    ok("fn main() -> u64 { 18446744073709551615 }");
+    ok("fn main() -> i8 { -128 }");
+    ok("fn main() -> int { -9223372036854775808 }");
+    ok("fn main() -> Option<u32> { Some(1) }");
+    ok("fn main() -> bool { let a: i16 = 5; a < 10 && a == 5 && -a < 0 }");
+    ok("fn main() -> str { let a: u8 = 5; match a { 0 => \"none\", 5 | 6 => \"some\", _ => \"many\" } }");
+    // One that nothing gives another type is an int, by the end of its `let`.
+    ok("fn main() -> int { let n = 5; n }");
+    ok("fn main() -> int { 2.pow(10) + 5.max(3) }");
+    ok("fn main() -> str { \"{5}\" + 5.to_str() }");
+    assert_eq!(
+        error("fn main() -> u8 { let n = 5; n }"),
+        (
+            "mismatched types: function 'main' is declared to return u8, but this is int".into(),
+            "n".into()
+        )
+    );
+}
+
+#[test]
+fn integer_literals_must_fit_their_type() {
+    for (src, message, text, range) in [
+        (
+            "let a: u8 = 256;",
+            "256 does not fit in u8",
+            "256",
+            "0 to 255",
+        ),
+        ("let a: u8 = -1;", "-1 does not fit in u8", "-1", "0 to 255"),
+        (
+            "let a: i8 = 128;",
+            "128 does not fit in i8",
+            "128",
+            "-128 to 127",
+        ),
+        (
+            "let a: u16 = 1; let b = a + 70000;",
+            "70000 does not fit in u16",
+            "70000",
+            "0 to 65535",
+        ),
+        (
+            "let a = 9223372036854775808;",
+            "9223372036854775808 does not fit in int",
+            "9223372036854775808",
+            "-9223372036854775808 to 9223372036854775807",
+        ),
+        (
+            "let a: u8 = 1; match a { 300 => {} _ => {} }",
+            "300 does not fit in u8",
+            "300",
+            "0 to 255",
+        ),
+    ] {
+        let src = format!("fn main() {{ {src} }}");
+        assert_eq!(error(&src), (message.to_string(), text.to_string()));
+        let name = message.rsplit(' ').next().unwrap();
+        assert_eq!(help(&src), format!("{name} values are from {range}"));
+    }
+}
+
+#[test]
+fn integer_types_are_not_converted_automatically() {
+    assert_eq!(
+        error("fn main() -> int { let a: u8 = 1; let b = 2; a + b }"),
+        ("cannot apply '+' to u8 and int".into(), "a + b".into())
+    );
+    assert_eq!(
+        error("fn main() { let a: u8 = 1; let b: u16 = a; }").0,
+        "mismatched types: 'b' is declared as u16 but was given u8"
+    );
+    assert_eq!(
+        error("fn main() -> u32 { let a: u32 = 1; let b: u8 = 1; a << b }").0,
+        "cannot apply '<<' to u32 and u8"
+    );
+    assert_eq!(
+        error("fn main() -> float { let a: u8 = 1; a }").0,
+        "mismatched types: function 'main' is declared to return float, but this is u8"
+    );
+    let notes = |src: &str| check(src).unwrap_err()[0].notes.clone();
+    assert_eq!(
+        notes("fn main() { let a: u8 = 1; let b: u16 = a; }"),
+        ["u16 and u8 are not converted automatically: convert one with a method such as `to_u16()`"]
+    );
+    // The conversions are methods.
+    ok("fn main() -> u16 { let a: u8 = 1; a.to_u16() + 300.to_u16() }");
+    ok("fn main() -> Option<u8> { 300.try_to_u8() }");
+    ok("fn main() -> u8 { 300.wrap_to_u8().wrapping_add(1) }");
+    ok("fn main() -> float { let a: u64 = 1; a.to_float() }");
+    ok("fn main() -> i32 { i32::max_value().min(3).clamp(1, 2).abs().pow(2) }");
+    // One that always fits has no `try_` or `wrap_` form.
+    assert_eq!(
+        error("fn main() { let a: u8 = 1; a.try_to_u16(); }").0,
+        "u8 has no method 'try_to_u16'"
+    );
+}
+
+#[test]
+fn unsigned_integers_cant_be_negated() {
+    assert_eq!(
+        error("fn main() -> u8 { let a: u8 = 1; -a }"),
+        (
+            "cannot apply '-' to u8, which is never negative".into(),
+            "-a".into()
+        )
+    );
+    assert_eq!(
+        help("fn main() -> u64 { let a: u64 = 1; -a }"),
+        "convert it to a signed type first, such as with `to_int()`"
+    );
+    assert_eq!(
+        error("fn main() { let a: u8 = 1; a.abs(); }").0,
+        "u8 has no method 'abs'"
+    );
+}
+
+#[test]
+fn there_is_no_i64() {
+    assert_eq!(
+        error("fn main() { let a: i64 = 1; }"),
+        ("cannot find type 'i64'".into(), "i64".into())
+    );
+    assert_eq!(
+        help("fn main() { let a: i64 = 1; }"),
+        "the 64-bit signed integer type is `int`"
+    );
+    assert_eq!(
+        error("struct u8 { x: int }\nfn main() {}").0,
+        "'u8' is a built-in type, so it can't be redefined"
+    );
+}
+
+#[test]
+fn sized_integers_have_the_built_in_traits() {
+    ok("fn same<T: Hash + Ord>(a: T, b: T) -> bool { a == b }
+        fn main() -> bool {
+            let a: u8 = 1;
+            let big: u64 = 5;
+            [a, 2].sort() == [1, 2] && same(big, 5) && a.compare(2) == Ordering::Less
+        }");
+}

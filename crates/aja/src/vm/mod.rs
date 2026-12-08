@@ -30,7 +30,8 @@ pub use aja_runtime::{
 #[cfg(test)]
 mod tests;
 
-use bytecode::{Capture, Layout, Literals, Op, Proto};
+use aja_runtime::rt;
+use bytecode::{Capture, Layout, Literals, Op, Proto, UOp};
 pub use compile::{Compiled, Compiler, ReplInput, Test};
 use heap::{Closure, Gc, Heap, MAX_STR_LEN};
 use scheduler::{Next, Outcome, Scheduler, TaskStack};
@@ -620,6 +621,7 @@ impl Vm {
                 Op::LoadVoid { dst } => reg!(dst) = Value::Void,
                 Op::LoadBool { dst, value } => reg!(dst) = Value::Bool(value),
                 Op::LoadInt { dst, value } => reg!(dst) = Value::Int(value),
+                Op::LoadUInt { dst, value } => reg!(dst) = Value::UInt(value),
                 Op::LoadFloat { dst, value } => reg!(dst) = Value::Float(value),
                 Op::LoadStr { dst, index } => reg!(dst) = self.literals[index as usize].clone(),
                 Op::Move { dst, src } => reg!(dst) = reg!(src).clone(),
@@ -744,14 +746,55 @@ impl Vm {
                 Op::OrI { dst, a, b } => reg!(dst) = Value::Int(get!(Int, a) | get!(Int, b)),
                 Op::XorI { dst, a, b } => reg!(dst) = Value::Int(get!(Int, a) ^ get!(Int, b)),
                 Op::BitNotI { dst, src } => reg!(dst) = Value::Int(!get!(Int, src)),
-                Op::ShlI { dst, a, b } => match u32::try_from(get!(Int, b)) {
-                    Ok(n) if n < 64 => reg!(dst) = Value::Int(get!(Int, a) << n),
-                    _ => throw!(aja_runtime::rt::SHL_RANGE.to_string()),
+                Op::ShlI { dst, a, b, bits } => match u32::try_from(get!(Int, b)) {
+                    Ok(n) if n < bits as u32 => reg!(dst) = Value::Int(get!(Int, a) << n),
+                    _ => throw!(rt::error_message(rt::shift_error(rt::ERR_SHL, bits))),
                 },
-                Op::ShrI { dst, a, b } => match u32::try_from(get!(Int, b)) {
-                    Ok(n) if n < 64 => reg!(dst) = Value::Int(get!(Int, a) >> n),
-                    _ => throw!(aja_runtime::rt::SHR_RANGE.to_string()),
+                Op::ShrI { dst, a, b, bits } => match u32::try_from(get!(Int, b)) {
+                    Ok(n) if n < bits as u32 => reg!(dst) = Value::Int(get!(Int, a) >> n),
+                    _ => throw!(rt::error_message(rt::shift_error(rt::ERR_SHR, bits))),
                 },
+                Op::Fit {
+                    reg,
+                    bits,
+                    signed,
+                    error,
+                } => {
+                    let n = get!(Int, reg);
+                    if wrap(n, bits, signed) != n {
+                        throw!(rt::error_message(error as i64));
+                    }
+                }
+                Op::Wrap { reg, bits, signed } => {
+                    let n = get!(Int, reg);
+                    reg!(reg) = Value::Int(wrap(n, bits, signed));
+                }
+                Op::UInt { op, dst, a, b } => {
+                    let (x, y) = (get!(UInt, a), get!(UInt, b));
+                    let checked = |v: Option<u64>, error| v.ok_or(error);
+                    let result = match op {
+                        UOp::Add => checked(x.checked_add(y), rt::ERR_ADD).map(Value::UInt),
+                        UOp::Sub => checked(x.checked_sub(y), rt::ERR_SUB).map(Value::UInt),
+                        UOp::Mul => checked(x.checked_mul(y), rt::ERR_MUL).map(Value::UInt),
+                        UOp::Div => checked(x.checked_div(y), rt::ERR_DIV_ZERO).map(Value::UInt),
+                        UOp::Rem => checked(x.checked_rem(y), rt::ERR_MOD_ZERO).map(Value::UInt),
+                        UOp::And => Ok(Value::UInt(x & y)),
+                        UOp::Or => Ok(Value::UInt(x | y)),
+                        UOp::Xor => Ok(Value::UInt(x ^ y)),
+                        UOp::Not => Ok(Value::UInt(!x)),
+                        UOp::Shl if y < 64 => Ok(Value::UInt(x << y)),
+                        UOp::Shl => Err(rt::shift_error(rt::ERR_SHL, 64)),
+                        UOp::Shr if y < 64 => Ok(Value::UInt(x >> y)),
+                        UOp::Shr => Err(rt::shift_error(rt::ERR_SHR, 64)),
+                        UOp::Lt => Ok(Value::Bool(x < y)),
+                        UOp::Le => Ok(Value::Bool(x <= y)),
+                        UOp::Eq => Ok(Value::Bool(x == y)),
+                    };
+                    match result {
+                        Ok(v) => reg!(dst) = v,
+                        Err(error) => throw!(rt::error_message(error)),
+                    }
+                }
                 Op::NegI { dst, src } => match get!(Int, src).checked_neg() {
                     Some(v) => reg!(dst) = Value::Int(v),
                     None => throw!("integer overflow in '-'".to_string()),
@@ -1094,4 +1137,15 @@ fn live_regs(regs: &[Value], frames: &[Frame]) -> usize {
         .max()
         .unwrap_or(0)
         .min(regs.len())
+}
+
+/// The lowest `bits` bits of `n`, as a value of the integer type that wide
+/// that is or isn't `signed`: `n` itself, if the type has it.
+fn wrap(n: i64, bits: u8, signed: bool) -> i64 {
+    let shift = 64 - bits as u32;
+    if signed {
+        n << shift >> shift
+    } else {
+        ((n as u64) << shift >> shift) as i64
+    }
 }

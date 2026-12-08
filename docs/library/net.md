@@ -54,7 +54,7 @@ Test it with `nc 127.0.0.1 7000`.
 | `stream.lines()` | Each line, for a `for` loop |
 | `stream.read_to_string()` | Everything until the other end finishes |
 | `stream.read(n)` | The next `n` bytes, as text |
-| `stream.read_bytes(n)` | The next `n` bytes, as a list of `int`s |
+| `stream.read_bytes(n)` | The next `n` bytes, as a `List<u8>` |
 | `stream.write(text)`, `stream.write_line(text)` | Sends `text` |
 | `stream.close_write()` | Tells the other end nothing more is coming, while still reading |
 

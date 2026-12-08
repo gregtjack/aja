@@ -1,0 +1,11 @@
+// Arithmetic in a sized integer type stops the program when the result
+// isn't one of the type's values, as an int's does: a u8 has no 256.
+// `wrapping_add` is there for when wrapping around is what is wanted.
+//
+// expect: integer overflow in '+'
+
+fn main() {
+    let level: u8 = 250;
+    println(level.wrapping_add(10));
+    println(level + 10);
+}

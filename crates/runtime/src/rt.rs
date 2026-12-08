@@ -77,11 +77,36 @@ pub const ERR_STACK: i64 = 8;
 pub const ERR_SHL: i64 = 9;
 pub const ERR_SHR: i64 = 10;
 
-/// What stops a program that shifts an int by less than 0 or more than 63
-/// bits, with `<<`; the VM says the same.
-pub const SHL_RANGE: &str = "shift amount out of range in '<<': it must be from 0 to 63";
-/// Likewise for `>>`.
-pub const SHR_RANGE: &str = "shift amount out of range in '>>': it must be from 0 to 63";
+/// The code for a shift (`ERR_SHL` or `ERR_SHR`) by an amount that isn't
+/// from 0 to `bits - 1`, where `bits` is the width of what is shifted.
+pub fn shift_error(code: i64, bits: u8) -> i64 {
+    code | (bits as i64) << 8
+}
+
+/// What stops the program for the reason `code`: one of the codes above,
+/// or one [`shift_error`] made. The VM says the same.
+pub fn error_message(code: i64) -> String {
+    match code & 0xff {
+        ERR_ADD => "integer overflow in '+'".to_string(),
+        ERR_SUB => "integer overflow in '-'".to_string(),
+        ERR_MUL => "integer overflow in '*'".to_string(),
+        ERR_DIV => "integer overflow in '/'".to_string(),
+        ERR_NEG => "integer overflow in '-'".to_string(),
+        ERR_DIV_ZERO => "division by zero".to_string(),
+        ERR_MOD_ZERO => "modulo by zero".to_string(),
+        shift @ (ERR_SHL | ERR_SHR) => format!(
+            "shift amount out of range in '{}': it must be from 0 to {}",
+            if shift == ERR_SHL { "<<" } else { ">>" },
+            (code >> 8) - 1
+        ),
+        ERR_NO_MATCH => "internal error: no arm of this match matched".to_string(),
+        ERR_STACK => format!(
+            "stack overflow: the call stack has grown past {} MB",
+            DEFAULT_STACK_LIMIT >> 20
+        ),
+        _ => panic!("internal error: unknown error code {code}"),
+    }
+}
 
 /// Compiled code's entry point: calls the function at `code` with its
 /// register window at `base`, and returns its status.
@@ -641,23 +666,7 @@ impl intrinsics::Host for Rt {
 /// reported instead).
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_error(rt: &mut Rt, code: i64, function: u32, ip: u32) {
-    let message = match code {
-        ERR_ADD => "integer overflow in '+'".to_string(),
-        ERR_SUB => "integer overflow in '-'".to_string(),
-        ERR_MUL => "integer overflow in '*'".to_string(),
-        ERR_DIV => "integer overflow in '/'".to_string(),
-        ERR_NEG => "integer overflow in '-'".to_string(),
-        ERR_DIV_ZERO => "division by zero".to_string(),
-        ERR_MOD_ZERO => "modulo by zero".to_string(),
-        ERR_SHL => SHL_RANGE.to_string(),
-        ERR_SHR => SHR_RANGE.to_string(),
-        ERR_NO_MATCH => "internal error: no arm of this match matched".to_string(),
-        ERR_STACK => format!(
-            "stack overflow: the call stack has grown past {} MB",
-            DEFAULT_STACK_LIMIT >> 20
-        ),
-        _ => panic!("internal error: unknown error code {code}"),
-    };
+    let message = error_message(code);
     rt.fail(message);
     aja_rt_at(rt, function, ip);
 }

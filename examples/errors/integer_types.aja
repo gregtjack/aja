@@ -1,0 +1,19 @@
+// The integer types aren't converted to each other automatically, and a
+// literal must be a value of its type. Both are caught before the program
+// runs, with what to write instead.
+//
+// expect: 300 does not fit in u8
+// expect: cannot apply '+' to int and u8
+// expect: mismatched types: parameter 'byte' of function 'show' expects u8, found u32
+
+fn show(byte: u8) {
+    println(byte);
+}
+
+fn main() {
+    let level: u8 = 300;
+    let count = 1000;
+    println(count + level);
+    let wide: u32 = 7;
+    show(wide);
+}

@@ -114,7 +114,7 @@ pub fn library_file(display: &str) -> Option<PathBuf> {
 
 /// A file on disk with the prelude's text, as [`library_file`] makes.
 pub fn prelude_file() -> Option<PathBuf> {
-    write_cached("prelude.aja", prelude::SOURCE)
+    write_cached("prelude.aja", prelude::source())
 }
 
 /// Write `text` to `name` in this version's directory of library files,

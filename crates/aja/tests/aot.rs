@@ -109,6 +109,7 @@ fn examples_run_the_same_compiled() {
         "inference",
         "iterators",
         "lists",
+        "integers",
         "math",
         "methods",
         "recursion",
@@ -129,6 +130,7 @@ fn examples_run_the_same_compiled() {
         "errors/assert",
         "errors/call_trace",
         "errors/overflow",
+        "errors/narrow_overflow",
     ] {
         same_as_vm(
             &Path::new("../../examples").join(format!("{name}.aja")),
@@ -433,4 +435,108 @@ fn main() {
 test \"is left out\" { assert(false); }",
     );
     same_as_vm(&file, &dir, &[], "");
+}
+
+/// Sized integers: every operator at every width, the conversions, and the
+/// errors, which compiled code checks for itself.
+#[test]
+fn compiled_sized_integers_do_what_the_vm_does() {
+    let dir = Dir::new("sized-integers");
+    let mut body = String::new();
+    for (ty, a, b) in [
+        ("u8", "202", "7"),
+        ("u16", "51234", "9"),
+        ("u32", "4000000000", "31"),
+        ("u64", "18446744073709551000", "63"),
+        ("i8", "-128", "7"),
+        ("i16", "-32768", "15"),
+        ("i32", "-2147483648", "31"),
+        ("int", "-9223372036854775808", "63"),
+    ] {
+        body += &format!(
+            "    {{
+        let a: {ty} = {a};
+        let b: {ty} = {b};
+        println(a, b, a / b, a % b, a & b, a | b, a ^ b, ~a, ~b, a >> b, a << b, b << 1);
+        println(a < b, a <= b, a > b, a >= a, a == b, a != b, b * 2 + 1 - 3);
+        println(a.wrapping_add(a), a.wrapping_sub(b), a.wrapping_mul(a), b.pow(2), a.to_float());
+        println({ty}::min_value(), {ty}::max_value(), \"{{a}} {{b}}\", [a, b, a].sort());
+        let name = match b {{
+            7 => \"seven\",
+            63 => \"sixty-three\",
+            _ => \"other\",
+        }};
+        println(name);
+    }}
+"
+        );
+    }
+    body += "    let n = -200;
+    let big: u64 = 18446744073709551615;
+    println(n.wrap_to_u8(), n.wrap_to_i8(), n.wrap_to_u64(), n.try_to_u16(), n.try_to_i32());
+    println(big.wrap_to_int(), big.try_to_int(), big.to_float(), 7.to_u64() + big / 2);
+    println(n.to_i16().to_i32().to_int(), 200.to_u8().to_u16().to_u32().to_u64());
+";
+    let file = dir.program(&format!("fn main() {{\n{body}}}\n"));
+    same_as_vm(&file, &dir, &[], "");
+
+    for (code, message) in [
+        (
+            "let a: u8 = 200; println(a + 56);",
+            "error: integer overflow in '+'",
+        ),
+        (
+            "let a: u8 = 0; println(a - 1);",
+            "error: integer overflow in '-'",
+        ),
+        (
+            "let a: i16 = 200; println(a * 200);",
+            "error: integer overflow in '*'",
+        ),
+        (
+            "let a: i8 = -128; println(-a);",
+            "error: integer overflow in '-'",
+        ),
+        (
+            "let a: i32 = -2147483648; let b: i32 = -1; println(a / b);",
+            "error: integer overflow in '/'",
+        ),
+        (
+            "let a: u64 = 18446744073709551615; println(a + 1);",
+            "error: integer overflow in '+'",
+        ),
+        (
+            "let a: u64 = 0; println(a - 1);",
+            "error: integer overflow in '-'",
+        ),
+        (
+            "let a: u64 = 4294967296; println(a * a);",
+            "error: integer overflow in '*'",
+        ),
+        (
+            "let a: u64 = 1; println(a / (a - 1));",
+            "error: division by zero",
+        ),
+        (
+            "let a: u64 = 1; println(a % (a - 1));",
+            "error: modulo by zero",
+        ),
+        (
+            "let a: u16 = 1; let n: u16 = 16; println(a << n);",
+            "error: shift amount out of range in '<<': it must be from 0 to 15",
+        ),
+        (
+            "let a: u64 = 1; let n: u64 = 64; println(a >> n);",
+            "error: shift amount out of range in '>>': it must be from 0 to 63",
+        ),
+        (
+            "let n = 300; println(n.to_u8());",
+            "error: 300 can't be converted to u8, whose values are from 0 to 255",
+        ),
+    ] {
+        let file = dir.program(&format!("fn main() {{ {code} }}\n"));
+        same_as_vm(&file, &dir, &[], "");
+        let (_, stderr, _) = outcome(&run(&mut Command::new(build(&file, &dir)), ""));
+        assert!(stderr.starts_with(message), "{stderr}");
+    }
 }

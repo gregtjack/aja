@@ -269,7 +269,7 @@ pub enum PatternKind {
     Wildcard,
     /// A name, which matches anything and binds it.
     Binding(Variable),
-    Int(i64),
+    Int(i128),
     Str(EcoString),
     Bool(bool),
     /// `void`, which matches the one value of type `void`.
@@ -358,7 +358,7 @@ pub enum TemplatePart {
 
 #[derive(Debug, Clone)]
 pub enum Expression {
-    Int(i64),
+    Int(i128),
     Float(f64),
     String(EcoString),
     True,
