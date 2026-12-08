@@ -55,7 +55,7 @@ impl MethodInfo {
 /// `str::len`), if `t` is a built-in type that can have methods.
 pub fn builtin_name(t: &Ty) -> Option<&'static str> {
     match t {
-        Ty::Int => Some("int"),
+        Ty::Int(kind) => Some(kind.name()),
         Ty::Float => Some("float"),
         Ty::Bool => Some("bool"),
         Ty::Str => Some("str"),
@@ -66,11 +66,10 @@ pub fn builtin_name(t: &Ty) -> Option<&'static str> {
 /// The built-in type whose methods are declared under `name`.
 pub(super) fn builtin_ty(name: &str) -> Option<Ty> {
     match name {
-        "int" => Some(Ty::Int),
         "float" => Some(Ty::Float),
         "bool" => Some(Ty::Bool),
         "str" => Some(Ty::Str),
-        _ => None,
+        name => crate::ast::types::IntKind::named(name).map(Ty::Int),
     }
 }
 
@@ -157,7 +156,7 @@ impl Checker {
         for_trait: bool,
     ) -> Option<(Id, Vec<Generic>)> {
         let builtin = match target {
-            Type::Int => Some("int"),
+            Type::Int(kind) => Some(kind.name()),
             Type::Float => Some("float"),
             Type::Bool => Some("bool"),
             Type::String => Some("str"),
@@ -441,7 +440,7 @@ impl Checker {
     ) -> Result<Ty, Ty> {
         let t = self.expr(obj);
         self.access_at(name_span, &t);
-        match self.resolve(&t) {
+        match self.settle(&t) {
             Ty::Named(n, targs) => {
                 if let Some(info) = self.method(&n, name).cloned() {
                     self.method_used(&n, name, &info, name_span);
@@ -760,7 +759,7 @@ impl Checker {
             "an expression in a template string must be of a type that implements Show, \
                             as str, int, float, and bool do";
         let t = self.expr(e);
-        let name: Id = match self.resolve(&t) {
+        let name: Id = match self.settle(&t) {
             Ty::Str | Ty::Error | Ty::Never => return,
             Ty::Named(n, _) => n,
             other => match builtin_name(&other) {
@@ -828,7 +827,7 @@ impl Checker {
     pub fn iter_item(&mut self, t: &Ty, span: Span) -> Ty {
         const HELP: &str = "a for loop goes over an Iter, such as a range `0..n`, \
                             or a value whose type implements IntoIter";
-        match self.resolve(t) {
+        match self.settle(t) {
             Ty::Named(n, args) if n == "Iter" => args[0].clone(),
             Ty::Named(n, targs) => {
                 let iter = Id::from("iter");

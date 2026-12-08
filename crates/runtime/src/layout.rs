@@ -13,6 +13,8 @@ pub const TAG_VOID: i64 = 0;
 pub const TAG_INT: i64 = 1;
 pub const TAG_FLOAT: i64 = 2;
 pub const TAG_BOOL: i64 = 3;
+/// A `u64`'s tag; its value is where an `Int`'s is.
+pub const TAG_UINT: i64 = 18;
 
 /// Where a `Bool`'s value is: one byte, 0 or 1.
 pub const BOOL_OFFSET: i32 = 1;
@@ -90,6 +92,10 @@ mod tests {
     #[test]
     fn values_are_laid_out_as_compiled_code_expects() {
         assert_eq!(bytes(Value::Void)[0] as i64, TAG_VOID);
+
+        let uint = bytes(Value::UInt(0xf102_0304_0506_0708));
+        assert_eq!(uint[0] as i64, TAG_UINT);
+        assert_eq!(u64::from_le_bytes(num(&uint)), 0xf102_0304_0506_0708);
 
         let int = bytes(Value::Int(0x0102_0304_0506_0708));
         assert_eq!(int[0] as i64, TAG_INT);

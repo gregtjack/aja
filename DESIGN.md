@@ -252,7 +252,8 @@ Before most of this can be written, the language needs:
    `IntoIter<T>` ✅.
 
 `int` is 64-bit, so lengths, file sizes, and millisecond timestamps all fit
-in it, and library signatures use `int` for them. `float` is 64-bit too
+in it, and library signatures use `int` for them. The sized integer types
+are for data whose width matters (see "Sized integers" below). `float` is 64-bit too
 (IEEE 754 double), so it matches what JSON, C, and most other languages mean
 by a number with a fractional part.
 
@@ -380,9 +381,34 @@ by a number with a fractional part.
 
 ## Open questions
 
-- **Sized integers.** `int` is 64-bit. Do sized types (`i8` … `u64`) arrive
-  as well, for binary formats and interop, and how do conversions between
-  them look without being implicit (rule 4)?
+- **Sized integers** (decided). Beside `int`, which stays the 64-bit
+  signed type and the one to use by default, there are `i8`, `i16`, `i32`,
+  `u8`, `u16`, `u32`, and `u64`, for binary formats and interop. There is
+  no `i64` (it would be a second name for `int`, against rule 10), and no
+  128-bit type yet.
+  - *Literals.* An integer literal is of whatever integer type it is used
+    as (`let b: u8 = 200;`, `b + 1`), and an `int` otherwise. A `let`
+    without a type decides from its own line, so `let n = 5;` is an `int`
+    whatever `n` is used as later (rule 5). A literal that its type has no
+    such value for is a compile error.
+  - *Arithmetic.* Every operator works on two values of one integer type,
+    and overflow stops the program at every width, as it does for `int`.
+    An unsigned type has no unary `-`.
+  - *Conversions* are methods, never implicit (rule 4): `n.to_u8()` stops
+    the program if the value doesn't fit, as overflow does;
+    `n.try_to_u8()` gives an `Option`; `n.wrap_to_u8()` keeps the low
+    bits. The last two exist only where the value might not fit.
+    `wrapping_add`, `wrapping_sub`, and `wrapping_mul` are for the hashes
+    and checksums that need arithmetic modulo a power of two.
+  - *At run time* a value of a type narrower than 64 bits is an int that
+    is one of the type's values, and the int instructions do its
+    arithmetic, followed by a range check where the result could leave
+    the type. A `u64` is a value of its own kind, with its own
+    instructions. The methods are written once for each type by
+    `prelude::integers`.
+  - *In the library*, bytes are `u8`s: `str::bytes`, `str::from_utf8`,
+    and `TcpStream::read_bytes` give and take a `List<u8>`. Lengths,
+    sizes, and positions stay `int`.
 - **Indexing** (decided). `xs[i]` exists for lists and stops the program
   when `i` is out of range, as division by zero does: an index that might be
   out of range is a job for `xs.get(i)`, which returns an `Option`. Lists

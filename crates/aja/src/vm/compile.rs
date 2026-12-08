@@ -26,8 +26,9 @@ use std::{
 
 use crate::{
     ast::{
-        types::Type, Arm, Definition, Expr, Expression, FieldInit, Id, Method, Op1, Op2, Pattern,
-        PatternKind, Program, Span, Statement, TemplatePart, Variable,
+        types::{IntKind, Type},
+        Arm, Definition, Expr, Expression, FieldInit, Id, Method, Op1, Op2, Pattern, PatternKind,
+        Program, Span, Statement, TemplatePart, Variable,
     },
     builtins::BUILTINS,
     check::{self, OperandType, TryOn, Types},
@@ -35,7 +36,8 @@ use crate::{
     prelude,
 };
 
-use super::bytecode::{Capture, Layout, Literals, Op, Proto, Reg};
+use super::bytecode::{Capture, Layout, Literals, Op, Proto, Reg, UOp};
+use aja_runtime::rt;
 
 /// The global names and their slots. It persists across REPL inputs, so a
 /// later input can use what an earlier one defined.
@@ -186,7 +188,7 @@ impl Compiler {
             // `Point` for `impl Point`, `str` for `impl str` (in the prelude).
             let type_name = match target {
                 Type::Named(name, ..) => name.clone(),
-                Type::Int | Type::Float | Type::Bool | Type::String => target.to_string().into(),
+                Type::Int(_) | Type::Float | Type::Bool | Type::String => target.to_string().into(),
                 _ => continue,
             };
             for m in ms {
@@ -1454,14 +1456,29 @@ impl<'a> FnCompiler<'a> {
         }
     }
 
+    /// Load the integer literal at `span`, whose value is `value`, as a
+    /// value of the type the checker gave it.
+    fn load_int(&mut self, dst: Reg, value: i128, span: Span) {
+        // The checker has made sure the type has the value.
+        let op = match self.types.int(span) {
+            IntKind::U64 => Op::LoadUInt {
+                dst,
+                value: value as u64,
+            },
+            _ => Op::LoadInt {
+                dst,
+                value: value as i64,
+            },
+        };
+        self.emit(op, span);
+    }
+
     /// Evaluate `e` into `dst`. Temporaries it needs are released afterwards.
     fn expr(&mut self, e: &Expr, dst: Reg) {
         let mark = self.mark();
         let span = e.span;
         match &e.kind {
-            Expression::Int(value) => {
-                self.emit(Op::LoadInt { dst, value: *value }, span);
-            }
+            Expression::Int(value) => self.load_int(dst, *value, span),
             Expression::Float(value) => {
                 self.emit(Op::LoadFloat { dst, value: *value }, span);
             }
@@ -1504,15 +1521,39 @@ impl<'a> FnCompiler<'a> {
             Expression::Grouping(inner) => self.expr(inner, dst),
             Expression::Unary(op, operand) => {
                 let src = self.expr_any(operand);
+                let mut after = None;
                 let op = match op {
                     Op1::Not => Op::Not { dst, src },
-                    Op1::BitNot => Op::BitNotI { dst, src },
+                    Op1::BitNot => match self.types.operand(e) {
+                        OperandType::Int(IntKind::U64) => Op::UInt {
+                            op: UOp::Not,
+                            dst,
+                            a: src,
+                            b: src,
+                        },
+                        // Flipping the bits of an unsigned number makes
+                        // the ones above its type's width 1s.
+                        OperandType::Int(kind) => {
+                            if !kind.signed() {
+                                after = Some(wrap(dst, kind));
+                            }
+                            Op::BitNotI { dst, src }
+                        }
+                        _ => Op::BitNotI { dst, src },
+                    },
                     Op1::Negate => match self.types.operand(e) {
                         OperandType::Float => Op::NegF { dst, src },
+                        OperandType::Int(kind) => {
+                            after = fit(dst, kind, rt::ERR_NEG);
+                            Op::NegI { dst, src }
+                        }
                         _ => Op::NegI { dst, src },
                     },
                 };
                 self.emit(op, span);
+                if let Some(after) = after {
+                    self.emit(after, span);
+                }
             }
             Expression::BinOp(l, op @ (Op2::And | Op2::Or), r) => {
                 // Short-circuit: only evaluate `r` if `l` doesn't decide.
@@ -1758,46 +1799,102 @@ impl<'a> FnCompiler<'a> {
         let negate = matches!(op, Op2::NotEqual);
         let t = self.types.operand(e);
         let float = t == Float;
-        let int = t == OperandType::Int;
-        let op = match op {
-            Op2::Addition if float => Op::AddF { dst, a, b },
-            Op2::Addition if t == Str => Op::AddS { dst, a, b },
-            Op2::Addition => Op::AddI { dst, a, b },
-            Op2::Subtraction if float => Op::SubF { dst, a, b },
-            Op2::Subtraction => Op::SubI { dst, a, b },
-            Op2::Multiplication if float => Op::MulF { dst, a, b },
-            Op2::Multiplication => Op::MulI { dst, a, b },
-            Op2::Division if float => Op::DivF { dst, a, b },
-            Op2::Division => Op::DivI { dst, a, b },
-            Op2::Modulo if float => Op::RemF { dst, a, b },
-            Op2::Modulo => Op::RemI { dst, a, b },
-            Op2::LessThan if float => Op::LtF { dst, a, b },
-            Op2::LessThan if int => Op::LtI { dst, a, b },
-            Op2::LessThan => Op::LtD { dst, a, b },
-            Op2::LessEqual if float => Op::LeF { dst, a, b },
-            Op2::LessEqual if int => Op::LeI { dst, a, b },
-            Op2::LessEqual => Op::LeD { dst, a, b },
-            Op2::GreaterThan if float => Op::LtF { dst, a: b, b: a },
-            Op2::GreaterThan if int => Op::LtI { dst, a: b, b: a },
-            Op2::GreaterThan => Op::LtD { dst, a: b, b: a },
-            Op2::GreaterEqual if float => Op::LeF { dst, a: b, b: a },
-            Op2::GreaterEqual if int => Op::LeI { dst, a: b, b: a },
-            Op2::GreaterEqual => Op::LeD { dst, a: b, b: a },
-            Op2::Equal | Op2::NotEqual => match t {
-                Float => Op::EqF { dst, a, b },
-                Bool => Op::EqB { dst, a, b },
-                Str => Op::EqS { dst, a, b },
-                OperandType::Data => Op::EqD { dst, a, b },
-                _ => Op::EqI { dst, a, b },
-            },
-            Op2::BitAnd => Op::AndI { dst, a, b },
-            Op2::BitOr => Op::OrI { dst, a, b },
-            Op2::BitXor => Op::XorI { dst, a, b },
-            Op2::ShiftLeft => Op::ShlI { dst, a, b },
-            Op2::ShiftRight => Op::ShrI { dst, a, b },
-            Op2::And | Op2::Or => unreachable!("logical operators are compiled separately"),
+        // A `u64` has instructions of its own; every other integer type
+        // uses an int's, followed by a check that the result is one of
+        // the type's values if it might not be.
+        let kind = match t {
+            OperandType::Int(kind) => Some(kind),
+            _ => None,
+        };
+        let int = kind.is_some();
+        let mut after = None;
+        let op = if kind == Some(IntKind::U64) {
+            let u = |op, a, b| Op::UInt { op, dst, a, b };
+            match op {
+                Op2::Addition => u(UOp::Add, a, b),
+                Op2::Subtraction => u(UOp::Sub, a, b),
+                Op2::Multiplication => u(UOp::Mul, a, b),
+                Op2::Division => u(UOp::Div, a, b),
+                Op2::Modulo => u(UOp::Rem, a, b),
+                Op2::LessThan => u(UOp::Lt, a, b),
+                Op2::LessEqual => u(UOp::Le, a, b),
+                Op2::GreaterThan => u(UOp::Lt, b, a),
+                Op2::GreaterEqual => u(UOp::Le, b, a),
+                Op2::Equal | Op2::NotEqual => u(UOp::Eq, a, b),
+                Op2::BitAnd => u(UOp::And, a, b),
+                Op2::BitOr => u(UOp::Or, a, b),
+                Op2::BitXor => u(UOp::Xor, a, b),
+                Op2::ShiftLeft => u(UOp::Shl, a, b),
+                Op2::ShiftRight => u(UOp::Shr, a, b),
+                Op2::And | Op2::Or => unreachable!("logical operators are compiled separately"),
+            }
+        } else {
+            let bits = kind.map_or(64, IntKind::bits);
+            let fits = |error| kind.and_then(|kind| fit(dst, kind, error));
+            match op {
+                Op2::Addition if float => Op::AddF { dst, a, b },
+                Op2::Addition if t == Str => Op::AddS { dst, a, b },
+                Op2::Addition => {
+                    after = fits(rt::ERR_ADD);
+                    Op::AddI { dst, a, b }
+                }
+                Op2::Subtraction if float => Op::SubF { dst, a, b },
+                Op2::Subtraction => {
+                    after = fits(rt::ERR_SUB);
+                    Op::SubI { dst, a, b }
+                }
+                Op2::Multiplication if float => Op::MulF { dst, a, b },
+                Op2::Multiplication => {
+                    after = fits(rt::ERR_MUL);
+                    Op::MulI { dst, a, b }
+                }
+                Op2::Division if float => Op::DivF { dst, a, b },
+                Op2::Division => {
+                    // Only a signed type's least value, divided by -1,
+                    // gives a quotient the type doesn't have.
+                    after = fits(rt::ERR_DIV).filter(|_| kind.is_some_and(IntKind::signed));
+                    Op::DivI { dst, a, b }
+                }
+                Op2::Modulo if float => Op::RemF { dst, a, b },
+                Op2::Modulo => Op::RemI { dst, a, b },
+                Op2::LessThan if float => Op::LtF { dst, a, b },
+                Op2::LessThan if int => Op::LtI { dst, a, b },
+                Op2::LessThan => Op::LtD { dst, a, b },
+                Op2::LessEqual if float => Op::LeF { dst, a, b },
+                Op2::LessEqual if int => Op::LeI { dst, a, b },
+                Op2::LessEqual => Op::LeD { dst, a, b },
+                Op2::GreaterThan if float => Op::LtF { dst, a: b, b: a },
+                Op2::GreaterThan if int => Op::LtI { dst, a: b, b: a },
+                Op2::GreaterThan => Op::LtD { dst, a: b, b: a },
+                Op2::GreaterEqual if float => Op::LeF { dst, a: b, b: a },
+                Op2::GreaterEqual if int => Op::LeI { dst, a: b, b: a },
+                Op2::GreaterEqual => Op::LeD { dst, a: b, b: a },
+                Op2::Equal | Op2::NotEqual => match t {
+                    Float => Op::EqF { dst, a, b },
+                    Bool => Op::EqB { dst, a, b },
+                    Str => Op::EqS { dst, a, b },
+                    OperandType::Data => Op::EqD { dst, a, b },
+                    _ => Op::EqI { dst, a, b },
+                },
+                Op2::BitAnd => Op::AndI { dst, a, b },
+                Op2::BitOr => Op::OrI { dst, a, b },
+                Op2::BitXor => Op::XorI { dst, a, b },
+                Op2::ShiftLeft => {
+                    // The bits moved past the top of a narrow type are
+                    // lost, as an int's are.
+                    after = kind
+                        .filter(|kind| kind.bits() < 64)
+                        .map(|kind| wrap(dst, kind));
+                    Op::ShlI { dst, a, b, bits }
+                }
+                Op2::ShiftRight => Op::ShrI { dst, a, b, bits },
+                Op2::And | Op2::Or => unreachable!("logical operators are compiled separately"),
+            }
         };
         self.emit(op, e.span);
+        if let Some(after) = after {
+            self.emit(after, e.span);
+        }
         if negate {
             self.emit(Op::Not { dst, src: dst }, e.span);
         }
@@ -1939,15 +2036,21 @@ impl FnCompiler<'_> {
             }
             PatternKind::Int(i) => {
                 let t = self.alloc();
-                self.emit(Op::LoadInt { dst: t, value: *i }, p.span);
-                self.emit(
-                    Op::EqI {
+                self.load_int(t, *i, p.span);
+                let equal = match self.types.int(p.span) {
+                    IntKind::U64 => Op::UInt {
+                        op: UOp::Eq,
                         dst: t,
                         a: value,
                         b: t,
                     },
-                    p.span,
-                );
+                    _ => Op::EqI {
+                        dst: t,
+                        a: value,
+                        b: t,
+                    },
+                };
+                self.emit(equal, p.span);
                 fails.push(self.emit(Op::JumpIfFalse { cond: t, target: 0 }, p.span));
             }
             PatternKind::Str(s) => {
@@ -2378,5 +2481,27 @@ fn pattern_bindings(p: &Pattern, out: &mut Vec<(Id, DeclKey)>) {
         | PatternKind::Str(_)
         | PatternKind::Bool(_)
         | PatternKind::Void => {}
+    }
+}
+
+/// The check that follows an int instruction whose result, in `reg`, might
+/// not be a value of the integer type `kind`, stopping the program with
+/// `error` if it isn't; `None` for `int`, whose instructions check.
+fn fit(reg: Reg, kind: IntKind, error: i64) -> Option<Op> {
+    (kind.bits() < 64).then_some(Op::Fit {
+        reg,
+        bits: kind.bits(),
+        signed: kind.signed(),
+        error: error as u8,
+    })
+}
+
+/// What follows an int instruction to keep only the bits of its result, in
+/// `reg`, that the integer type `kind` has.
+fn wrap(reg: Reg, kind: IntKind) -> Op {
+    Op::Wrap {
+        reg,
+        bits: kind.bits(),
+        signed: kind.signed(),
     }
 }

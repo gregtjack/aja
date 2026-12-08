@@ -15,7 +15,10 @@ use std::{fmt, iter::Peekable};
 mod tests {
     use super::*;
     use crate::{
-        ast::{types::Type, Definition, Expression, Statement},
+        ast::{
+            types::{IntKind, Type},
+            Definition, Expression, Statement,
+        },
         lexer::Lexer,
     };
 
@@ -290,7 +293,7 @@ mod tests {
             } => {
                 assert!(!mutable);
                 assert_eq!(var.name, "x");
-                assert_eq!(var.t, Some(Type::Int));
+                assert_eq!(var.t, Some(Type::Int(IntKind::Int)));
                 match value.kind {
                     Expression::Int(42) => {}
                     _ => panic!("Expected value to be 42"),
@@ -340,10 +343,10 @@ mod tests {
                 assert_eq!(name, "add");
                 assert_eq!(params.len(), 2);
                 assert_eq!(params[0].name, "x");
-                assert_eq!(params[0].t, Some(Type::Int));
+                assert_eq!(params[0].t, Some(Type::Int(IntKind::Int)));
                 assert_eq!(params[1].name, "y");
-                assert_eq!(params[1].t, Some(Type::Int));
-                assert_eq!(rtype, &Some(Type::Int));
+                assert_eq!(params[1].t, Some(Type::Int(IntKind::Int)));
+                assert_eq!(rtype, &Some(Type::Int(IntKind::Int)));
             }
             _ => panic!("Expected function definition"),
         }
@@ -946,13 +949,13 @@ mod tests {
         let (params, rt) = parse_closure("fn(p: (int, str)) -> ((int, str)) -> (bool, int) { p }");
         assert_eq!(
             params[0].t,
-            Some(Type::Tuple(vec![Type::Int, Type::String]))
+            Some(Type::Tuple(vec![Type::Int(IntKind::Int), Type::String]))
         );
         assert_eq!(
             rt,
             Some(Type::Fn {
-                param_types: vec![Type::Tuple(vec![Type::Int, Type::String])],
-                ret_type: Box::new(Type::Tuple(vec![Type::Bool, Type::Int])),
+                param_types: vec![Type::Tuple(vec![Type::Int(IntKind::Int), Type::String])],
+                ret_type: Box::new(Type::Tuple(vec![Type::Bool, Type::Int(IntKind::Int)])),
             })
         );
         let mut parser = create_parser("let (a, (_, b)) = t");
@@ -1001,8 +1004,8 @@ mod tests {
 
         let (ps, rt) = parse_closure("fn(a: int, b: int) -> int { a + b }");
         assert_eq!(ps.len(), 2);
-        assert_eq!(ps[1].t, Some(Type::Int));
-        assert_eq!(rt, Some(Type::Int));
+        assert_eq!(ps[1].t, Some(Type::Int(IntKind::Int)));
+        assert_eq!(rt, Some(Type::Int(IntKind::Int)));
     }
 
     #[test]
@@ -1015,10 +1018,16 @@ mod tests {
         };
         assert_eq!(
             ps[0].t,
-            Some(fn_t(vec![Type::Int, Type::String], Type::Bool))
+            Some(fn_t(
+                vec![Type::Int(IntKind::Int), Type::String],
+                Type::Bool
+            ))
         );
         assert_eq!(ps[1].t, Some(fn_t(vec![], Type::Void)));
-        assert_eq!(rt, Some(fn_t(vec![Type::Int], Type::Int)));
+        assert_eq!(
+            rt,
+            Some(fn_t(vec![Type::Int(IntKind::Int)], Type::Int(IntKind::Int)))
+        );
         let err = create_parser("fn main() { let x: any = 1; x }")
             .parse()
             .unwrap_err();
@@ -1055,7 +1064,10 @@ mod tests {
         };
         assert_eq!(
             rt,
-            Some(fn_t(vec![Type::Int], fn_t(vec![Type::String], Type::Bool)))
+            Some(fn_t(
+                vec![Type::Int(IntKind::Int)],
+                fn_t(vec![Type::String], Type::Bool)
+            ))
         );
     }
 
@@ -2443,7 +2455,7 @@ where
             let span = Span::new(op.0, right.span.end);
             // Fold negated numeric literals so `-42` is a literal, not a unary op.
             let kind = match (&op.1, right.kind) {
-                (Token::Minus, Expression::Int(i)) => Expression::Int(i.wrapping_neg()),
+                (Token::Minus, Expression::Int(i)) => Expression::Int(-i),
                 (Token::Minus, Expression::Float(f)) => Expression::Float(-f),
                 (_, kind) => Expression::Unary(
                     op.1.try_into().unwrap(),
@@ -2770,7 +2782,7 @@ where
                 match self.peek().cloned() {
                     Some((_, Token::Int(i), _)) => {
                         self.next();
-                        PatternKind::Int(i.wrapping_neg())
+                        PatternKind::Int(-i)
                     }
                     _ => return Err(self.expected("an integer after '-' in a pattern")),
                 }

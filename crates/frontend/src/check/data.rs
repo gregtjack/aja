@@ -141,7 +141,7 @@ enum Ctor {
     Struct,
     Tuple,
     Bool(bool),
-    Int(i64),
+    Int(i128),
     Str(EcoString),
 }
 
@@ -588,7 +588,16 @@ impl Checker {
             self.error(err);
             return Ty::Error;
         }
-        let builtin = ["int", "float", "bool", "str", "void"];
+        if name == "i64" {
+            self.error(
+                TypeError::new("cannot find type 'i64'", span)
+                    .help("the 64-bit signed integer type is `int`"),
+            );
+            return Ty::Error;
+        }
+        let builtin = [
+            "int", "float", "bool", "str", "void", "i8", "i16", "i32", "u8", "u16", "u32", "u64",
+        ];
         let names: Vec<&str> = self
             .structs
             .keys()
@@ -710,7 +719,7 @@ impl Checker {
                 return Ty::Error;
             }
         }
-        match self.resolve(&t) {
+        match self.settle(&t) {
             Ty::Named(n, args) if self.structs.contains_key(&n) => {
                 let info = &self.structs[&n];
                 match info.fields.iter().position(|(f, _)| f == name) {
@@ -1203,7 +1212,10 @@ impl Checker {
                 Pat::Wild
             }
             PatternKind::Int(i) => {
-                self.pattern_type(&Ty::Int, expected, p.span);
+                // An integer of whatever type the value is.
+                let t = self.fresh(Class::INT);
+                self.int_literals.push((p.span, *i, t.clone()));
+                self.pattern_type(&t, expected, p.span);
                 Pat::Ctor(Ctor::Int(*i), vec![])
             }
             PatternKind::Str(s) => {

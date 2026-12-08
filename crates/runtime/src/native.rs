@@ -281,7 +281,8 @@ fn code_point(n: i64) -> Option<char> {
     u32::try_from(n).ok().and_then(char::from_u32)
 }
 
-/// A `List<int>` argument as bytes, or `None` if a value isn't from 0 to 255.
+/// A `List<u8>` argument as bytes. (A `u8` is an `Int` that is from 0 to 255;
+/// `None` if one isn't, which the type checker rules out.)
 fn byte_list(heap: &Heap, name: &str, args: &[Value]) -> Result<Option<Vec<u8>>, String> {
     let [Value::List(list)] = args else {
         return Err(bad_args(name, args));
@@ -1081,7 +1082,11 @@ static NATIVES: &[(&str, NativeFn)] = &[
 
 /// The implementation of the function called `name`, and its name.
 pub fn implementation(name: &str) -> Option<(&'static str, NativeFn)> {
-    NATIVES.iter().find(|(n, _)| *n == name).copied()
+    NATIVES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .copied()
+        .or_else(|| crate::ints::implementation(name))
 }
 
 /// A failed assertion's message, `what`, then each of `values` on a line of

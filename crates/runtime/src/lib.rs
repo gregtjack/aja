@@ -17,6 +17,7 @@ mod error;
 pub mod hamt;
 pub mod heap;
 pub mod intrinsics;
+pub mod ints;
 pub mod layout;
 pub mod list;
 pub mod meta;

@@ -25,6 +25,13 @@
 //! makes each use of a generic create a variable restricted to `Hash`
 //! types, and lets the body use `==` on a `T`.
 //!
+//! An integer literal is the commonest case: `1` can be any integer type, so
+//! it starts as a variable restricted to integer types ([`Class::INT`]),
+//! which whatever it is used with solves (`let b: u8 = 1`, `b + 1`). One
+//! that nothing has solved is an `int`: by the end of the `let` it is
+//! bound by, or when its type is needed to find a method, and otherwise
+//! once checking is done.
+//!
 //! Every binding must end up with a fully known type. If one doesn't, the
 //! checker asks for an annotation rather than falling back to a dynamic type.
 
@@ -32,8 +39,9 @@ use std::collections::{HashMap, HashSet};
 
 use crate::{
     ast::{
-        types::Type, Definition, Expr, Expression, Id, Op1, Op2, PatternKind, Program, Source,
-        Span, Statement, Variable,
+        types::{IntKind, Type},
+        Definition, Expr, Expression, Id, Op1, Op2, PatternKind, Program, Source, Span, Statement,
+        Variable,
     },
     builtins::{Params, BUILTINS},
     diagnostic::{closest_match, Diagnostic},
@@ -56,7 +64,8 @@ use methods::MethodInfo;
 /// and two types for special cases.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ty {
-    Int,
+    /// `int`, or a sized integer type such as `u8`.
+    Int(IntKind),
     Float,
     Bool,
     Str,
@@ -106,7 +115,7 @@ impl Generic {
 /// written as bounds. `ADD` and `NUM` are what `+` and the other arithmetic
 /// operators need; they can't be written, and no type parameter has them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Class(u8);
+pub struct Class(u16);
 
 impl Class {
     /// Any type.
@@ -127,6 +136,12 @@ impl Class {
     /// Supports `<` and the other comparisons: int, float, or an `Ord`
     /// type. (A float has an order, but not one that sorting can rely on.)
     pub const CMP: Class = Class(32);
+    /// An integer type: what `&`, `<<`, and the other bitwise operators
+    /// need, and what an integer literal is.
+    pub const INT: Class = Class(64);
+    /// A number that can be negative, for `-x`: float, or a signed integer
+    /// type.
+    pub const SIGNED: Class = Class(128);
     /// The traits, which bounds can name.
     const TRAITS: Class = Class(1 | 2 | 4);
     /// The traits, by the names bounds use for them.
@@ -188,8 +203,11 @@ impl Class {
     fn admits(self, t: &Ty) -> bool {
         let supports = match t {
             Ty::Never | Ty::Error => return true,
-            Ty::Int => Class(u8::MAX),
-            Ty::Float => Class(Class::EQ.0 | Class::ADD.0 | Class::NUM.0 | Class::CMP.0),
+            Ty::Int(kind) if kind.signed() => Class(u16::MAX),
+            Ty::Int(_) => Class(!Class::SIGNED.0),
+            Ty::Float => {
+                Class(Class::EQ.0 | Class::ADD.0 | Class::NUM.0 | Class::CMP.0 | Class::SIGNED.0)
+            }
             Ty::Bool | Ty::Void => Class(Class::TRAITS.0 | Class::CMP.0),
             Ty::Str => Class(Class::TRAITS.0 | Class::ADD.0 | Class::CMP.0),
             _ => Class::ANY,
@@ -239,7 +257,7 @@ impl TypeError {
 /// typed instruction (e.g. integer or float addition).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperandType {
-    Int,
+    Int(IntKind),
     Float,
     Bool,
     Str,
@@ -255,12 +273,14 @@ pub enum TryOn {
 }
 
 /// What the checker learned that the backends need: the operand type of
-/// every arithmetic, comparison, and negation expression, which field each
+/// every arithmetic, comparison, and negation expression, the type of every
+/// integer literal, which field each
 /// field access reads, what each `?` is applied to, and which function each
 /// method call and associated function refers to.
 #[derive(Debug, Default)]
 pub struct Types {
     operands: HashMap<SpanKey, OperandType>,
+    ints: HashMap<SpanKey, IntKind>,
     fields: HashMap<SpanKey, u16>,
     tries: HashMap<SpanKey, TryOn>,
     functions: HashMap<SpanKey, Id>,
@@ -284,6 +304,12 @@ impl Types {
             .operands
             .get(&key(e.span))
             .expect("the type checker records the operand type of every operator")
+    }
+
+    /// The type of the integer literal, or the pattern that is one, at
+    /// `span`.
+    pub fn int(&self, span: Span) -> IntKind {
+        self.ints.get(&key(span)).copied().unwrap_or(IntKind::Int)
     }
 
     /// The index, in declaration order, of the field that the field access
@@ -458,6 +484,10 @@ pub struct Checker {
     /// The operand type of each operator expression, solved once checking
     /// is done.
     operands: Vec<(SpanKey, Ty)>,
+    /// Each integer literal, and each pattern that is one: where it is, its
+    /// value, and its type, which is checked to have that value once
+    /// checking is done.
+    int_literals: Vec<(Span, i128, Ty)>,
     /// The field index of each field access.
     fields: HashMap<SpanKey, u16>,
     /// What each `?` is applied to.
@@ -542,6 +572,7 @@ impl Checker {
             infinite: false,
             unmet: None,
             operands: Vec::new(),
+            int_literals: Vec::new(),
             fields: HashMap::new(),
             tries: HashMap::new(),
             functions: HashMap::new(),
@@ -595,12 +626,36 @@ impl Checker {
     /// source order.
     fn finish(&mut self) -> Result<Types, Vec<TypeError>> {
         let operands = std::mem::take(&mut self.operands);
+        // An integer literal that nothing gave another type is an int.
+        for v in 0..self.vars.len() {
+            if self.vars[v].0.is_none() && self.vars[v].1.has(Class::INT) {
+                self.vars[v].0 = Some(Ty::Int(IntKind::Int));
+            }
+        }
+        let mut ints = HashMap::new();
+        for (span, value, t) in std::mem::take(&mut self.int_literals) {
+            let Ty::Int(kind) = self.zonk(&t) else {
+                continue;
+            };
+            ints.insert(key(span), kind);
+            if !kind.holds(value) {
+                let name = kind.name();
+                self.error(
+                    TypeError::new(format!("{value} does not fit in {name}"), span).help(format!(
+                        "{name} values are from {} to {}",
+                        kind.min(),
+                        kind.max()
+                    )),
+                );
+            }
+        }
         let mut errors = std::mem::take(&mut self.errors);
         if errors.is_empty() {
             let operands = operands
                 .into_iter()
                 .map(|(k, t)| {
                     let t = match self.zonk(&t) {
+                        Ty::Int(kind) => OperandType::Int(kind),
                         Ty::Float => OperandType::Float,
                         Ty::Bool => OperandType::Bool,
                         Ty::Str => OperandType::Str,
@@ -610,7 +665,7 @@ impl Checker {
                         Ty::Named(..) | Ty::Tuple(_) | Ty::Param(_) | Ty::Void => OperandType::Data,
                         // `never` operands are in code that can't run, and
                         // anything still unknown has been reported.
-                        _ => OperandType::Int,
+                        _ => OperandType::Int(IntKind::Int),
                     };
                     (k, t)
                 })
@@ -622,6 +677,7 @@ impl Checker {
             let templates = std::mem::take(&mut self.templates);
             return Ok(Types {
                 operands,
+                ints,
                 fields,
                 tries,
                 functions,
@@ -872,6 +928,7 @@ impl Checker {
     fn report_unresolved(&mut self) {
         let mut reported = HashSet::new();
         for p in std::mem::take(&mut self.pending) {
+            self.default_ints(&p.ty);
             let t = self.zonk(&p.ty);
             let free = Self::free_vars(&t);
             if free.is_empty() || free.iter().all(|v| reported.contains(v)) {
@@ -973,6 +1030,10 @@ impl Checker {
                         declared
                     }
                     None => {
+                        // The type of a `let` is known from its own line:
+                        // an integer literal here is an int, whatever the
+                        // variable is used as later.
+                        self.default_ints(&found);
                         self.pending.push(Pending {
                             name: var.name.clone(),
                             ty: found.clone(),
@@ -1107,10 +1168,10 @@ impl Checker {
     fn index(&mut self, list: &Expr, index: &Expr) -> Ty {
         let t = self.expr(list);
         let i = self.expr(index);
-        self.expect(&Ty::Int, &i, index.span, |_, f| {
+        self.expect(&Ty::Int(IntKind::Int), &i, index.span, |_, f| {
             format!("mismatched types: a list's index is an int, found {f}")
         });
-        match self.resolve(&t) {
+        match self.settle(&t) {
             Ty::Named(n, args) if n == "List" => args[0].clone(),
             Ty::Error | Ty::Never => Ty::Error,
             Ty::Var(_) => {
@@ -1180,7 +1241,11 @@ impl Checker {
     fn expr_kind(&mut self, expr: &Expr) -> Ty {
         let span = expr.span;
         match &expr.kind {
-            Expression::Int(_) => Ty::Int,
+            Expression::Int(value) => {
+                let t = self.fresh(Class::INT);
+                self.int_literals.push((span, *value, t.clone()));
+                t
+            }
             Expression::Float(_) => Ty::Float,
             Expression::String(_) => Ty::Str,
             Expression::True | Expression::False => Ty::Bool,
@@ -1203,7 +1268,7 @@ impl Checker {
                         Ty::Bool
                     }
                     Op1::BitNot => {
-                        if !self.unify(&Ty::Int, &t) {
+                        if !self.constrain(&t, Class::INT) {
                             let f = self.show(&t);
                             let mut err = TypeError::new(
                                 format!("cannot apply '~' to {f}; it expects an int"),
@@ -1213,17 +1278,27 @@ impl Checker {
                                 err = err.help("for logical not, write '!'");
                             }
                             self.error(err);
+                            self.poison(&[&t]);
                             return Ty::Error;
                         }
-                        Ty::Int
+                        self.operands.push((key(span), t.clone()));
+                        t
                     }
                     Op1::Negate => {
-                        if !self.constrain(&t, Class::NUM) {
+                        if !self.constrain(&t, Class::NUM.meet(Class::SIGNED)) {
                             let f = self.show(&t);
-                            self.error(TypeError::new(
-                                format!("cannot apply '-' to {f}; it expects an int or float"),
-                                span,
-                            ));
+                            let err = match self.zonk(&t) {
+                                Ty::Int(_) => TypeError::new(
+                                    format!("cannot apply '-' to {f}, which is never negative"),
+                                    span,
+                                )
+                                .help("convert it to a signed type first, such as with `to_int()`"),
+                                _ => TypeError::new(
+                                    format!("cannot apply '-' to {f}; it expects an int or float"),
+                                    span,
+                                ),
+                            };
+                            self.error(err);
                             self.poison(&[&t]);
                             return Ty::Error;
                         }
@@ -1663,13 +1738,14 @@ impl Checker {
         result.unwrap_or(t1)
     }
 
-    /// `&`, `|`, `<<`, or `>>`, which work on ints alone: the bits of a
-    /// float aren't a number's, and `&` and `|` on bools would be `&&` and
-    /// `||` without their short-circuiting.
+    /// `&`, `|`, `^`, `<<`, or `>>`, which work on integers alone: the bits
+    /// of a float aren't a number's, and `&` and `|` on bools would be `&&`
+    /// and `||` without their short-circuiting. Both operands have the same
+    /// integer type, which the result has too.
     fn bitwise(&mut self, op: &Op2, l: (&Expr, &Ty), r: (&Expr, &Ty), span: Span) -> Ty {
-        // One operand that isn't an int is enough to report.
+        // One operand that isn't an integer is enough to report.
         for ((e, t), side) in [(l, "left"), (r, "right")] {
-            if self.unify(&Ty::Int, t) {
+            if self.constrain(t, Class::INT) {
                 continue;
             }
             let found = self.show(t);
@@ -1685,10 +1761,18 @@ impl Checker {
                 };
             }
             self.error(err);
+            self.poison(&[l.1, r.1]);
             return Ty::Error;
         }
-        self.operands.push((key(span), Ty::Int));
-        Ty::Int
+        let (s1, s2) = (self.show(l.1), self.show(r.1));
+        if !self.unify(l.1, r.1) {
+            let err = TypeError::new(format!("cannot apply '{op}' to {s1} and {s2}"), span);
+            self.error(Self::with_conversion_note(err, &s1, &s2));
+            self.poison(&[l.1, r.1]);
+            return Ty::Error;
+        }
+        self.operands.push((key(span), l.1.clone()));
+        l.1.clone()
     }
 
     fn call(&mut self, callee: &Expr, args: &[Expr], span: Span) -> Ty {
@@ -1945,6 +2029,27 @@ impl Checker {
     }
 
     // ---- Unification -------------------------------------------------------
+
+    /// Make each integer literal's type in `t` that nothing has solved an
+    /// int.
+    fn default_ints(&mut self, t: &Ty) {
+        for v in Self::free_vars(&self.zonk(t)) {
+            if self.vars[v].1.has(Class::INT) {
+                self.vars[v].0 = Some(Ty::Int(IntKind::Int));
+            }
+        }
+    }
+
+    /// What `t` is, for a use that depends on it, such as a method call:
+    /// like [`Checker::resolve`], but an integer literal that nothing has
+    /// given another type is an int from here on.
+    fn settle(&mut self, t: &Ty) -> Ty {
+        let t = self.resolve(t);
+        if matches!(t, Ty::Var(_)) {
+            self.default_ints(&t);
+        }
+        self.resolve(&t)
+    }
 
     fn fresh(&mut self, class: Class) -> Ty {
         self.vars.push((None, class));
@@ -2205,7 +2310,12 @@ impl Checker {
 
     /// Explain a mismatch involving a type parameter, which only matches itself.
     fn with_param_note(&self, err: TypeError, a: &Ty, b: &Ty) -> TypeError {
-        match (self.zonk(a), self.zonk(b)) {
+        // An integer literal is an int, as far as a message goes.
+        let int = |c: &Checker, t: Ty| match t {
+            Ty::Var(v) if c.vars[v].1.has(Class::INT) => Ty::Int(IntKind::Int),
+            t => t,
+        };
+        match (int(self, self.zonk(a)), int(self, self.zonk(b))) {
             (Ty::Param(p), Ty::Param(q)) if p != q => err.note(format!(
                 "'{p}' and '{q}' are different type parameters, so they may be different types"
             )),
@@ -2224,17 +2334,23 @@ impl Checker {
 
     fn with_conversion_note(err: TypeError, a: &str, b: &str) -> TypeError {
         if matches!((a, b), ("int", "float") | ("float", "int")) {
-            err.note("int and float are not converted automatically")
-        } else {
-            err
+            return err.note("int and float are not converted automatically");
         }
+        let number = |t: &str| t == "float" || IntKind::named(t).is_some();
+        if a != b && number(a) && number(b) {
+            return err.note(format!(
+                "{a} and {b} are not converted automatically: convert one with a method such as \
+                 `to_{a}()`"
+            ));
+        }
+        err
     }
 
     // ---- Conversions and display ---------------------------------------------
 
     fn ty_from_ast(&mut self, t: &Type) -> Ty {
         match t {
-            Type::Int => Ty::Int,
+            Type::Int(kind) => Ty::Int(*kind),
             Type::Float => Ty::Float,
             Type::Bool => Ty::Bool,
             Type::String => Ty::Str,
@@ -2257,7 +2373,7 @@ impl Checker {
     /// a str would too).
     pub fn show(&self, t: &Ty) -> String {
         match self.zonk(t) {
-            Ty::Int => "int".into(),
+            Ty::Int(kind) => kind.name().into(),
             Ty::Float => "float".into(),
             Ty::Bool => "bool".into(),
             Ty::Str => "str".into(),
@@ -2271,6 +2387,9 @@ impl Checker {
             }
             Ty::Param(name) => name.to_string(),
             Ty::Var(v) => match self.vars[v].1 {
+                // An integer literal, which is an int unless something
+                // makes it another integer type.
+                c if c.has(Class::INT) => "int".into(),
                 c if c.has(Class::NUM) => "{number}".into(),
                 c if c.has(Class::ADD) => "{number or str}".into(),
                 c if c.traits() != Class::ANY => format!("{{{}}}", c.show()),
@@ -2293,7 +2412,7 @@ impl Checker {
         let mut t = self.zonk(t);
         fn fill(t: &mut Ty) {
             match t {
-                Ty::Var(_) | Ty::Error => *t = Ty::Int,
+                Ty::Var(_) | Ty::Error => *t = Ty::Int(IntKind::Int),
                 Ty::Fn(params, ret) => {
                     params.iter_mut().for_each(fill);
                     fill(ret);

@@ -1175,11 +1175,10 @@ fn strings_go_to_and_from_bytes() {
         std_value(
             "fn main() -> List<Option<str>> {
                  [str::from_utf8([104, 195, 169]), str::from_utf8([]), str::from_utf8([195]),
-                  str::from_utf8([256]), str::from_utf8([-1]),
                   233.to_char(), 128512.to_char(), 55296.to_char(), (-1).to_char()]
              }"
         ),
-        "[Some(\"h\u{e9}\"), Some(\"\"), None, None, None, Some(\"\u{e9}\"), Some(\"\u{1f600}\"), None, None]"
+        "[Some(\"h\u{e9}\"), Some(\"\"), None, Some(\"\u{e9}\"), Some(\"\u{1f600}\"), None, None]"
     );
 }
 
@@ -3120,14 +3119,14 @@ fn tcp_reads_bytes_that_cut_a_character_in_two() {
             "import std::io;
              import std::net;
              import std::task;
-             fn serve(conn: net::TcpStream) -> Result<(List<int>, List<int>, str, List<int>), io::Error> {
+             fn serve(conn: net::TcpStream) -> Result<(List<u8>, List<u8>, str, List<u8>), io::Error> {
                  let a = conn.read_bytes(2)?;
                  let b = conn.read_bytes(1)?;
                  let line = conn.read_line()?.unwrap_or(\"?\");
                  let rest = conn.read_bytes(10)?;
                  Ok((a, b, line, rest))
              }
-             fn main() -> (str, str, List<int>) {
+             fn main() -> (str, str, List<u8>) {
                  let listener = match net::listen(\"127.0.0.1:0\") { Ok(l) => l, Err(e) => { return (e.message, \"\", []); } };
                  task::scope(fn(s) {
                      let server = s.spawn(fn() {
@@ -4153,4 +4152,332 @@ fn bitwise_operators_work_on_the_bits_of_ints() {
             format!("shift amount out of range in '{op}': it must be from 0 to 63")
         );
     }
+}
+
+// ---- Sized integers ---------------------------------------------------------
+
+/// The value of `expr`, of type `ty`, in a `main` that starts with `setup`.
+#[track_caller]
+fn sized(ty: &str, setup: &str, expr: &str) -> String {
+    main_value(ty, &format!("{setup} {expr}"))
+}
+
+#[test]
+fn sized_integer_arithmetic_stays_in_the_type() {
+    let ab = "let a: u8 = 200; let b: u8 = 55;";
+    assert_eq!(sized("u8", ab, "a + b"), "Int(255)");
+    assert_eq!(sized("u8", ab, "a - b"), "Int(145)");
+    assert_eq!(sized("u8", ab, "a / b"), "Int(3)");
+    assert_eq!(sized("u8", ab, "a % b"), "Int(35)");
+    assert_eq!(sized("u8", ab, "b * 4"), "Int(220)");
+    assert_eq!(
+        sized("bool", ab, "a > b && b <= 55 && a != b"),
+        "Bool(true)"
+    );
+    assert_eq!(sized("i8", "let a: i8 = -100;", "a - 28"), "Int(-128)");
+    assert_eq!(sized("i8", "let a: i8 = -127;", "-a"), "Int(127)");
+    assert_eq!(sized("i16", "let a: i16 = -7;", "a / 2"), "Int(-3)");
+    assert_eq!(
+        sized("i32", "let a: i32 = 46341;", "a * 46340"),
+        "Int(2147441940)"
+    );
+    assert_eq!(
+        sized("u32", "let a: u32 = 65535;", "a * 65537"),
+        "Int(4294967295)"
+    );
+
+    // A result that isn't one of the type's values stops the program.
+    for (ty, setup, expr, op) in [
+        ("u8", ab, "a + b + 1", "+"),
+        ("u8", ab, "b - a", "-"),
+        ("u8", ab, "a * 2", "*"),
+        ("i8", "let a: i8 = 127;", "a + 1", "+"),
+        ("i8", "let a: i8 = -128;", "a - 1", "-"),
+        ("i8", "let a: i8 = -128;", "-a", "-"),
+        ("i8", "let a: i8 = -128; let b: i8 = -1;", "a / b", "/"),
+        ("i16", "let a: i16 = 200;", "a * 200", "*"),
+        ("i32", "let a: i32 = 46341;", "a * a", "*"),
+        ("u16", "let a: u16 = 65535;", "a + 1", "+"),
+        ("u32", "let a: u32 = 65536;", "a * a", "*"),
+        ("u32", "let a: u32 = 4294967295;", "a * a", "*"),
+        ("u32", "let a: u32 = 0;", "a - 1", "-"),
+    ] {
+        assert_eq!(
+            failure(&format!("fn main() -> {ty} {{ {setup} {expr} }}")),
+            format!("integer overflow in '{op}'"),
+            "{setup} {expr}"
+        );
+    }
+    assert_eq!(
+        failure("fn main() -> u8 { let a: u8 = 1; let b: u8 = 0; a / b }"),
+        "division by zero"
+    );
+    // The least value's remainder by -1 is 0, though its quotient overflows.
+    assert_eq!(
+        sized("i8", "let a: i8 = -128; let b: i8 = -1;", "a % b"),
+        "Int(0)"
+    );
+}
+
+#[test]
+fn sized_integer_bits() {
+    let a = "let a: u8 = 0b1100_1010;";
+    assert_eq!(sized("u8", a, "~a"), "Int(53)");
+    assert_eq!(sized("u8", a, "a << 1"), "Int(148)");
+    assert_eq!(sized("u8", a, "a << 7"), "Int(0)");
+    assert_eq!(sized("u8", a, "a >> 3"), "Int(25)");
+    assert_eq!(sized("u8", a, "a & 0x0f | 0x30"), "Int(58)");
+    assert_eq!(sized("u8", a, "a ^ 0xff"), "Int(53)");
+    assert_eq!(sized("i8", "let a: i8 = 5;", "~a"), "Int(-6)");
+    assert_eq!(sized("i8", "let a: i8 = 1;", "a << 7"), "Int(-128)");
+    assert_eq!(sized("i8", "let a: i8 = -128;", "a >> 7"), "Int(-1)");
+    assert_eq!(
+        sized("u32", "let a: u32 = 1;", "a << 31"),
+        "Int(2147483648)"
+    );
+    assert_eq!(sized("u32", "let a: u32 = 1;", "~a"), "Int(4294967294)");
+    assert_eq!(
+        sized("i32", "let a: i32 = 1;", "a << 31"),
+        "Int(-2147483648)"
+    );
+    // A shift's amount is from 0 to one less than the type's width.
+    for (ty, code, op, most) in [
+        ("u8", "a << 8", "<<", 7),
+        ("u8", "a >> 8", ">>", 7),
+        ("i16", "a << 16", "<<", 15),
+        ("u32", "a >> 32", ">>", 31),
+        ("u64", "a << 64", "<<", 63),
+        ("u64", "a >> 64", ">>", 63),
+    ] {
+        assert_eq!(
+            failure(&format!("fn main() -> {ty} {{ let a: {ty} = 1; {code} }}")),
+            format!("shift amount out of range in '{op}': it must be from 0 to {most}")
+        );
+    }
+}
+
+#[test]
+fn u64s_have_the_values_an_int_lacks() {
+    let max = "let a: u64 = 18446744073709551615;";
+    assert_eq!(sized("u64", max, "a"), "UInt(18446744073709551615)");
+    assert_eq!(sized("u64", max, "a - 1"), "UInt(18446744073709551614)");
+    assert_eq!(sized("u64", max, "a / 2"), "UInt(9223372036854775807)");
+    assert_eq!(sized("u64", max, "a % 10"), "UInt(5)");
+    assert_eq!(sized("u64", max, "a >> 63"), "UInt(1)");
+    assert_eq!(sized("u64", max, "a << 63"), "UInt(9223372036854775808)");
+    assert_eq!(sized("u64", max, "~a"), "UInt(0)");
+    assert_eq!(sized("u64", max, "a & 0xff | 0x100"), "UInt(511)");
+    assert_eq!(sized("u64", max, "a ^ a"), "UInt(0)");
+    assert_eq!(
+        sized("u64", "let a: u64 = 4294967296;", "a * 4294967295"),
+        "UInt(18446744069414584320)"
+    );
+    // Compared as numbers, not as the ints with the same bits.
+    assert_eq!(
+        sized(
+            "bool",
+            max,
+            "a > 1 && 1 < a && a >= a && a != 0 && a == 18446744073709551615"
+        ),
+        "Bool(true)"
+    );
+    assert_eq!(
+        sized(
+            "str",
+            max,
+            "match a { 0 => \"zero\", 18446744073709551615 => \"max\", _ => \"other\" }"
+        ),
+        "Str(\"max\")"
+    );
+    for (expr, message) in [
+        ("a + 1", "integer overflow in '+'"),
+        ("a * 2", "integer overflow in '*'"),
+        ("(a - a) - 1", "integer overflow in '-'"),
+        ("a / (a - a)", "division by zero"),
+        ("a % (a - a)", "modulo by zero"),
+    ] {
+        assert_eq!(
+            failure(&format!("fn main() -> u64 {{ {max} {expr} }}")),
+            message,
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn integers_convert_between_types() {
+    assert_eq!(
+        main_value("int", "let a: u8 = 200; a.to_int() + 1000"),
+        "Int(1200)"
+    );
+    assert_eq!(
+        main_value("u16", "let a: u8 = 200; a.to_u16() * 300"),
+        "Int(60000)"
+    );
+    assert_eq!(main_value("u8", "255.to_u8()"), "Int(255)");
+    assert_eq!(main_value("i8", "(-128).to_i8()"), "Int(-128)");
+    assert_eq!(main_value("u64", "5.to_u64()"), "UInt(5)");
+    assert_eq!(
+        main_value("int", "let a: u64 = 9223372036854775807; a.to_int()"),
+        "Int(9223372036854775807)"
+    );
+    assert_eq!(
+        main_value("float", "let a: u64 = 18446744073709551615; a.to_float()"),
+        "Float(1.8446744073709552e19)"
+    );
+    assert_eq!(
+        main_value("float", "let a: i8 = -3; a.to_float()"),
+        "Float(-3.0)"
+    );
+    // One that doesn't fit stops the program, ...
+    for (code, message) in [
+        (
+            "300.to_u8()",
+            "300 can't be converted to u8, whose values are from 0 to 255",
+        ),
+        (
+            "(-1).to_u64()",
+            "-1 can't be converted to u64, whose values are from 0 to 18446744073709551615",
+        ),
+        (
+            "128.to_i8()",
+            "128 can't be converted to i8, whose values are from -128 to 127",
+        ),
+        (
+            "let a: u64 = 9223372036854775808; a.to_int()",
+            "9223372036854775808 can't be converted to int, whose values are from \
+             -9223372036854775808 to 9223372036854775807",
+        ),
+        (
+            "let a: u8 = 200; a.to_i8()",
+            "200 can't be converted to i8, whose values are from -128 to 127",
+        ),
+    ] {
+        assert_eq!(failure(&format!("fn main() {{ {code}; }}")), message);
+    }
+    // ... gives `None`, ...
+    assert_eq!(
+        main_value(
+            "bool",
+            "let big: u64 = 9223372036854775808;
+             let byte: u8 = 128;
+             let minus: i8 = -1;
+             300.try_to_u8() == None && 255.try_to_u8() == Some(255) && (-1).try_to_u8() == None
+             && (-1).try_to_u64() == None && 7.try_to_u64() == Some(7)
+             && 128.try_to_i8() == None && (-128).try_to_i8() == Some(-128)
+             && big.try_to_int() == None && (big - 1).try_to_int() == Some(9223372036854775807)
+             && byte.try_to_i8() == None && (byte - 1).try_to_i8() == Some(127)
+             && minus.try_to_u8() == None && minus.try_to_u64() == None"
+        ),
+        "Bool(true)"
+    );
+    // ... or keeps its low bits.
+    assert_eq!(main_value("u8", "300.wrap_to_u8()"), "Int(44)");
+    assert_eq!(main_value("u8", "(-1).wrap_to_u8()"), "Int(255)");
+    assert_eq!(main_value("i8", "200.wrap_to_i8()"), "Int(-56)");
+    assert_eq!(
+        main_value("u64", "(-1).wrap_to_u64()"),
+        "UInt(18446744073709551615)"
+    );
+    assert_eq!(
+        main_value("int", "let a: u64 = 18446744073709551615; a.wrap_to_int()"),
+        "Int(-1)"
+    );
+    assert_eq!(
+        main_value("i16", "let a: u16 = 65535; a.wrap_to_i16()"),
+        "Int(-1)"
+    );
+}
+
+#[test]
+fn integer_methods_work_at_every_width() {
+    assert_eq!(
+        main_value("u8", "let a: u8 = 250; a.wrapping_add(10)"),
+        "Int(4)"
+    );
+    assert_eq!(
+        main_value("u8", "let a: u8 = 3; a.wrapping_sub(10)"),
+        "Int(249)"
+    );
+    assert_eq!(
+        main_value("i8", "let a: i8 = 127; a.wrapping_add(1)"),
+        "Int(-128)"
+    );
+    assert_eq!(
+        main_value("u32", "let a: u32 = 2166136261; a.wrapping_mul(16777619)"),
+        "Int(84696351)"
+    );
+    assert_eq!(
+        main_value(
+            "u64",
+            "let a: u64 = 18446744073709551615; a.wrapping_mul(a)"
+        ),
+        "UInt(1)"
+    );
+    assert_eq!(
+        main_value("int", "9223372036854775807.wrapping_add(1)"),
+        "Int(-9223372036854775808)"
+    );
+    assert_eq!(
+        main_value("int", "(-9223372036854775808).wrapping_mul(-1)"),
+        "Int(-9223372036854775808)"
+    );
+    assert_eq!(main_value("u8", "let a: u8 = 2; a.pow(7)"), "Int(128)");
+    assert_eq!(
+        main_value("u64", "let a: u64 = 2; a.pow(63)"),
+        "UInt(9223372036854775808)"
+    );
+    assert_eq!(
+        failure("fn main() -> u8 { let a: u8 = 2; a.pow(8) }"),
+        "integer overflow in 'pow'"
+    );
+    assert_eq!(
+        failure("fn main() -> u64 { let a: u64 = 2; a.pow(64) }"),
+        "integer overflow in 'pow'"
+    );
+    assert_eq!(
+        main_value("i8", "let a: i8 = -5; a.abs().max(3).min(4).clamp(0, 2)"),
+        "Int(2)"
+    );
+    assert_eq!(
+        main_value(
+            "str",
+            "let a: u64 = 18446744073709551615; let b: i8 = -7; \"{a} {b} \" + a.to_str()"
+        ),
+        "Str(\"18446744073709551615 -7 18446744073709551615\")"
+    );
+    assert_eq!(
+        main_value(
+            "bool",
+            "i8::min_value() == -128 && i8::max_value() == 127 && u8::max_value() == 255
+             && i16::min_value() == -32768 && u16::max_value() == 65535
+             && i32::max_value() == 2147483647 && u32::max_value() == 4294967295
+             && int::min_value() == -9223372036854775808 && int::max_value() == 9223372036854775807
+             && u64::min_value() == 0 && u64::max_value() == 18446744073709551615"
+        ),
+        "Bool(true)"
+    );
+}
+
+#[test]
+fn sized_integers_are_keys_and_sort() {
+    assert_eq!(
+        std_value(
+            "import std::collections::{Map, SortedSet};
+             struct Pixel { r: u8, g: u8, b: u8 }
+             fn main() -> bool {
+                 let big: u64 = 18446744073709551615;
+                 let m: Map<u64, str> = Map::new().insert(big, \"max\").insert(1, \"one\");
+                 let s: SortedSet<u64> = SortedSet::new().insert(big).insert(3).insert(big - 1);
+                 let bytes: List<u8> = [200, 3, 255, 0];
+                 let p = Pixel { r: 255, g: 128, b: 0 };
+                 m.get(big) == Some(\"max\") && m.get(2) == None
+                     && s.to_list() == [3, big - 1, big]
+                     && bytes.sort() == [0, 3, 200, 255]
+                     && [big, 2].sort() == [2, big]
+                     && p == Pixel { r: 255, g: 128, b: 0 } && p.g > p.b
+             }"
+        ),
+        "true"
+    );
 }

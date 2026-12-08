@@ -120,6 +120,7 @@ parameters. Its return value is not printed; use `println` for output.
 | Type    | Literal examples        | Notes                                |
 |---------|-------------------------|--------------------------------------|
 | `int`   | `42`, `-7`, `1_000`     | 64-bit signed integer                |
+| `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32` | `255`, `-128` | Sized integers. A literal is the integer type it is used as (`let b: u8 = 200;`), and an `int` otherwise. Convert with `n.to_u8()` (stops the program if it doesn't fit), `n.try_to_u8()` (an `Option`), or `n.wrap_to_u8()` (the low bits); `wrapping_add`, `wrapping_sub`, and `wrapping_mul` wrap around instead of overflowing |
 | `float` | `3.14`, `-0.5`          | 64-bit float                         |
 | `bool`  | `true`, `false`         |                                      |
 | `str`   | `"hi\n"`, `"x is {x}"` | UTF-8; see [Strings](#strings). Escapes: `\n`, `\t`, `\r`, `\\`, `\"`, `\{`, `\}` |
@@ -165,7 +166,7 @@ Strings have methods (defined in the prelude):
 | `replace(from, to)`, `repeat(n)` | A new string |
 | `sep.join(parts)` | The strings in `parts`, with `sep` between each two |
 | `parse_int()`, `parse_float()` | `Option<int>`, `Option<float>` |
-| `bytes()`, `str::from_utf8(bytes)` | `List<int>`, its UTF-8 encoding; `Option<str>` from one |
+| `bytes()`, `str::from_utf8(bytes)` | `List<u8>`, its UTF-8 encoding; `Option<str>` from one |
 | `to_str()` | Itself |
 
 **Building a long string a piece at a time:** push the pieces onto a list
@@ -179,7 +180,7 @@ for line in lines { parts = parts.push(line.trim()); }
 let text = "\n".join(parts);
 ```
 
-**Bytes:** `s.bytes()` is a string's UTF-8 encoding as a `List<int>`, and
+**Bytes:** `s.bytes()` is a string's UTF-8 encoding as a `List<u8>`, and
 `str::from_utf8(bytes)` turns one back, giving `None` if the bytes aren't
 UTF-8. `n.to_char()` is the character with code point `n` as a string
 (`233.to_char()` is `Some("é")`), or `None`.
@@ -1142,7 +1143,7 @@ fn main() -> Result<void, io::Error> {
 | `listener.accept()` | `Result<TcpStream, io::Error>`, waiting for the next connection |
 | `stream.read_line()`, `stream.lines()`, `stream.read_to_string()` | As on `io::Reader`; the end is when the other end finishes sending |
 | `stream.read(n)` | `Result<str, io::Error>`: the next `n` bytes, waiting for all of them (fewer only if the other end finishes, `""` at the end), for a length known in advance such as an HTTP `Content-Length` |
-| `stream.read_bytes(n)` | `Result<List<int>, io::Error>`: the same, as bytes, for data that may cut a character in two (HTTP's chunked bodies); `str::from_utf8` the pieces once joined |
+| `stream.read_bytes(n)` | `Result<List<u8>, io::Error>`: the same, as bytes, for data that may cut a character in two (HTTP's chunked bodies); `str::from_utf8` the pieces once joined |
 | `stream.write(text)`, `stream.write_line(text)` | `Result<void, io::Error>`, returning once all of it is sent |
 | `stream.close_write()` | Tell the other end nothing more is coming, while still reading |
 | `set_timeout(Option<Duration>)` | On both: the longest each accept, read, or write may wait; past it, it fails with `TimedOut` |
@@ -1158,8 +1159,7 @@ fn main() -> Result<void, io::Error> {
   line or character that arrives in pieces comes out whole. Text that
   isn't UTF-8 fails with `InvalidData`, but is taken off the stream all
   the same, so the connection can still be used (to answer with an
-  error, say). `read_bytes` reads bytes, as a `List<int>`, until there
-  is a bytes type.
+  error, say). `read_bytes` reads bytes, as a `List<u8>`.
 - Errors are `io::Error`s naming the address, with the kinds
   `ConnectionRefused`, `ConnectionReset`, `AddrInUse`, `AddrNotAvailable`,
   `NotConnected` (a closed socket), and `TimedOut`. Closing a socket wakes

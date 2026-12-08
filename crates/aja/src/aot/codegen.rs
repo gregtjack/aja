@@ -21,7 +21,7 @@ use std::{collections::HashMap, rc::Rc};
 use cranelift_codegen::{
     ir::{
         condcodes::{FloatCC, IntCC},
-        types::{F64, I32, I64, I8},
+        types::{F64, I16, I32, I64, I8},
         AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, Value,
     },
     isa::{CallConv, OwnedTargetIsa},
@@ -41,7 +41,7 @@ use crate::{
     ast::Source,
     diagnostic::Files,
     vm::{
-        bytecode::{Layout, Op, Proto, Reg},
+        bytecode::{Layout, Op, Proto, Reg, UOp},
         Compiled,
     },
 };
@@ -105,7 +105,7 @@ pub fn compile(program: &Compiled, files: &Files) -> Result<Vec<u8>, String> {
             .collect(),
         main: program.main.expect("a program to build has a 'main'"),
         main_result: program.main_result,
-        prelude: crate::prelude::SOURCE.to_string(),
+        prelude: crate::prelude::source().to_string(),
         library: program
             .library
             .iter()
@@ -726,6 +726,43 @@ impl<'a, 'b> FnCx<'a, 'b> {
             .store(mem(), v, self.base, Self::at(dst) + NUM_OFFSET);
     }
 
+    /// Store a `u64`.
+    fn set_uint(&mut self, dst: Reg, v: Value) {
+        let tag = self.b.ins().iconst(I64, TAG_UINT);
+        self.set_tag(dst, tag);
+        self.b
+            .ins()
+            .store(mem(), v, self.base, Self::at(dst) + NUM_OFFSET);
+    }
+
+    /// The lowest `bits` bits of the int `x`, as a value of the integer
+    /// type that wide that is or isn't `signed`: `x` itself, if the type
+    /// has it.
+    fn wrapped(&mut self, x: Value, bits: u8, signed: bool) -> Value {
+        let narrow = match bits {
+            8 => I8,
+            16 => I16,
+            _ => I32,
+        };
+        let low = self.b.ins().ireduce(narrow, x);
+        if signed {
+            self.b.ins().sextend(I64, low)
+        } else {
+            self.b.ins().uextend(I64, low)
+        }
+    }
+
+    /// Stop the program with the shift error `code` unless the amount `y`
+    /// is from 0 to `bits - 1`.
+    fn shift_in_range(&mut self, ip: u32, y: Value, code: i64, bits: u8) {
+        // Taken as unsigned, a negative amount is past the top too.
+        let out = self
+            .b
+            .ins()
+            .icmp_imm_u(IntCC::UnsignedGreaterThan, y, bits as i64 - 1);
+        self.exit_if(out, Exit::Error(rt::shift_error(code, bits)), ip);
+    }
+
     fn set_float(&mut self, dst: Reg, v: Value) {
         let tag = self.b.ins().iconst(I64, TAG_FLOAT);
         self.set_tag(dst, tag);
@@ -871,6 +908,10 @@ impl<'a, 'b> FnCx<'a, 'b> {
                 let v = self.b.ins().iconst(I64, value);
                 self.set_int(dst, v);
             }
+            Op::LoadUInt { dst, value } => {
+                let v = self.b.ins().iconst(I64, value as i64);
+                self.set_uint(dst, v);
+            }
             Op::LoadFloat { dst, value } => {
                 let v = self.b.ins().f64const(value);
                 self.set_float(dst, v);
@@ -1013,19 +1054,101 @@ impl<'a, 'b> FnCx<'a, 'b> {
                 let v = self.b.ins().bnot(x);
                 self.set_int(dst, v);
             }
-            Op::ShlI { dst, a, b } | Op::ShrI { dst, a, b } => {
+            Op::ShlI { dst, a, b, bits } | Op::ShrI { dst, a, b, bits } => {
                 let (x, y) = (self.int(a), self.int(b));
-                // Taken as unsigned, a negative amount is past 63 too.
-                let out = self.b.ins().icmp_imm_u(IntCC::UnsignedGreaterThan, y, 63);
                 let left = matches!(op, Op::ShlI { .. });
                 let code = if left { rt::ERR_SHL } else { rt::ERR_SHR };
-                self.exit_if(out, Exit::Error(code), ip);
+                self.shift_in_range(ip, y, code, bits);
                 let v = if left {
                     self.b.ins().ishl(x, y)
                 } else {
                     self.b.ins().sshr(x, y)
                 };
                 self.set_int(dst, v);
+            }
+            Op::Fit {
+                reg,
+                bits,
+                signed,
+                error,
+            } => {
+                let x = self.int(reg);
+                let wrapped = self.wrapped(x, bits, signed);
+                let out = self.b.ins().icmp(IntCC::NotEqual, wrapped, x);
+                self.exit_if(out, Exit::Error(error as i64), ip);
+            }
+            Op::Wrap { reg, bits, signed } => {
+                let x = self.int(reg);
+                let v = self.wrapped(x, bits, signed);
+                self.set_int(reg, v);
+            }
+            Op::UInt { op, dst, a, b } => {
+                // A `u64`'s value is where an int's is.
+                let (x, y) = (self.int(a), self.int(b));
+                let v = match op {
+                    // A comparison gives a bool instead.
+                    UOp::Lt | UOp::Le | UOp::Eq => None,
+                    _ => Some(match op {
+                        UOp::Add | UOp::Sub | UOp::Mul => {
+                            let (v, overflow, error) = match op {
+                                UOp::Add => {
+                                    let (v, o) = self.b.ins().uadd_overflow(x, y);
+                                    (v, o, rt::ERR_ADD)
+                                }
+                                UOp::Sub => {
+                                    let (v, o) = self.b.ins().usub_overflow(x, y);
+                                    (v, o, rt::ERR_SUB)
+                                }
+                                _ => {
+                                    let (v, o) = self.b.ins().umul_overflow(x, y);
+                                    (v, o, rt::ERR_MUL)
+                                }
+                            };
+                            self.exit_if(overflow, Exit::Error(error), ip);
+                            v
+                        }
+                        UOp::Div | UOp::Rem => {
+                            let div = op == UOp::Div;
+                            let error = if div {
+                                rt::ERR_DIV_ZERO
+                            } else {
+                                rt::ERR_MOD_ZERO
+                            };
+                            let zero = self.b.ins().icmp_imm_s(IntCC::Equal, y, 0);
+                            self.exit_if(zero, Exit::Error(error), ip);
+                            if div {
+                                self.b.ins().udiv(x, y)
+                            } else {
+                                self.b.ins().urem(x, y)
+                            }
+                        }
+                        UOp::And => self.b.ins().band(x, y),
+                        UOp::Or => self.b.ins().bor(x, y),
+                        UOp::Xor => self.b.ins().bxor(x, y),
+                        UOp::Not => self.b.ins().bnot(x),
+                        UOp::Shl => {
+                            self.shift_in_range(ip, y, rt::ERR_SHL, 64);
+                            self.b.ins().ishl(x, y)
+                        }
+                        UOp::Shr => {
+                            self.shift_in_range(ip, y, rt::ERR_SHR, 64);
+                            self.b.ins().ushr(x, y)
+                        }
+                        UOp::Lt | UOp::Le | UOp::Eq => unreachable!(),
+                    }),
+                };
+                match v {
+                    Some(v) => self.set_uint(dst, v),
+                    None => {
+                        let cc = match op {
+                            UOp::Lt => IntCC::UnsignedLessThan,
+                            UOp::Le => IntCC::UnsignedLessThanOrEqual,
+                            _ => IntCC::Equal,
+                        };
+                        let v = self.b.ins().icmp(cc, x, y);
+                        self.set_bool(dst, v);
+                    }
+                }
             }
             Op::NegI { dst, src } => {
                 let x = self.int(src);
@@ -1341,6 +1464,9 @@ fn written(op: Op) -> Option<Reg> {
         Op::LoadVoid { dst }
         | Op::LoadBool { dst, .. }
         | Op::LoadInt { dst, .. }
+        | Op::LoadUInt { dst, .. }
+        | Op::UInt { dst, .. }
+        | Op::Wrap { reg: dst, .. }
         | Op::LoadFloat { dst, .. }
         | Op::LoadStr { dst, .. }
         | Op::Move { dst, .. }
@@ -1387,7 +1513,8 @@ fn written(op: Op) -> Option<Reg> {
         | Op::LeD { dst, .. }
         | Op::Not { dst, .. }
         | Op::Call { dst, .. } => Some(dst),
-        Op::SetGlobal { .. }
+        Op::Fit { .. }
+        | Op::SetGlobal { .. }
         | Op::SetCell { .. }
         | Op::SetUpvalueCell { .. }
         | Op::Jump { .. }

@@ -444,6 +444,7 @@ impl Heap {
                     true
                 }
                 (Value::Int(x), Value::Int(y)) => x == y,
+                (Value::UInt(x), Value::UInt(y)) => x == y,
                 (Value::Float(x), Value::Float(y)) => x == y,
                 (Value::Bool(x), Value::Bool(y)) => x == y,
                 (Value::Str(x), Value::Str(y)) => x == y || self.str(*x) == self.str(*y),
@@ -546,6 +547,7 @@ impl Heap {
                     }
                 }
                 (Value::Int(x), Value::Int(y)) => x.cmp(y),
+                (Value::UInt(x), Value::UInt(y)) => x.cmp(y),
                 (Value::Bool(x), Value::Bool(y)) => x.cmp(y),
                 (Value::Str(x), Value::Str(y)) if x == y => Ordering::Equal,
                 // UTF-8 bytes sort in the order of the code points they encode.
@@ -601,6 +603,10 @@ impl Heap {
                 Value::Int(i) => {
                     h.write_u8(1);
                     h.write_i64(*i);
+                }
+                Value::UInt(i) => {
+                    h.write_u8(10);
+                    h.write_u64(*i);
                 }
                 Value::Bool(b) => {
                     h.write_u8(2);
@@ -866,6 +872,7 @@ impl Heap {
                     }
                     Value::Void => "void".to_string(),
                     Value::Int(i) => i.to_string(),
+                    Value::UInt(i) => i.to_string(),
                     Value::Float(n) => format!("{n:?}"),
                     Value::Bool(b) => b.to_string(),
                     Value::Str(gc) => {

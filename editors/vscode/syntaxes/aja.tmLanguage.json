@@ -157,7 +157,7 @@
       "patterns": [
         {
           "name": "support.type.primitive.aja",
-          "match": "\\b(int|float|bool|str|void)\\b"
+          "match": "\\b(int|float|bool|str|void|i8|i16|i32|u8|u16|u32|u64)\\b"
         },
         {
           "comment": "Types, variants, and type parameters start with a capital letter.",

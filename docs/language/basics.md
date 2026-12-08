@@ -10,6 +10,7 @@ order: 1
 | Type | What it holds | Examples |
 |------|---------------|----------|
 | `int` | Whole numbers | `42`, `-7`, `1_000_000`, `0xff`, `0b1010` |
+| `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32` | Whole numbers of a set width (see [Sized integers](#sized-integers)) | `255`, `-128` |
 | `float` | Numbers with a fractional part | `3.14`, `-0.5`, `2.0` |
 | `bool` | True or false | `true`, `false` |
 | `str` | Text | `"hello"`, `"line\n"` |
@@ -77,6 +78,74 @@ Integer division or remainder by zero, and integer overflow, stop the
 program with an error. Float arithmetic follows IEEE 754, so `1.0 / 0.0`
 is infinity.
 
+## Sized integers
+
+`int` is the integer type to use unless there is a reason not to. For
+data whose width matters, such as bytes, checksums, and binary formats,
+there are integer types of a set width:
+
+| Type | Bits | Values |
+|------|------|--------|
+| `i8` | 8 | -128 to 127 |
+| `i16` | 16 | -32,768 to 32,767 |
+| `i32` | 32 | -2,147,483,648 to 2,147,483,647 |
+| `int` | 64 | -9,223,372,036,854,775,808 to 9,223,372,036,854,775,807 |
+| `u8` | 8 | 0 to 255 |
+| `u16` | 16 | 0 to 65,535 |
+| `u32` | 32 | 0 to 4,294,967,295 |
+| `u64` | 64 | 0 to 18,446,744,073,709,551,615 |
+
+There is no `i64`: the 64-bit signed integer is `int`.
+
+An integer literal is whatever integer type it is used as, and an `int`
+if nothing says otherwise. A literal that isn't one of its type's values
+is an error before the program runs:
+
+```aja
+let level: u8 = 200;
+let more = level + 55;      // 55 is a u8 here, and so is `more`
+let count = 200;            // an int
+let wrong: u8 = 256;        // error: 256 does not fit in u8
+```
+
+A `let` without a type decides from its own line, so `count` above is
+an `int` however it is used later.
+
+Every operator works on every integer type, on two values of the same
+type. As with `int`, a result that isn't one of the type's values stops
+the program: `level + 56` is an integer overflow, not `0`. An unsigned
+type has no unary `-`.
+
+### Converting between integer types
+
+Nothing converts automatically, so a `u8` and an `int` can't be added
+until one is converted. Each integer type has a `to_` method for each of
+the others:
+
+```aja
+let level: u8 = 200;
+let total = level.to_int() + 1000;   // 1200, an int
+let wide = level.to_u32();           // 200, a u32
+```
+
+A conversion to a type that has every value of the first, such as `u8`
+to `int`, can't fail. One that might not fit comes three ways:
+
+| Method | A value that doesn't fit |
+|--------|--------------------------|
+| `n.to_u8()` | Stops the program |
+| `n.try_to_u8()` | Gives `None`; otherwise `Some` of the value |
+| `n.wrap_to_u8()` | Keeps its lowest 8 bits: `300.wrap_to_u8()` is `44`, and `(-1).wrap_to_u8()` is `255` |
+
+For arithmetic that should wrap around rather than stop the program, as
+hashes and checksums need, use `wrapping_add`, `wrapping_sub`, and
+`wrapping_mul`:
+
+```aja
+let sum: u8 = 250;
+println(sum.wrapping_add(10));   // 4
+```
+
 ## Comparing and combining
 
 | Operators | Meaning |
@@ -91,9 +160,15 @@ Strings compare alphabetically, by character: `"apple" < "banana"`.
 
 ### Bitwise operators
 
-The bitwise operators on `int` are `&`, `|`, `^` (exclusive or), `~`
+The bitwise operators on integers are `&`, `|`, `^` (exclusive or), `~`
 (complement), `<<`, and `>>`. Unlike in C, they bind more tightly than
 comparisons: `x & 1 == 0` means `(x & 1) == 0`.
+
+They work within the type's width: for a `u8`, `~0` is `255` and
+`0xff << 4` is `0xf0`. `>>` fills the top with copies of the sign bit for
+a signed type and with zeros for an unsigned one. The amount of a shift
+has the type of what is shifted, and must be from 0 to one less than its
+width.
 
 ## Number methods
 

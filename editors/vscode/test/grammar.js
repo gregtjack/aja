@@ -50,6 +50,10 @@ function scopeOf(tokens, text, nth = 0) {
 
 const CASES = [
   [
+    "fn low(n: u32) -> u8 { n.wrap_to_u8() }",
+    { u32: "support.type.primitive.aja", u8: "support.type.primitive.aja" },
+  ],
+  [
     'pub fn area(w: int, h: float) -> int { w * h }',
     {
       pub: "storage.modifier.aja",

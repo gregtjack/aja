@@ -456,18 +456,16 @@ where
                 )),
             }
         } else {
-            match num_str.parse::<i64>() {
-                Ok(num) => Ok((start, Token::Int(num), self.get_location())),
+            // What type the literal has, and so whether it fits, is for
+            // the type checker to say; no integer type goes past a u64.
+            match num_str.parse::<u64>() {
+                Ok(num) => Ok((start, Token::Int(num.into()), self.get_location())),
                 Err(_) => Err(LexicalError::new(
                     start,
                     self.get_location(),
                     format!("integer literal '{}' is too large", num_str),
                 )
-                .help(format!(
-                    "int values must be between {} and {}",
-                    i64::MIN,
-                    i64::MAX
-                ))),
+                .help(format!("the largest integer, a u64's, is {}", u64::MAX))),
             }
         }
     }
@@ -514,18 +512,14 @@ where
                     .help(format!("write digits after the '0{prefix}' prefix")),
             );
         }
-        match i64::from_str_radix(&digits, radix) {
-            Ok(num) => Ok((start, Token::Int(num), end)),
+        match u64::from_str_radix(&digits, radix) {
+            Ok(num) => Ok((start, Token::Int(num.into()), end)),
             Err(_) => Err(LexicalError::new(
                 start,
                 end,
                 format!("integer literal '0{prefix}{digits}' is too large"),
             )
-            .help(format!(
-                "int values must be between {} and {}",
-                i64::MIN,
-                i64::MAX
-            ))),
+            .help(format!("the largest integer, a u64's, is {}", u64::MAX))),
         }
     }
 
@@ -635,18 +629,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn int_literals_are_64_bit() {
-        let tokens = tokenize("9223372036854775807").unwrap();
-        assert_eq!(tokens[0].1, Token::Int(i64::MAX));
+    fn int_literals_are_at_most_a_u64() {
+        // Whether a literal fits its type is for the type checker to say.
+        let tokens = tokenize("18446744073709551615").unwrap();
+        assert_eq!(tokens[0].1, Token::Int(u64::MAX.into()));
 
-        let err = tokenize("9223372036854775808").unwrap_err();
+        let err = tokenize("18446744073709551616").unwrap_err();
         assert_eq!(
             err.message,
-            "integer literal '9223372036854775808' is too large"
+            "integer literal '18446744073709551616' is too large"
         );
         assert_eq!(
             err.help.as_deref(),
-            Some("int values must be between -9223372036854775808 and 9223372036854775807")
+            Some("the largest integer, a u64's, is 18446744073709551615")
         );
     }
 
@@ -664,7 +659,7 @@ mod tests {
                 Eof
             ]
         );
-        assert_eq!(kinds("0x7fff_ffff_ffff_ffff")[0], Int(i64::MAX));
+        assert_eq!(kinds("0x7fff_ffff_ffff_ffff")[0], Int(i64::MAX.into()));
         // A `.` or `..` after the digits ends the literal, as for decimals.
         assert_eq!(
             kinds("0x10.min(1)")[..3],
@@ -682,8 +677,8 @@ mod tests {
         assert_eq!(msg("0x"), "hexadecimal literal has no digits");
         assert_eq!(msg("0b_"), "binary literal has no digits");
         assert_eq!(
-            msg("0x8000_0000_0000_0000"),
-            "integer literal '0x8000000000000000' is too large"
+            msg("0x1_0000_0000_0000_0000"),
+            "integer literal '0x10000000000000000' is too large"
         );
     }
 

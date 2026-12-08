@@ -139,7 +139,7 @@ impl Analyzed {
     fn location(&self, span: Span) -> Option<lsp_types::Location> {
         let source = span.start.source;
         let (path, text) = match source {
-            Source::Prelude => (project::prelude_file()?, aja_frontend::prelude::SOURCE),
+            Source::Prelude => (project::prelude_file()?, aja_frontend::prelude::source()),
             Source::File(_) => {
                 let shown = self.files.path(source);
                 let path = project::library_file(shown).unwrap_or_else(|| PathBuf::from(shown));

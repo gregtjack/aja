@@ -52,6 +52,10 @@ pub enum Value {
     /// only appear in the registers of the function that declared the
     /// variable; programs never see them as values.
     Cell(Gc),
+    /// A `u64`. The other integer types' values are `Int`s, which hold
+    /// all of them; only a `u64` can be too large for one. It is last so
+    /// that the tags compiled code knows (see `layout`) stay as they were.
+    UInt(u64),
 }
 
 impl Value {
@@ -80,6 +84,7 @@ impl fmt::Debug for Value {
         match self {
             Value::Void => write!(f, "Void"),
             Value::Int(i) => write!(f, "Int({i})"),
+            Value::UInt(i) => write!(f, "UInt({i})"),
             Value::Float(n) => write!(f, "Float({n:?})"),
             Value::Bool(b) => write!(f, "Bool({b})"),
             Value::Str(gc) => write!(f, "Str({gc})"),

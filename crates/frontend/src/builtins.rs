@@ -9,7 +9,7 @@
 //! library implement natively are declared `native fn` there instead, with
 //! their types written in Aja; the backends implement those too.
 
-use crate::ast::types::Type;
+use crate::ast::types::{IntKind, Type};
 
 /// What a built-in accepts.
 #[derive(Debug)]
@@ -47,12 +47,12 @@ pub static BUILTINS: &[Builtin] = &[
         name: "clock",
         description: "Returns the current time in milliseconds",
         params: Params::Fixed(&[]),
-        returns: Type::Int,
+        returns: Type::Int(IntKind::Int),
     },
     Builtin {
         name: "sleep",
         description: "Sleeps for the given number of milliseconds, while other tasks run",
-        params: Params::Fixed(&[("ms", Type::Int)]),
+        params: Params::Fixed(&[("ms", Type::Int(IntKind::Int))]),
         returns: Type::Void,
     },
     Builtin {

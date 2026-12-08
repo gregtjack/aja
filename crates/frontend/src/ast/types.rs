@@ -4,9 +4,101 @@ use color_eyre::eyre::eyre;
 
 use super::{Id, Span};
 
+/// An integer type: how wide it is, and whether it has a sign. `int`, the
+/// type of an integer literal unless something says otherwise, is 64 bits
+/// wide and signed (there is no `i64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IntKind {
+    I8,
+    I16,
+    I32,
+    Int,
+    U8,
+    U16,
+    U32,
+    U64,
+}
+
+impl IntKind {
+    pub const ALL: [IntKind; 8] = [
+        IntKind::I8,
+        IntKind::I16,
+        IntKind::I32,
+        IntKind::Int,
+        IntKind::U8,
+        IntKind::U16,
+        IntKind::U32,
+        IntKind::U64,
+    ];
+
+    /// How the type is written.
+    pub fn name(self) -> &'static str {
+        match self {
+            IntKind::I8 => "i8",
+            IntKind::I16 => "i16",
+            IntKind::I32 => "i32",
+            IntKind::Int => "int",
+            IntKind::U8 => "u8",
+            IntKind::U16 => "u16",
+            IntKind::U32 => "u32",
+            IntKind::U64 => "u64",
+        }
+    }
+
+    /// The integer type written `name`.
+    pub fn named(name: &str) -> Option<IntKind> {
+        IntKind::ALL.into_iter().find(|k| k.name() == name)
+    }
+
+    pub fn bits(self) -> u8 {
+        match self {
+            IntKind::I8 | IntKind::U8 => 8,
+            IntKind::I16 | IntKind::U16 => 16,
+            IntKind::I32 | IntKind::U32 => 32,
+            IntKind::Int | IntKind::U64 => 64,
+        }
+    }
+
+    pub fn signed(self) -> bool {
+        matches!(
+            self,
+            IntKind::I8 | IntKind::I16 | IntKind::I32 | IntKind::Int
+        )
+    }
+
+    /// Its least value.
+    pub fn min(self) -> i128 {
+        if self.signed() {
+            -(1i128 << (self.bits() - 1))
+        } else {
+            0
+        }
+    }
+
+    /// Its greatest value.
+    pub fn max(self) -> i128 {
+        if self.signed() {
+            (1i128 << (self.bits() - 1)) - 1
+        } else {
+            (1i128 << self.bits()) - 1
+        }
+    }
+
+    /// Whether it has the value `n`.
+    pub fn holds(self, n: i128) -> bool {
+        self.min() <= n && n <= self.max()
+    }
+
+    /// Whether it has every value of `other`.
+    pub fn holds_all(self, other: IntKind) -> bool {
+        self.min() <= other.min() && other.max() <= self.max()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type {
-    Int,
+    /// `int`, or a sized integer type such as `u8`.
+    Int(IntKind),
     Float,
     Bool,
     String,
@@ -28,7 +120,7 @@ pub enum Type {
 impl Display for Type {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Type::Int => write!(f, "int"),
+            Type::Int(kind) => write!(f, "{}", kind.name()),
             Type::Float => write!(f, "float"),
             Type::Bool => write!(f, "bool"),
             Type::String => write!(f, "str"),
@@ -59,12 +151,14 @@ impl TryFrom<String> for Type {
 
     fn try_from(value: String) -> Result<Self, color_eyre::eyre::Error> {
         match value.as_str() {
-            "int" => Ok(Self::Int),
             "float" => Ok(Self::Float),
             "bool" => Ok(Self::Bool),
             "str" => Ok(Self::String),
             "void" => Ok(Self::Void),
-            _ => Err(eyre!("'{value}' is not a valid type")),
+            name => match IntKind::named(name) {
+                Some(kind) => Ok(Self::Int(kind)),
+                None => Err(eyre!("'{value}' is not a valid type")),
+            },
         }
     }
 }

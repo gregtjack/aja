@@ -3,7 +3,7 @@ use ecow::EcoString;
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     Ident(EcoString),
-    Int(i64),
+    Int(i128),
     Float(f64),
     String(EcoString),
     /// The text of a template string up to its first `{`: `"a {` in

@@ -684,14 +684,12 @@ impl str {
     // How many bytes its UTF-8 encoding takes.
     pub native fn byte_len(self) -> int;
 
-    // Its UTF-8 encoding, each byte an int from 0 to 255: `"é".bytes()` is
-    // `[195, 169]`.
-    pub native fn bytes(self) -> List<int>;
+    // Its UTF-8 encoding: `"é".bytes()` is `[195, 169]`.
+    pub native fn bytes(self) -> List<u8>;
 
     // The string whose UTF-8 encoding is `bytes`, or `None` if they aren't
-    // UTF-8 (or one isn't from 0 to 255): `str::from_utf8([104, 105])` is
-    // `Some("hi")`.
-    pub fn from_utf8(bytes: List<int>) -> Option<str> {
+    // UTF-8: `str::from_utf8([104, 105])` is `Some("hi")`.
+    pub fn from_utf8(bytes: List<u8>) -> Option<str> {
         if str::is_utf8(bytes) {
             Some(str::from_utf8_unchecked(bytes))
         } else {
@@ -699,8 +697,8 @@ impl str {
         }
     }
 
-    native fn is_utf8(bytes: List<int>) -> bool;
-    native fn from_utf8_unchecked(bytes: List<int>) -> str;
+    native fn is_utf8(bytes: List<u8>) -> bool;
+    native fn from_utf8_unchecked(bytes: List<u8>) -> str;
 
     pub fn is_empty(self) -> bool {
         self == ""
