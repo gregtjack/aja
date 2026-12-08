@@ -80,7 +80,12 @@ impl Watch {
     /// Start watching `root`, a file or a directory and everything under
     /// it, as watcher `id`. What changes from now on is sent on `found`.
     /// Fails if there is nothing at `root`.
-    pub fn start(id: i64, root: &str, poller: Arc<Poller>, found: Sender<Found>) -> io::Result<Watch> {
+    pub fn start(
+        id: i64,
+        root: &str,
+        poller: Arc<Poller>,
+        found: Sender<Found>,
+    ) -> io::Result<Watch> {
         let root = PathBuf::from(root);
         // Taken now, so a change made as soon as this returns is seen.
         let mut seen = snapshot(&root)?;
@@ -205,7 +210,10 @@ fn stamp(meta: &fs::Metadata) -> Stamp {
 /// What changed between two snapshots, in order of path. A directory whose
 /// entries change has a new modification time, but that is reported as the
 /// entries' changes, not as the directory's.
-fn diff(before: &HashMap<PathBuf, Stamp>, after: &HashMap<PathBuf, Stamp>) -> Vec<(String, Change)> {
+fn diff(
+    before: &HashMap<PathBuf, Stamp>,
+    after: &HashMap<PathBuf, Stamp>,
+) -> Vec<(String, Change)> {
     let name = |p: &Path| p.to_string_lossy().into_owned();
     let mut changes = Vec::new();
     for (path, now) in after {
@@ -268,8 +276,14 @@ mod tests {
             changes: BTreeMap::new(),
             waiters: Vec::new(),
         };
-        w.add(vec![("a".into(), Change::Created), ("b".into(), Change::Removed)]);
-        w.add(vec![("a".into(), Change::Modified), ("b".into(), Change::Created)]);
+        w.add(vec![
+            ("a".into(), Change::Created),
+            ("b".into(), Change::Removed),
+        ]);
+        w.add(vec![
+            ("a".into(), Change::Modified),
+            ("b".into(), Change::Created),
+        ]);
         w.add(vec![("c".into(), Change::Created)]);
         w.add(vec![("c".into(), Change::Removed)]);
         assert_eq!(w.take(), vec!["+a", "~b"]);
