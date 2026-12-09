@@ -59,6 +59,43 @@ let input = input.trim();
 
 A variable is in scope until the end of the block that declares it.
 
+## Constants: `const`
+
+A `const` names a value that is fixed before the program runs. It can be
+declared anywhere a `let` can, and also at the top level of a file, next to
+functions:
+
+```aja
+const MAX_USERS: int = 100;
+const GREETING: str = "hello";
+const SIZES: List<int> = [1, 2, 4];
+
+fn main() {
+    const LIMIT = MAX_USERS * 2;
+    print(LIMIT, "\n");
+}
+```
+
+A constant can't be assigned to, and its value must be a constant
+expression: literals, operators, other constants, and lists, tuples,
+structs, and enum variants made of them. It can't call a function, use a
+variable or parameter, or hold a closure, so the compiler can guarantee that
+it is the same value every time it is used:
+
+```aja
+fn main() {
+    var count = 0;
+    const NEXT = count + 1;   // error: 'count' is a `var`, which can change
+    MAX_USERS = 200;          // error: cannot assign to 'MAX_USERS'
+}
+```
+
+A top-level constant's type is written out, as a function's signature is,
+and it can be used anywhere in its file, before or after it is defined. A
+constant can use other constants, but not itself, directly or through
+others. Mark it `pub` to let other modules use it (see
+[modules](modules.md)).
+
 ## Arithmetic
 
 `+`, `-`, `*`, `/`, and `%` (remainder) work on numbers. Both operands

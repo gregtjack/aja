@@ -52,7 +52,8 @@ fn helper() -> int {   // only this file can use it
 }
 ```
 
-`pub` applies to functions, structs, enums, methods, and struct fields.
+`pub` applies to functions, constants, structs, enums, methods, and struct
+fields.
 An enum's variants are as visible as the enum.
 
 A struct with a private field can't be constructed outside its module,

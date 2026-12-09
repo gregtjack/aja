@@ -129,7 +129,7 @@ pub struct Analysis {
     pub imports: HashMap<Id, Vec<Item>>,
 }
 
-/// A function or type defined at the top level of a module.
+/// A function, constant, or type defined at the top level of a module.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
     /// Its name as written in its module, `area`.
@@ -142,6 +142,7 @@ pub struct Item {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemKind {
     Function,
+    Const,
     Struct,
     Enum,
     Trait,
@@ -170,6 +171,7 @@ fn imported_items(modules: &[Module]) -> HashMap<Id, Vec<Item>> {
                     Definition::Function { name, public, .. } => {
                         (name, *public, ItemKind::Function)
                     }
+                    Definition::Const { name, public, .. } => (name, *public, ItemKind::Const),
                     Definition::Struct { name, public, .. } => (name, *public, ItemKind::Struct),
                     Definition::Enum { name, public, .. } => (name, *public, ItemKind::Enum),
                     Definition::Trait { name, public, .. } => (name, *public, ItemKind::Trait),

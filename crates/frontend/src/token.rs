@@ -54,6 +54,7 @@ pub enum Token {
     Or,           // ||
     DotDot,       // ..
     Question,     // ?
+    Const,        // const
     Else,         // else
     Enum,         // enum
     Fn,           // fn
@@ -124,6 +125,7 @@ impl std::fmt::Display for Token {
             Token::Or => "||",
             Token::DotDot => "..",
             Token::Question => "?",
+            Token::Const => "const",
             Token::Else => "else",
             Token::Enum => "enum",
             Token::Fn => "fn",

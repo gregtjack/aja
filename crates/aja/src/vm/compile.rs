@@ -27,8 +27,8 @@ use std::{
 use crate::{
     ast::{
         types::{IntKind, Type},
-        Arm, Definition, Expr, Expression, FieldInit, Id, Method, Op1, Op2, Pattern, PatternKind,
-        Program, Span, Statement, TemplatePart, Variable,
+        Arm, Definition, Expr, Expression, FieldInit, Id, LetKind, Method, Op1, Op2, Pattern,
+        PatternKind, Program, Span, Statement, TemplatePart, Variable,
     },
     builtins::BUILTINS,
     check::{self, OperandType, TryOn, Types},
@@ -44,6 +44,10 @@ use aja_runtime::rt;
 #[derive(Debug, Clone)]
 pub struct Compiler {
     globals: HashMap<Id, u32>,
+    /// The values of top-level constants, by name. A constant's value is a
+    /// constant expression, which does nothing but make a value that is the
+    /// same every time, so each use of a constant is compiled as its value.
+    consts: HashMap<Id, Expr>,
     count: u32,
     /// The program's structs and enums, by name.
     data: HashMap<Id, DataDef>,
@@ -136,6 +140,7 @@ impl Compiler {
     pub fn new() -> Self {
         let mut compiler = Compiler {
             globals: HashMap::new(),
+            consts: HashMap::new(),
             count: 0,
             data: HashMap::new(),
             tuples: HashMap::new(),
@@ -253,7 +258,10 @@ impl Compiler {
                     .collect();
                 self.data.insert(name.clone(), DataDef::Enum { variants });
             }
-            Definition::Function { .. } | Definition::Impl { .. } | Definition::Trait { .. } => {}
+            Definition::Function { .. }
+            | Definition::Const { .. }
+            | Definition::Impl { .. }
+            | Definition::Trait { .. } => {}
         }
     }
 
@@ -331,6 +339,9 @@ impl Compiler {
                     }
                 }
                 Definition::Struct { .. } | Definition::Enum { .. } => self.define_data(def),
+                Definition::Const { name, value, .. } => {
+                    self.consts.insert(name.clone(), value.clone());
+                }
                 // A trait's methods are compiled in its impls.
                 Definition::Impl { .. } | Definition::Trait { .. } => {}
             }
@@ -433,9 +444,17 @@ fn decl_key(v: &Variable) -> DeclKey {
 
 /// Where a name refers to.
 enum Place {
-    Local { reg: Reg, cell: bool },
-    Upvalue { index: u16, cell: bool },
+    Local {
+        reg: Reg,
+        cell: bool,
+    },
+    Upvalue {
+        index: u16,
+        cell: bool,
+    },
     Global(u32),
+    /// A top-level constant, with its value.
+    Const(Expr),
 }
 
 #[derive(Clone)]
@@ -532,6 +551,10 @@ struct FnCompiler<'a> {
     repl: bool,
     /// The name the next closure compiled is bound to by `let`, if any.
     let_name: Option<Id>,
+    /// Whether the value of a top-level constant is being compiled, where
+    /// it is used: its names are all top-level constants, whatever local
+    /// names there are where it is used.
+    in_const: bool,
 }
 
 impl<'a> FnCompiler<'a> {
@@ -548,6 +571,7 @@ impl<'a> FnCompiler<'a> {
             fns: Vec::new(),
             repl,
             let_name: None,
+            in_const: false,
         }
     }
 
@@ -764,14 +788,19 @@ impl<'a> FnCompiler<'a> {
 
     fn resolve(&mut self, name: &Id) -> Place {
         let f = self.fns.len() - 1;
-        if let Some(l) = self.find_local(f, name) {
-            return Place::Local {
-                reg: l.reg,
-                cell: l.cell,
-            };
+        if !self.in_const {
+            if let Some(l) = self.find_local(f, name) {
+                return Place::Local {
+                    reg: l.reg,
+                    cell: l.cell,
+                };
+            }
+            if let Some((index, cell)) = self.upvalue(f, name) {
+                return Place::Upvalue { index, cell };
+            }
         }
-        if let Some((index, cell)) = self.upvalue(f, name) {
-            return Place::Upvalue { index, cell };
+        if let Some(value) = self.compiler.consts.get(name) {
+            return Place::Const(value.clone());
         }
         match self.compiler.globals.get(name) {
             Some(&slot) => Place::Global(slot),
@@ -861,12 +890,10 @@ impl<'a> FnCompiler<'a> {
                 Some(dst) => self.expr(e, dst),
                 None => self.discard(e),
             },
-            Statement::Let {
-                var,
-                value,
-                mutable,
-            } => {
-                self.let_(var, value, *mutable);
+            Statement::Let { var, value, kind } => {
+                // A constant inside a function is a `let` whose value the
+                // checker has made sure is a constant expression.
+                self.let_(var, value, *kind == LetKind::Var);
                 if let Some(dst) = dst {
                     self.void(dst);
                 }
@@ -1424,7 +1451,7 @@ impl<'a> FnCompiler<'a> {
     fn expr_any(&mut self, e: &Expr) -> Reg {
         match &e.kind {
             Expression::Grouping(inner) => return self.expr_any(inner),
-            Expression::Var(name) => {
+            Expression::Var(name) if !self.in_const => {
                 let f = self.fns.len() - 1;
                 if let Some(Local {
                     reg, cell: false, ..
@@ -1585,6 +1612,13 @@ impl<'a> FnCompiler<'a> {
             }
             Expression::Var(name) => {
                 let op = match self.resolve(name) {
+                    Place::Const(value) => {
+                        let outer = std::mem::replace(&mut self.in_const, true);
+                        self.expr(&value, dst);
+                        self.in_const = outer;
+                        // Nothing more to emit.
+                        Op::Move { dst, src: dst }
+                    }
                     Place::Local { reg, cell: false } => Op::Move { dst, src: reg },
                     Place::Local { reg, cell: true } => Op::GetCell { dst, cell: reg },
                     Place::Upvalue { index, cell: false } => Op::GetUpvalue { dst, index },
@@ -1605,6 +1639,11 @@ impl<'a> FnCompiler<'a> {
                         unreachable!("'{name}' is assigned but immutable; the type checker should have caught this")
                     }
                     Place::Global(index) => Op::SetGlobal { index, src },
+                    Place::Const(_) => {
+                        unreachable!(
+                            "'{name}' is a constant; the type checker should have caught this"
+                        )
+                    }
                 };
                 self.emit(op, span);
                 // An assignment's value is the value assigned.

@@ -33,7 +33,10 @@ understood locally, one obvious way to do things, and a fast feedback loop.
    Bindings are immutable unless declared mutable: `let` names a value that
    never changes, and only a `var` can be assigned to, so a reader knows which
    names can change without reading the rest of the body. Parameters and
-   names bound by patterns are immutable too.
+   names bound by patterns are immutable too. A `const`, inside a function
+   or at the top level of a module, goes further: its value is a constant
+   expression (no calls, closures, or variables), so it is the same
+   wherever it is used, and using it runs nothing.
 6. **Data is modeled with structs and enums.** Enums carry data (sum types), and
    `match` is exhaustive: adding a variant produces a compile error at every
    `match` that doesn't handle it.

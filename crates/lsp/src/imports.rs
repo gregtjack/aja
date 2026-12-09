@@ -249,6 +249,19 @@ impl Files<'_> {
                         );
                         (name, CompletionItemKind::FUNCTION, detail)
                     }
+                    Definition::Const {
+                        public: true,
+                        name,
+                        t,
+                        ..
+                    } => (
+                        name,
+                        CompletionItemKind::CONSTANT,
+                        match t {
+                            Some(t) => format!("const {name}: {t}"),
+                            None => format!("const {name}"),
+                        },
+                    ),
                     Definition::Struct {
                         public: true,
                         name,

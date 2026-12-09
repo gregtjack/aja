@@ -100,7 +100,7 @@
         },
         {
           "name": "storage.type.aja",
-          "match": "\\b(fn|struct|enum|impl|let|var)\\b"
+          "match": "\\b(fn|struct|enum|impl|let|var|const)\\b"
         },
         {
           "name": "storage.modifier.aja",

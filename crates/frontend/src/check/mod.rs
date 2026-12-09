@@ -40,14 +40,15 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     ast::{
         types::{IntKind, Type},
-        Definition, Expr, Expression, Id, Op1, Op2, PatternKind, Program, Source, Span, Statement,
-        Variable,
+        Definition, Expr, Expression, Id, LetKind, Op1, Op2, PatternKind, Program, Source, Span,
+        Statement, Variable,
     },
     builtins::{Params, BUILTINS},
     diagnostic::{closest_match, Diagnostic},
     prelude,
 };
 
+mod consts;
 mod data;
 mod info;
 mod methods;
@@ -398,6 +399,8 @@ enum BindingKind {
     Let,
     /// A `var` variable, which can.
     Var,
+    /// A constant, which can't, and whose value is a constant expression.
+    Const,
     /// A function or closure parameter.
     Param,
     /// A name bound by a `match` pattern.
@@ -775,6 +778,13 @@ impl Checker {
             }
         }
 
+        // Constants come after functions, so a constant with a function's
+        // name is reported as such, and before function bodies, which can
+        // use them.
+        let consts = self.declare_consts(program);
+        self.check_consts(program, &consts);
+        self.report_unresolved();
+
         let fns = program.definitions.iter().filter_map(|d| match d {
             Definition::Function {
                 name,
@@ -983,20 +993,23 @@ impl Checker {
                 t
             }
             Statement::Expr(e) => self.expr(e),
-            Statement::Let {
-                var,
-                value,
-                mutable,
-            } => {
-                let kind = if *mutable {
-                    BindingKind::Var
-                } else {
-                    BindingKind::Let
+            Statement::Let { var, value, kind } => {
+                let kind = match kind {
+                    LetKind::Let => BindingKind::Let,
+                    LetKind::Var => BindingKind::Var,
+                    LetKind::Const => {
+                        // Not a constant expression: reported, and then
+                        // checked as a `let` would be.
+                        self.constant(&var.name, value, false);
+                        BindingKind::Const
+                    }
                 };
                 // A closure can refer to the variable it is being bound to,
                 // so the name is defined before its body is checked, with a
                 // placeholder type that the closure's type must then match.
-                let placeholder = value.is_closure().then(|| {
+                // (A constant is never a closure: it isn't in scope in its
+                // own value.)
+                let placeholder = (value.is_closure() && kind != BindingKind::Const).then(|| {
                     let t = match &var.t {
                         Some(annotation) => self.ty_from_ast(annotation),
                         None => self.fresh(Class::ANY),
@@ -1374,6 +1387,7 @@ impl Checker {
                         ty,
                         kind:
                             kind @ (BindingKind::Let
+                            | BindingKind::Const
                             | BindingKind::Param
                             | BindingKind::Pattern
                             | BindingKind::Loop),
@@ -1384,6 +1398,12 @@ impl Checker {
                                 "it was declared with 'let'",
                                 format!(
                                     "declare it with 'var' to make it mutable: `var {name} = ...;`"
+                                ),
+                            ),
+                            BindingKind::Const => (
+                                "it is a constant",
+                                format!(
+                                    "a constant never changes; copy it into a mutable variable to change that: `var x = {name};`"
                                 ),
                             ),
                             BindingKind::Param => (

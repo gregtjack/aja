@@ -174,6 +174,7 @@ impl Checker {
                     ..
                 } => (name, *name_span, type_params, false),
                 Definition::Function { .. }
+                | Definition::Const { .. }
                 | Definition::Impl { .. }
                 | Definition::Trait { .. } => continue,
             };
@@ -319,6 +320,7 @@ impl Checker {
                     self.enums.get_mut(name).unwrap().variants = vs;
                 }
                 Definition::Function { .. }
+                | Definition::Const { .. }
                 | Definition::Impl { .. }
                 | Definition::Trait { .. } => {
                     unreachable!()

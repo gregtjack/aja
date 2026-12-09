@@ -830,3 +830,27 @@ test \"t\" { check([\"b\"]); }",
         "assertion failed: the values are not equal\n  expected: [\"a\"]\n     found: [\"b\"]"
     );
 }
+
+#[test]
+fn constants_are_used_from_other_modules() {
+    let limits = "
+pub const MAX: int = SCALE * 10;
+const SCALE: int = 4;
+pub const ORIGIN: Point = Point { x: MAX, y: 1 };
+pub struct Point { pub x: int, pub y: int }";
+    let main = "
+import limits;
+import limits::{MAX};
+
+fn main() -> int {
+    // The module's `SCALE` is its own, whatever this file calls `SCALE`.
+    let SCALE = 100;
+    limits::MAX + MAX + limits::ORIGIN.x + SCALE
+}";
+    assert_eq!(value(&[("main.aja", main), ("limits.aja", limits)]), "220");
+    let main = "import limits; fn main() -> int { limits::SCALE }";
+    assert_eq!(
+        errors(&[("main.aja", main), ("limits.aja", limits)]),
+        ["'SCALE' is private to module 'limits'"]
+    );
+}

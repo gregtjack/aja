@@ -8,7 +8,7 @@ order: 1
 These pages cover the whole language. Each one builds on those before
 it.
 
-1. [Values and variables](basics.md): numbers, text, `let` and `var`, and
+1. [Values and variables](basics.md): numbers, text, `let`, `var`, `const`, and
    operators.
 2. [Functions and closures](functions.md)
 3. [Control flow](control-flow.md): `if`, loops, and `defer`.

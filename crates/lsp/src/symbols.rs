@@ -52,6 +52,15 @@ pub fn outline(text: &str) -> Vec<DocumentSymbol> {
                     None,
                 ),
             },
+            Definition::Const {
+                name, name_span, t, ..
+            } => symbol(
+                name.to_string(),
+                SymbolKind::CONSTANT,
+                t.as_ref().map(|t| t.to_string()),
+                *name_span,
+                None,
+            ),
             Definition::Struct {
                 name,
                 name_span,

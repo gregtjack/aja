@@ -4481,3 +4481,25 @@ fn sized_integers_are_keys_and_sort() {
         "true"
     );
 }
+
+#[test]
+fn constants_are_their_values_wherever_they_are_used() {
+    let src = "
+struct P { x: int, y: int }
+const BASE: int = 1 << 4;
+const LIMIT: int = BASE * 2 + 1;
+const ORIGIN: P = P { x: LIMIT, y: 0 };
+const NAMES: List<str> = [\"a\", \"bc\"];
+const PAIR: (int, str) = (LIMIT, \"x\");
+const FIRST: Option<int> = Some(LIMIT);
+fn main() -> int {
+    // A local of the same name as a constant another one uses changes nothing.
+    let BASE = 1000;
+    const LOCAL = LIMIT + 1;
+    let f = fn() { LOCAL + ORIGIN.x };
+    let n = match FIRST { Some(v) => v, None => 0 };
+    BASE + LIMIT + f() + NAMES[1].len() + PAIR.0 + n
+}";
+    // 1000 + 33 + (34 + 33) + 2 + 33 + 33
+    assert_eq!(value(src), "Int(1168)");
+}

@@ -499,6 +499,7 @@ fn module_completions(analysis: &module::Analysis, alias: &str) -> Option<Vec<Co
                 label: item.name.to_string(),
                 kind: Some(match item.kind {
                     ItemKind::Function => CompletionItemKind::FUNCTION,
+                    ItemKind::Const => CompletionItemKind::CONSTANT,
                     ItemKind::Struct => CompletionItemKind::STRUCT,
                     ItemKind::Enum => CompletionItemKind::ENUM,
                     ItemKind::Trait => CompletionItemKind::INTERFACE,

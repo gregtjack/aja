@@ -25,7 +25,7 @@ use crate::{
     prelude, stdlib,
 };
 
-/// A function, struct, or enum defined at the top level of a module.
+/// A function, constant, struct, or enum defined at the top level of a module.
 #[derive(Debug, Clone)]
 struct Item {
     /// The name it has once resolved, `geo::shapes::area`.
@@ -36,7 +36,7 @@ struct Item {
 /// The top-level definitions of one module, by the name written in it.
 #[derive(Debug, Default)]
 struct Items {
-    /// Functions.
+    /// Functions and constants.
     values: HashMap<Id, Item>,
     /// Structs and enums.
     types: HashMap<Id, Item>,
@@ -90,7 +90,9 @@ fn collect_items(module: &Module) -> Items {
     let mut items = Items::default();
     for def in &module.program.definitions {
         let (map, name, public) = match def {
-            Definition::Function { name, public, .. } => (&mut items.values, name, *public),
+            Definition::Function { name, public, .. } | Definition::Const { name, public, .. } => {
+                (&mut items.values, name, *public)
+            }
             Definition::Struct { name, public, .. }
             | Definition::Enum { name, public, .. }
             | Definition::Trait { name, public, .. } => (&mut items.types, name, *public),
@@ -115,6 +117,9 @@ fn reserved_names(module: &Module, errors: &mut Vec<Diagnostic>) {
         let (name, span, is_type) = match def {
             Definition::Function {
                 name, name_span, ..
+            }
+            | Definition::Const {
+                name, name_span, ..
             } => (name, *name_span, false),
             Definition::Struct {
                 name, name_span, ..
@@ -132,7 +137,12 @@ fn reserved_names(module: &Module, errors: &mut Vec<Diagnostic>) {
         } else if is_type && prelude::is_prelude_type(name) {
             format!("'{name}' is defined in the prelude, so it can't be redefined")
         } else if !is_type && BUILTINS.iter().any(|b| b.name == name.as_str()) {
-            format!("function '{name}' conflicts with the built-in function of the same name")
+            let what = if matches!(def, Definition::Const { .. }) {
+                "constant"
+            } else {
+                "function"
+            };
+            format!("{what} '{name}' conflicts with the built-in function of the same name")
         } else {
             continue;
         };
@@ -570,7 +580,7 @@ impl<'a> Resolver<'a> {
                     self.native_here(m.native, m.name_span);
                 }
             }
-            Definition::Enum { .. } | Definition::Trait { .. } => {}
+            Definition::Enum { .. } | Definition::Trait { .. } | Definition::Const { .. } => {}
         }
         match def {
             Definition::Function {
@@ -598,6 +608,13 @@ impl<'a> Resolver<'a> {
                         r.stmt(body);
                     });
                 });
+            }
+            Definition::Const { name, t, value, .. } => {
+                *name = self.values[&*name].clone();
+                if let Some(t) = t {
+                    self.ty(t);
+                }
+                self.expr(value);
             }
             Definition::Struct {
                 name,

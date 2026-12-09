@@ -1,8 +1,8 @@
 use crate::{
     ast::{
-        types::Type, Arm, Definition, Expr, Expression, FieldDef, FieldInit, Id, Import, Location,
-        Method, Pattern, PatternKind, Program, Span, Statement, TemplatePart, TraitMethod,
-        TypeParam, Variable, VariantDef,
+        types::Type, Arm, Definition, Expr, Expression, FieldDef, FieldInit, Id, Import, LetKind,
+        Location, Method, Pattern, PatternKind, Program, Span, Statement, TemplatePart,
+        TraitMethod, TypeParam, Variable, VariantDef,
     },
     diagnostic::Diagnostic,
     lexer::SrcSpan,
@@ -17,7 +17,7 @@ mod tests {
     use crate::{
         ast::{
             types::{IntKind, Type},
-            Definition, Expression, Statement,
+            Definition, Expression, LetKind, Statement,
         },
         lexer::Lexer,
     };
@@ -272,8 +272,8 @@ mod tests {
     fn test_parse_var_statement() {
         let mut parser = create_parser("var x = 1;");
         match parser.parse_stmt_only().unwrap() {
-            Statement::Let { var, mutable, .. } => {
-                assert!(mutable);
+            Statement::Let { var, kind, .. } => {
+                assert_eq!(kind, LetKind::Var);
                 assert_eq!(var.name, "x");
                 assert_eq!(var.t, None);
             }
@@ -286,12 +286,8 @@ mod tests {
         let mut parser = create_parser("let x: int = 42;");
         let result = parser.parse_stmt_only().unwrap();
         match result {
-            Statement::Let {
-                var,
-                value,
-                mutable,
-            } => {
-                assert!(!mutable);
+            Statement::Let { var, value, kind } => {
+                assert_eq!(kind, LetKind::Let);
                 assert_eq!(var.name, "x");
                 assert_eq!(var.t, Some(Type::Int(IntKind::Int)));
                 match value.kind {
@@ -1173,7 +1169,7 @@ where
                 imports.push(self.parse_import()?);
             } else if tok_matches!(
                 self,
-                Token::Fn | Token::Struct | Token::Enum | Token::Impl | Token::Pub
+                Token::Fn | Token::Struct | Token::Enum | Token::Impl | Token::Pub | Token::Const
             ) || self.at_native()
                 || self.at_trait()
             {
@@ -1188,7 +1184,7 @@ where
         if !tok_matches!(self, Token::Eof) && self.peek().is_some() {
             return Err(self
                 .expected("a definition")
-                .help("only imports, 'test' blocks, and 'fn', 'struct', 'enum', and 'impl' definitions are allowed at the top level of a file"));
+                .help("only imports, 'test' blocks, and 'fn', 'struct', 'enum', 'impl', and 'const' definitions are allowed at the top level of a file"));
         }
 
         Ok(Program {
@@ -1395,6 +1391,7 @@ where
         let native = self.parse_native();
         match self.next() {
             Some((_, Token::Fn, _)) => self.parse_fn_defn(public, native),
+            Some((_, Token::Const, _)) if !native => self.parse_const_defn(public),
             Some((_, Token::Struct, _)) if native => self.parse_native_struct(public),
             Some(tok) if native => Err(self
                 .error(Some(tok), "expected 'fn' or 'struct' after 'native'".to_string())),
@@ -1407,9 +1404,53 @@ where
             Some(tok @ (_, Token::Import, _)) => Err(self
                 .error(Some(tok), "an import can't be 'pub'".to_string())
                 .help("an import only brings names into this file; code that needs them imports them too")),
-            tok if public => Err(self.error(tok, "expected 'fn', 'struct', 'enum', or 'trait' after 'pub'".to_string())),
+            tok if public => Err(self.error(tok, "expected 'fn', 'struct', 'enum', 'trait', or 'const' after 'pub'".to_string())),
             tok => Err(self.error(tok, "expected a definition".to_string())),
         }
+    }
+
+    /// `const NAME: T = value;` at the top level of a file, after `const`.
+    fn parse_const_defn(&mut self, public: bool) -> ParseResult<Definition> {
+        let (var, value) = self.parse_const_rest()?;
+        if !tok_matches!(self, Token::Semicolon) {
+            return Err(self.missing_semicolon());
+        }
+        self.next();
+        Ok(Definition::Const {
+            public,
+            name: var.name,
+            name_span: var.span,
+            t: var.t,
+            value,
+        })
+    }
+
+    /// What follows `const`: a name, an optional type, and `= value`.
+    fn parse_const_rest(&mut self) -> ParseResult<(Variable, Expr)> {
+        let (name, span) = match self.peek().cloned() {
+            Some((start, Token::Ident(name), end)) => {
+                self.next();
+                (name, Span::new(start, end))
+            }
+            Some((start, Token::LeftParen | Token::LeftBrace, end)) => {
+                return Err(ParseError {
+                    start,
+                    end,
+                    message: "'const' declares a single name, not a pattern".to_string(),
+                    help: Some("declare a constant for each value".to_string()),
+                });
+            }
+            _ => return Err(self.expected("a name after 'const'")),
+        };
+        let t = self.parse_type_annotation()?;
+        if !tok_matches!(self, Token::Equal) {
+            return Err(self.expected("'='").help(format!(
+                "constants must be given a value: `const {name} = <value>;`"
+            )));
+        }
+        self.consume(Token::Equal)?;
+        let value = self.parse_expr()?;
+        Ok((Variable::new(name, t, span), value))
     }
 
     fn parse_fn_defn(&mut self, public: bool, native: bool) -> ParseResult<Definition> {
@@ -1953,6 +1994,15 @@ where
         match tok.1 {
             Token::LeftBrace => self.parse_block(),
             Token::Let | Token::Var => self.parse_let(),
+            Token::Const => {
+                self.next();
+                let (var, value) = self.parse_const_rest()?;
+                Ok(Statement::Let {
+                    var,
+                    value,
+                    kind: LetKind::Const,
+                })
+            }
             Token::Return => self.parse_return(),
             Token::Defer => self.parse_defer(),
             Token::If => self.parse_if_stmt(),
@@ -2049,7 +2099,7 @@ where
             PatternKind::Binding(v) => Statement::Let {
                 var: Variable::new(v.name, ttype, v.span),
                 value: e,
-                mutable,
+                kind: if mutable { LetKind::Var } else { LetKind::Let },
             },
             _ => Statement::LetPattern {
                 pattern,

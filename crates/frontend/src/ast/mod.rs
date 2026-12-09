@@ -179,6 +179,21 @@ pub enum Definition {
         supers: Vec<(Id, Span)>,
         methods: Vec<TraitMethod>,
     },
+    /// `const LIMIT: int = 100;`: a name for a constant expression, which
+    /// code anywhere in its module (and, when `pub`, in modules that import
+    /// it) can use. `t` is `None` only when it was left out, which the
+    /// checker reports, since a top-level definition's type is written out.
+    /// What a constant expression may hold is up to the checker: literals,
+    /// operators, other constants, and lists, tuples, structs, and variants
+    /// of them, so a constant's value is the same wherever it is used, and
+    /// using it runs no code that could do anything else.
+    Const {
+        public: bool,
+        name: Id,
+        name_span: Span,
+        t: Option<Type>,
+        value: Expr,
+    },
     /// `impl Point { fn norm(self) -> int { ... } }`, or
     /// `impl<T> Option<T> { ... }`: methods of the struct or enum `target`
     /// names, which must give exactly the impl's type parameters as its
@@ -191,6 +206,28 @@ pub enum Definition {
         target: Type,
         methods: Vec<Method>,
     },
+}
+
+/// Which keyword declares a [`Statement::Let`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LetKind {
+    /// `let`: a name for a value, which can't be assigned to.
+    Let,
+    /// `var`: a variable, which can.
+    Var,
+    /// `const`: a name for a constant expression (see the checker),
+    /// which can't be assigned to either.
+    Const,
+}
+
+impl LetKind {
+    pub fn keyword(self) -> &'static str {
+        match self {
+            LetKind::Let => "let",
+            LetKind::Var => "var",
+            LetKind::Const => "const",
+        }
+    }
 }
 
 /// A method declared in a trait. Its `body` is empty unless `has_default`,
@@ -306,13 +343,14 @@ pub enum PatternKind {
 pub enum Statement {
     Block(Vec<Statement>, Option<Expr>),
     Expr(Expr),
-    /// `let x = value;`, or `var x = value;` when `mutable`. Only a `var`
-    /// can be assigned to. `x` is in scope after the statement, and also
-    /// inside `value` when it is a closure (see [`Expr::is_closure`]).
+    /// `let x = value;`, `var x = value;`, or `const X = value;`, as `kind`
+    /// says. Only a `var` can be assigned to. `x` is in scope after the
+    /// statement, and also inside `value` when it is a closure (see
+    /// [`Expr::is_closure`]); a `const`'s value is never a closure.
     Let {
         var: Variable,
         value: Expr,
-        mutable: bool,
+        kind: LetKind,
     },
     /// `let (a, b) = value;`, or `let Point { x, y }: Point = value;`: a
     /// `let` whose pattern is more than a name. The pattern must match

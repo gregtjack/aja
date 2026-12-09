@@ -2270,3 +2270,135 @@ fn sized_integers_have_the_built_in_traits() {
             [a, 2].sort() == [1, 2] && same(big, 5) && a.compare(2) == Ordering::Less
         }");
 }
+
+#[test]
+fn constants_are_constant_expressions() {
+    ok("struct P { x: int, y: int }
+        enum E { A(int), B }
+        const N: int = 1 + 2 * 3;
+        const M: int = N << 2;
+        const S: str = \"hi\";
+        const L: List<int> = [N, M];
+        const T: (int, str) = (N, S);
+        const PT: P = P { x: N, y: 0 };
+        const PU: P = P { y: 1, ..PT };
+        const X: int = PT.x + L[0] + T.0;
+        const V: E = E::A(N);
+        const W: E = E::B;
+        const O: Option<int> = Some(N);
+        const R: Result<int, str> = Err(S);
+        fn main() -> int { const K = N + X; const J: List<int> = [K]; K + J[0] }");
+    // Top-level constants can be used before they are defined, and by each other.
+    ok("const A: int = B + 1; const B: int = 2; fn main() -> int { A }");
+}
+
+#[test]
+fn a_constant_cannot_be_assigned_to() {
+    let (msg, at) = error("const N: int = 1; fn main() { N = 2; }");
+    assert_eq!(msg, "cannot assign to 'N' because it is a constant");
+    assert_eq!(at, "N = 2");
+    let (msg, _) = error("fn main() { const N = 1; N = 2; }");
+    assert_eq!(msg, "cannot assign to 'N' because it is a constant");
+}
+
+#[test]
+fn a_constant_value_cannot_run_code_or_use_variables() {
+    let cases = [
+        (
+            "fn f() -> int { 1 } const N: int = f();",
+            "it calls a function",
+            "f()",
+        ),
+        (
+            "fn f() -> int { 1 } const N: () -> int = f;",
+            "'f' is a function",
+            "f",
+        ),
+        (
+            "const N: () -> int = fn() { 1 };",
+            "it is a closure",
+            "fn() { 1 }",
+        ),
+        (
+            "const N: int = if true { 1 } else { 2 };",
+            "it is an `if`",
+            "if true { 1 } else { 2 }",
+        ),
+        (
+            "const N: str = \"{1}\";",
+            "a value in a template string is turned into text by calling its `to_str`",
+            "1",
+        ),
+        (
+            "const N: str = 1.to_str();",
+            "it calls a function",
+            "1.to_str()",
+        ),
+    ];
+    for (src, why, at) in cases {
+        let (msg, text) = error(&format!("{src} fn main() {{}}"));
+        assert_eq!(
+            msg,
+            format!("the value of constant 'N' must be a constant expression, but {why}")
+        );
+        assert_eq!(text, at);
+    }
+    let (msg, at) = error("fn main() { var v = 1; const N = v + 1; }");
+    assert_eq!(
+        msg,
+        "the value of constant 'N' must be a constant expression, but 'v' is a `var`, which can change"
+    );
+    assert_eq!(at, "v");
+    let (msg, _) = error("fn main() { let v = 1; const N = v; }");
+    assert!(
+        msg.ends_with("but 'v' is a variable, not a constant"),
+        "{msg}"
+    );
+    let (msg, _) = error("fn f(p: int) { const N = p; } fn main() {}");
+    assert!(msg.ends_with("but 'p' is a parameter"), "{msg}");
+    let (msg, _) = error("fn main() { for i in 0..3 { const N = i; } }");
+    assert!(
+        msg.ends_with("but 'i' is bound when the program runs"),
+        "{msg}"
+    );
+    // A local constant can use a top-level one and another local one.
+    ok("const A: int = 1; fn main() -> int { const B = A + 1; const C = B * 2; C }");
+}
+
+#[test]
+fn constants_cannot_be_defined_in_terms_of_themselves() {
+    let (msg, at) = error("const N: int = N + 1; fn main() {}");
+    assert_eq!(msg, "constant 'N' is defined in terms of itself");
+    assert_eq!(at, "N");
+    let (msg, _) = error("const A: int = B; const B: int = C; const C: int = A; fn main() {}");
+    assert_eq!(
+        msg,
+        "constants are defined in terms of each other: 'A' uses 'B' uses 'C' uses 'A'"
+    );
+    // Inside a function, a constant's name isn't in scope in its own value.
+    let (msg, _) = error("fn main() { const N = N + 1; }");
+    assert!(msg.contains("'N'"), "{msg}");
+}
+
+#[test]
+fn top_level_constants_are_typed() {
+    let (msg, _) = error("const N = 1; fn main() {}");
+    assert_eq!(msg, "constant 'N' needs a type annotation");
+    assert_eq!(
+        help("const N = 1; fn main() {}"),
+        "add a type: `const N: int = ...;`"
+    );
+    let (msg, at) = error("const N: str = 1; fn main() {}");
+    assert_eq!(
+        msg,
+        "mismatched types: 'N' is declared as str but was given int"
+    );
+    assert_eq!(at, "1");
+    let (msg, _) = error("const N: int = 1; fn N() {} fn main() {}");
+    assert_eq!(
+        msg,
+        "'N' is defined more than once, as a function and a constant"
+    );
+    let (msg, _) = error("const N: int = 1; const N: int = 2; fn main() {}");
+    assert_eq!(msg, "constant 'N' is defined more than once");
+}
