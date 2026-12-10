@@ -60,6 +60,15 @@ enum Command {
         file: PathBuf,
         /// Run only the tests whose names contain this
         filter: Option<String>,
+        /// How many seeds to try on a test that starts tasks, each giving
+        /// two schedules: an order in which its tasks run, and when time
+        /// passes. 0 runs each test once, with tasks taking turns.
+        #[arg(long, default_value_t = 50)]
+        seeds: u64,
+        /// Run each test in the schedules of this seed only, as a failure
+        /// under it says to, to see the failure again
+        #[arg(long, conflicts_with = "seeds")]
+        seed: Option<u64>,
     },
     /// Start an interactive session on the bytecode interpreter
     Repl,
@@ -170,7 +179,68 @@ fn run(file: &Path, args: &[String]) -> ExitCode {
 /// then how many passed and failed. Fails if any test did, or if there
 /// were none to run, so a filter that matches nothing isn't taken for a
 /// pass.
-fn test(file: &Path, filter: Option<&str>) -> ExitCode {
+/// Which schedules `aja test` runs a test that starts tasks in, besides
+/// the one where tasks take turns.
+#[derive(Clone, Copy)]
+enum Explore {
+    /// Those of up to this many seeds, chosen at random.
+    Seeds(u64),
+    /// Only those of this seed, and not the one where tasks take turns.
+    Replay(u64),
+}
+
+/// How long `aja test` explores one test's schedules, at most, before it
+/// moves on to the next test.
+const EXPLORE_TIME: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Run test `t` in the two schedules seed `seed` gives (see
+/// `Scheduler::explore`): one where its tasks have random priorities, and
+/// the same with the running task's priority dropped at one or two
+/// random steps. With `capture`, what the test prints is kept and given
+/// back with the error if it fails, rather than printed.
+fn run_seed(
+    program: &vm::Compiled,
+    t: &vm::Test,
+    seed: u64,
+    capture: bool,
+) -> Result<(), Box<(vm::RuntimeError, String)>> {
+    let run = |schedule: vm::Schedule| {
+        if capture {
+            vm::native::CAPTURED.with(|c| *c.borrow_mut() = Some(String::new()));
+        }
+        let mut vm = Vm::new();
+        vm.explore(schedule);
+        let result = vm.run_test(program, t);
+        let output = vm::native::CAPTURED
+            .with(|c| c.borrow_mut().take())
+            .unwrap_or_default();
+        result
+            .map(|()| vm.last_run().1)
+            .map_err(|e| Box::new((e, output)))
+    };
+    let steps = run(vm::Schedule {
+        seed,
+        changes: 0,
+        steps: 0,
+    })?;
+    run(vm::Schedule {
+        seed,
+        changes: 1 + (seed % 2) as u32,
+        steps,
+    })
+    .map(|_| ())
+}
+
+/// A seed to start from, different on each run of `aja test`.
+fn random_seed() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    RandomState::new().hash_one(now) >> 16
+}
+
+fn test(file: &Path, filter: Option<&str>, explore: Explore) -> ExitCode {
     let (root, name) = root_and_name(file);
     let (files, program) = module::build_tests(&root, &name);
     let program = match program {
@@ -211,24 +281,83 @@ fn test(file: &Path, filter: Option<&str>) -> ExitCode {
     };
     let started = std::time::Instant::now();
     let mut failed = Vec::new();
+    let mut next_seed = random_seed();
     for (i, t) in tests.iter().enumerate() {
         let label = match t.module.as_str() {
             "" => format!("{:?}", t.name),
             module => format!("{module}: {:?}", t.name),
         };
-        let result = Vm::new().run_test(&program, t);
+        // The schedules run, and the seed of the one that failed, with
+        // what the test printed in it.
+        let mut schedules = 1;
+        let mut failed_in = None;
+        let result = match explore {
+            Explore::Replay(seed) => {
+                failed_in = Some((seed, String::new()));
+                run_seed(&program, t, seed, false).map_err(|failed| failed.0)
+            }
+            Explore::Seeds(seeds) => {
+                let mut vm = Vm::new();
+                let mut result = vm.run_test(&program, t);
+                let (spawned, _, used_net) = vm.last_run();
+                // A test that starts no tasks has one schedule, and one
+                // that uses the network depends on it as much as on any
+                // seed.
+                if result.is_ok() && spawned > 0 && !used_net {
+                    let exploring = std::time::Instant::now();
+                    for _ in 0..seeds {
+                        if exploring.elapsed() > EXPLORE_TIME {
+                            break;
+                        }
+                        let seed = next_seed;
+                        next_seed = next_seed.wrapping_add(1);
+                        schedules += 2;
+                        if let Err(failed) = run_seed(&program, t, seed, true) {
+                            let (e, output) = *failed;
+                            result = Err(e);
+                            failed_in = Some((seed, output));
+                            break;
+                        }
+                    }
+                }
+                result
+            }
+        };
         // Each line is written once the test has finished, after anything
         // it printed itself.
         let mut out = io::stdout();
         let written = match result {
+            Ok(()) if schedules > 1 => writeln!(
+                out,
+                "{} {label} ({schedules} schedules)",
+                paint("32", "pass")
+            ),
             Ok(()) => writeln!(out, "{} {label}", paint("32", "pass")),
             // Whoever was reading has all they wanted.
             Err(err) if err.message == vm::OUTPUT_CLOSED => return ExitCode::from(141),
             Err(err) => {
-                let written = writeln!(out, "{} {label}", paint("1;31", "FAIL"));
-                let _ = out.flush();
                 let mut d = err.to_diagnostic_in(&files);
                 d.notes.push(format!("in test {label}"));
+                match &failed_in {
+                    Some((seed, _)) if matches!(explore, Explore::Replay(_)) => {
+                        d.notes.push(format!("in a schedule of seed {seed}"));
+                    }
+                    Some((seed, output)) => {
+                        // What the test printed in the schedule that
+                        // failed, which was kept until now.
+                        let _ = out.write_all(output.as_bytes());
+                        d.notes.push(format!(
+                            "in a schedule of seed {seed}, where tasks ran in another \
+                             order than they take turns in; to run it again: \
+                             aja test {} {:?} --seed {seed}",
+                            file.display(),
+                            t.name,
+                        ));
+                    }
+                    None => {}
+                }
+                let written = writeln!(out, "{} {label}", paint("1;31", "FAIL"));
+                let _ = out.flush();
                 eprint!("{}", d.render_in(&files, color));
                 if i + 1 < tests.len() {
                     eprintln!();
@@ -296,7 +425,18 @@ fn main() -> ExitCode {
         Some(Command::Build { file, output }) => return build(&file, output),
         Some(Command::Run { file, args }) => return run(&file, &args),
         Some(Command::Check { file }) => return check_only(&file),
-        Some(Command::Test { file, filter }) => return test(&file, filter.as_deref()),
+        Some(Command::Test {
+            file,
+            filter,
+            seeds,
+            seed,
+        }) => {
+            let explore = match seed {
+                Some(seed) => Explore::Replay(seed),
+                None => Explore::Seeds(seeds),
+            };
+            return test(&file, filter.as_deref(), explore);
+        }
         Some(Command::Lsp) => {
             return match aja_lsp::run() {
                 Ok(()) => ExitCode::SUCCESS,

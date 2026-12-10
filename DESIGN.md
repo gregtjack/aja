@@ -371,7 +371,10 @@ by a number with a fractional part.
    time where the code shows it and when spawning otherwise ✅. Bounded
    channels (`std::channel`) ✅. A poller in the scheduler, so a socket
    operation blocks only its task, and `std::net` over TCP ✅ (see
-   [plans/net.md](plans/net.md)).
+   [plans/net.md](plans/net.md)). `aja test` runs a test that starts
+   tasks in many seeded schedules (Probabilistic Concurrency Testing),
+   with time the scheduler's own, and `--seed` replays a failure ✅.
+   Several OS threads next (see [plans/m-n.md](plans/m-n.md)).
 10. **Cranelift AoT backend** producing native binaries, with the same runtime
     semantics as the VM (see [the plan](plans/aot.md)). Started:
     `aja build` compiles the VM's bytecode to native code and links it with

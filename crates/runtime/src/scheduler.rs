@@ -24,6 +24,25 @@
 //! the tasks whose time has come whenever it picks the next task to run,
 //! and when none can run it puts the VM's thread to sleep until the next
 //! one is due.
+//!
+//! For tests, a scheduler can instead [`explore`](Scheduler::explore) a
+//! schedule chosen by a seed, as Probabilistic Concurrency Testing does
+//! (Burckhardt, Kothari, Musuvathi, Nagarakatte, ASPLOS 2010): every task
+//! gets a random priority, the runnable task with the highest runs, at
+//! every safepoint, and at a few steps chosen at random the running task's
+//! priority drops below every other's. A bug that needs `d` events to
+//! happen in a certain order is found by one such schedule with a
+//! probability of at least 1 / (n k^(d-1)), for `n` tasks and `k` steps,
+//! where running tasks in turn may never find it. Time is then the
+//! scheduler's own: it passes a little with each step, and jumps to the
+//! next sleeper's wake-up when no task can run, so a run depends on its
+//! seed alone, however it sleeps.
+//!
+//! PCT assumes that every task finishes on its own. An Aja task may
+//! instead run until another one cancels it, which a task of lower
+//! priority would never get to do, so a task that keeps others waiting
+//! for a thousand steps drops below the tasks with random priorities
+//! (though above those whose priority a chosen step dropped).
 
 use std::{
     cmp::Reverse,
@@ -31,6 +50,10 @@ use std::{
     rc::Rc,
     time::{Duration, Instant},
 };
+
+mod explore;
+pub use explore::Schedule;
+use explore::{Explore, RunQueue};
 
 use crate::ast::Span;
 
@@ -200,6 +223,9 @@ struct Task<S> {
     /// Where it and the tasks it was spawned from were spawned, outermost
     /// first; empty for the tasks a run starts with.
     origin: Rc<[Span]>,
+    /// Its priority, while a schedule is explored: the runnable task with
+    /// the highest runs. 0 otherwise.
+    priority: u64,
 }
 
 enum State {
@@ -220,7 +246,7 @@ pub struct Scheduler<S> {
     /// The running task.
     current: TaskId,
     /// The tasks waiting for a turn, in the order they get one.
-    run_queue: VecDeque<TaskId>,
+    run_queue: RunQueue,
     /// The slots of finished spawned tasks, to use for new ones.
     free: Vec<TaskId>,
     /// The sleeping tasks, by when each wakes; earliest first, and those
@@ -236,6 +262,10 @@ pub struct Scheduler<S> {
     /// End every turn at its first safepoint, to flush out code that
     /// depends on when switches happen. Used by tests.
     pub stress: bool,
+    /// The schedule being explored, if one is.
+    explore: Option<Explore>,
+    /// How many tasks have been spawned in this run.
+    spawned: usize,
     /// Each task given a turn, in order.
     #[cfg(any(test, feature = "testing"))]
     pub switches: Vec<TaskId>,
@@ -246,13 +276,15 @@ impl<S: TaskStack> Scheduler<S> {
         Scheduler {
             tasks: Vec::new(),
             current: 0,
-            run_queue: VecDeque::new(),
+            run_queue: RunQueue::Fifo(VecDeque::new()),
             free: Vec::new(),
             timers: BinaryHeap::new(),
             timers_set: 0,
             net: net::Net::new(),
             requested: 0,
             stress: false,
+            explore: None,
+            spawned: 0,
             #[cfg(any(test, feature = "testing"))]
             switches: Vec::new(),
         }
@@ -266,12 +298,60 @@ impl<S: TaskStack> Scheduler<S> {
         self.timers.clear();
         self.net = net::Net::new();
         self.requested = 0;
+        self.spawned = 0;
+        if let Some(explore) = &mut self.explore {
+            explore.restart();
+        }
+    }
+
+    /// From now on, run tasks in the schedule `schedule` chooses, rather
+    /// than in turn, with time passing as the scheduler says (see the
+    /// module's documentation).
+    pub fn explore(&mut self, schedule: Schedule) {
+        self.explore = Some(Explore::new(schedule));
+        self.run_queue = RunQueue::Priority(BinaryHeap::new());
+    }
+
+    /// How many steps the run took, while a schedule is explored: each
+    /// safepoint, wait, and finished task is one.
+    pub fn steps(&self) -> u64 {
+        self.explore.as_ref().map_or(0, |e| e.steps)
+    }
+
+    /// How many tasks the run spawned.
+    pub fn spawned(&self) -> usize {
+        self.spawned
+    }
+
+    /// The time now: the system's, or the scheduler's own while a schedule
+    /// is explored.
+    fn now(&self) -> Instant {
+        match &self.explore {
+            Some(explore) => explore.now(),
+            None => Instant::now(),
+        }
+    }
+
+    /// Count a step of an explored schedule, which is a chance to switch,
+    /// and drop the running task's priority if this is one of the steps
+    /// chosen to.
+    fn step(&mut self) {
+        if let Some(explore) = &mut self.explore {
+            if let Some(priority) = explore.step() {
+                self.tasks[self.current].priority = priority;
+            }
+        }
+    }
+
+    /// Put task `id` in the run queue.
+    fn queue(&mut self, id: TaskId) {
+        self.run_queue.push(id, self.tasks[id].priority);
     }
 
     /// Wake the running task once `after` has passed. It still has to
     /// [`wait`](Self::wait).
     pub fn set_timer(&mut self, after: Duration) {
-        let at = Instant::now() + after;
+        let at = self.now() + after;
         self.timers_set += 1;
         self.timers
             .push(Reverse((at, self.timers_set, self.current)));
@@ -335,7 +415,7 @@ impl<S: TaskStack> Scheduler<S> {
         if self.timers.is_empty() {
             return;
         }
-        let now = Instant::now();
+        let now = self.now();
         while let Some(&Reverse((at, _, id))) = self.timers.peek() {
             if at > now {
                 break;
@@ -370,7 +450,7 @@ impl<S: TaskStack> Scheduler<S> {
     fn next_task(&mut self) -> Option<TaskId> {
         loop {
             self.wake_sleepers();
-            if let Some(next) = self.run_queue.pop_front() {
+            if let Some(next) = self.run_queue.pop() {
                 return Some(next);
             }
             // A cancelled task's timer wakes no one, so isn't worth
@@ -382,14 +462,27 @@ impl<S: TaskStack> Scheduler<S> {
                 }
                 self.timers.pop();
             }
+            let now = self.now();
             let until = self
                 .timers
                 .peek()
-                .map(|&Reverse((at, _, _))| at.saturating_duration_since(Instant::now()));
+                .map(|&Reverse((at, _, _))| at.saturating_duration_since(now));
             if self.net.is_waiting() {
                 self.wake_net(until);
-            } else {
-                std::thread::sleep(until?);
+                // The time spent waiting passes in an explored schedule
+                // too, unless a socket ended the wait early.
+                if let (Some(explore), Some(until)) = (&mut self.explore, until) {
+                    if self.run_queue.is_empty() {
+                        explore.advance(until);
+                    }
+                }
+                continue;
+            }
+            match &mut self.explore {
+                // Nothing can run until the next sleeper wakes, so it is
+                // time for it to.
+                Some(explore) => explore.advance(until?),
+                None => std::thread::sleep(until?),
             }
         }
     }
@@ -419,7 +512,11 @@ impl<S: TaskStack> Scheduler<S> {
             waiting_on: None,
             cancel: Cancel::No,
             origin,
+            priority: self.explore.as_mut().map_or(0, Explore::priority),
         };
+        if handle.is_some() {
+            self.spawned += 1;
+        }
         let id = match self.free.pop() {
             Some(id) => {
                 self.tasks[id] = task;
@@ -430,21 +527,21 @@ impl<S: TaskStack> Scheduler<S> {
                 self.tasks.len() - 1
             }
         };
-        self.run_queue.push_back(id);
+        self.queue(id);
         id
     }
 
     /// Start running the first task in the queue, putting its stack in
     /// `stack`, which is empty.
     pub fn start(&mut self, stack: &mut S) {
-        let first = self.run_queue.pop_front().expect("there is a task to run");
+        let first = self.run_queue.pop().expect("there is a task to run");
         self.current = first;
         self.resume(first, stack);
     }
 
     /// How many safepoints a turn lasts.
     pub fn slice(&self) -> u32 {
-        if self.stress {
+        if self.stress || self.explore.is_some() {
             1
         } else {
             SLICE
@@ -456,11 +553,23 @@ impl<S: TaskStack> Scheduler<S> {
     /// stack goes in `stack`. In the VM, every frame's `ip` must be up to
     /// date. Returns whether it switched.
     pub fn end_turn(&mut self, stack: &mut S) -> bool {
+        self.step();
         if !self.turn_is_wanted() {
             return false;
         }
-        let next = self.run_queue.pop_front().expect("a task wants a turn");
-        self.run_queue.push_back(self.current);
+        // An explored schedule runs the task with the highest priority,
+        // which may still be this one, unless it has kept the others
+        // waiting too long.
+        if let Some(explore) = &mut self.explore {
+            if self.run_queue.highest() < Some(self.tasks[self.current].priority) {
+                match explore.starving() {
+                    Some(priority) => self.tasks[self.current].priority = priority,
+                    None => return false,
+                }
+            }
+        }
+        let next = self.run_queue.pop().expect("a task wants a turn");
+        self.queue(self.current);
         self.switch(next, stack);
         true
     }
@@ -484,7 +593,7 @@ impl<S: TaskStack> Scheduler<S> {
         let task = &mut self.tasks[id];
         task.state = State::Runnable;
         task.waiting_on = None;
-        self.run_queue.push_back(id);
+        self.queue(id);
     }
 
     /// Where the running task and those it was spawned from were spawned.
@@ -558,6 +667,7 @@ impl<S: TaskStack> Scheduler<S> {
     /// Make the running task wait until it is woken, and run the next
     /// task. In the VM, every frame's `ip` must be up to date.
     pub fn wait(&mut self, stack: &mut S) -> Next {
+        self.step();
         self.tasks[self.current].state = State::Waiting;
         match self.next_task() {
             Some(next) => {
@@ -573,6 +683,7 @@ impl<S: TaskStack> Scheduler<S> {
     /// the tasks joining it, and the last task of a scope wakes the task
     /// waiting to end it. Then the next task runs.
     pub fn finish(&mut self, value: Option<Value>, heap: &mut Heap, stack: &mut S) -> Next {
+        self.step();
         *stack = S::default();
         let task = &mut self.tasks[self.current];
         match task.handle.take() {
@@ -669,6 +780,9 @@ impl<S: TaskStack> Scheduler<S> {
     /// Move the running task's stack (from `stack`) and status into its
     /// [`Task`], and run `next` instead.
     fn switch(&mut self, next: TaskId, stack: &mut S) {
+        if let Some(explore) = &mut self.explore {
+            explore.switched();
+        }
         let task = &mut self.tasks[self.current];
         std::mem::swap(&mut task.stack, stack);
         task.status = native::take_status();

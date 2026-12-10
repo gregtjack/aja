@@ -34,6 +34,7 @@ use aja_runtime::rt;
 use bytecode::{Capture, Layout, Literals, Op, Proto, UOp};
 pub use compile::{Compiled, Compiler, ReplInput, Test};
 use heap::{Closure, Gc, Heap, MAX_STR_LEN};
+pub use scheduler::Schedule;
 use scheduler::{Next, Outcome, Scheduler, TaskStack};
 use value::Value;
 
@@ -187,6 +188,26 @@ impl Vm {
             self.check_result(value, test.span, "the test")?;
         }
         Ok(())
+    }
+
+    /// Run tasks in the order `schedule` chooses, rather than in turn,
+    /// with time passing as the scheduler says (see
+    /// [`Scheduler::explore`]).
+    pub fn explore(&mut self, schedule: Schedule) {
+        self.scheduler.explore(schedule);
+    }
+
+    /// What the last run that finished did, for `aja test` to decide
+    /// whether to explore its schedules: how many tasks it spawned, how
+    /// many steps it took (while exploring a schedule), and whether it
+    /// used the network or watched files, whose timing no schedule
+    /// decides.
+    pub fn last_run(&self) -> (usize, u64, bool) {
+        (
+            self.scheduler.spawned(),
+            self.scheduler.steps(),
+            self.scheduler.net.used(),
+        )
     }
 
     fn load_program(&mut self, program: &Compiled) {

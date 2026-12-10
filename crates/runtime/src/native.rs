@@ -363,23 +363,28 @@ fn read_all(fd: i64) -> io::Result<String> {
 /// lines). It is never shown: the program stops quietly instead.
 pub const OUTPUT_CLOSED: &str = "standard output was closed";
 
-#[cfg(any(test, feature = "testing"))]
 thread_local! {
-    /// While `Some`, what `print` and `println` write goes here instead of
-    /// to standard output, for tests to read.
+    /// While `Some`, what the program writes to standard output or
+    /// standard error goes here instead: for tests to read, and for
+    /// `aja test` to show only if a run fails.
     pub static CAPTURED: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Add `text` to what is captured, if output is being captured; returns
+/// whether it is.
+fn captured(text: &str) -> bool {
+    CAPTURED.with(|c| {
+        c.borrow_mut()
+            .as_mut()
+            .map(|out| out.push_str(text))
+            .is_some()
+    })
 }
 
 /// Write what `print` or `println` prints. Failing stops the program, since
 /// `print` doesn't return a `Result`; `std::io` is for handling it.
 fn print_out(text: String) -> Result<(), String> {
-    #[cfg(any(test, feature = "testing"))]
-    if CAPTURED.with(|c| {
-        c.borrow_mut()
-            .as_mut()
-            .map(|out| out.push_str(&text))
-            .is_some()
-    }) {
+    if captured(&text) {
         return Ok(());
     }
     match io::stdout().write_all(text.as_bytes()) {
@@ -391,6 +396,7 @@ fn print_out(text: String) -> Result<(), String> {
 
 fn write(fd: i64, text: &str) -> io::Result<()> {
     match fd {
+        1 | 2 if captured(text) => Ok(()),
         1 => io::stdout().write_all(text.as_bytes()),
         2 => io::stderr().write_all(text.as_bytes()),
         _ => Err(bad_fd(fd, "written to")),

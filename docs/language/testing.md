@@ -101,6 +101,47 @@ aja test main.aja clamp
 
 If no test matches, `aja test` fails.
 
+## Tests that start tasks
+
+A test that passes when its tasks take turns may still depend on the
+order they happen to run in:
+
+```rust
+test "first come, first served" {
+    let (tx, rx) = channel::new(2);
+    task::scope(fn(s) {
+        s.spawn(fn() { tx.send("a"); });
+        s.spawn(fn() { tx.send("b"); });
+    });
+    assert_eq(rx.recv(), Some("a"));
+}
+```
+
+Tasks share no mutable memory, so the only thing that can differ between
+two runs is the order in which tasks reach their waits and safepoints.
+So `aja test` runs a test that starts a task again in the schedules of up
+to 50 seeds, each an order in which its tasks could have run, and reports
+the first that fails:
+
+```
+FAIL "first come, first served"
+error: assertion failed: the values are not equal
+  expected: Some("a")
+     found: Some("b")
+  ...
+   = note: in a schedule of seed 1426990, where tasks ran in another order than they take turns in; to run it again: aja test main.aja "first come, first served" --seed 1426990
+```
+
+`--seed` runs the test in that seed's schedules again, and it fails the
+same way every time. `--seeds N` tries `N` seeds instead of 50, and
+`--seeds 0` runs every test once, with its tasks taking turns.
+
+In these schedules, time passes as the scheduler says: `sleep(1000)`
+takes no time, and a run depends on its seed alone. What a test prints
+in them is shown only for the one that fails. A test that uses the
+network runs once, since what happens on a socket depends on more than
+the schedule.
+
 ## Other details
 
 - Test names appear in reports, and must be unique within a file.
@@ -108,4 +149,5 @@ If no test matches, `aja test` fails.
 - `aja run`, `aja build`, and `aja check` type-check tests but don't run
   them or include them in executables.
 - Output from a test isn't captured; it appears before the test's `pass`
-  or `FAIL` line.
+  or `FAIL` line. (In the extra schedules of a test that starts tasks,
+  it is kept, and shown only for one that fails.)

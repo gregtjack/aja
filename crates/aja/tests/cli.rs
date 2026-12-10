@@ -272,3 +272,77 @@ fn the_testing_example_passes() {
     assert_eq!((err.as_str(), code), ("", Some(0)), "{out}");
     assert!(out.contains("\n4 passed, 0 failed ("), "{out}");
 }
+
+#[test]
+fn test_runs_tests_that_start_tasks_in_other_schedules() {
+    let dir = Dir::new("test-schedules");
+    let file = dir.program(
+        "import std::task;
+import std::channel;
+import std::testing::{assert_eq};
+test \"assumes an order\" {
+    let (tx, rx) = channel::new(2);
+    task::scope(fn(s) {
+        s.spawn(fn() { tx.send(1); });
+        s.spawn(fn() { tx.send(2); });
+    });
+    println(\"sent\");
+    assert_eq(rx.recv(), Some(1));
+}
+test \"sleeps\" {
+    let total = task::scope(fn(s) {
+        let a = s.spawn(fn() { sleep(50); 1 });
+        let b = s.spawn(fn() { 2 });
+        a.join() + b.join()
+    });
+    assert_eq(total, 3);
+}
+test \"starts no tasks\" { assert_eq(1 + 1, 2); }",
+    );
+    // With tasks taking turns, the first task sends first.
+    let (out, err, code) = run(aja().arg("test").arg(&file).arg("--seeds").arg("0"), "");
+    assert!(out.contains("\n3 passed, 0 failed ("), "{out}{err}");
+    assert_eq!(code, Some(0));
+
+    // In other schedules the second may; the one that shows it is named
+    // by its seed, and what the test printed in it comes before.
+    let started = std::time::Instant::now();
+    let (out, err, code) = run(aja().arg("test").arg(&file), "");
+    assert!(
+        out.starts_with("sent\nsent\nFAIL \"assumes an order\"\n"),
+        "{out}"
+    );
+    // Time passes as the scheduler says, so a sleep in 100 schedules
+    // takes no longer than in one.
+    assert!(started.elapsed() < std::time::Duration::from_secs(4));
+    assert!(out.contains("pass \"sleeps\" (101 schedules)\n"), "{out}");
+    assert!(out.contains("pass \"starts no tasks\"\n"), "{out}");
+    assert!(err.contains("found: Some(2)"), "{err}");
+    assert_eq!(code, Some(1));
+    let seed = err
+        .split("--seed ")
+        .nth(1)
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_else(|| panic!("no seed in {err}"));
+
+    // The seed runs the test in the same schedules, and so fails the same
+    // way, every time.
+    for _ in 0..3 {
+        let (out, replayed, code) = run(
+            aja()
+                .arg("test")
+                .arg(&file)
+                .arg("assumes an order")
+                .arg("--seed")
+                .arg(seed),
+            "",
+        );
+        assert!(out.contains("FAIL \"assumes an order\""), "{out}");
+        assert!(replayed.contains("found: Some(2)"), "{replayed}");
+        assert!(
+            replayed.contains(&format!("= note: in a schedule of seed {seed}\n")),
+            "{replayed}"
+        );
+        assert_eq!(code, Some(1));
+    }
+}

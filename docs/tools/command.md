@@ -12,7 +12,7 @@ All of Aja's tooling is in one command, `aja`.
 | `aja run main.aja [args]` | Compiles the program to native code, runs it with `args`, and cleans up afterwards |
 | `aja build main.aja [-o name]` | Compiles the program to a standalone executable and keeps it |
 | `aja check main.aja` | Checks the program for mistakes, without running it |
-| `aja test main.aja [filter]` | Runs the program's tests (see [Tests](../language/testing.md)) |
+| `aja test main.aja [filter]` | Runs the program's tests, those that start tasks in many schedules (see [Tests](../language/testing.md)) |
 | `aja main.aja [args]` | Runs the program on the interpreter |
 | `aja repl`, or just `aja` | Starts an interactive session |
 | `aja lsp` | Starts the language server, for your editor (see [Editors](editors.md)) |

@@ -264,6 +264,11 @@ impl Net {
         self.waiting > 0
     }
 
+    /// Whether a socket or a watcher has been made.
+    pub fn used(&self) -> bool {
+        self.next_id > 1
+    }
+
     /// Wait up to `timeout` (forever if `None`) for sockets to be ready, or
     /// connects to finish, and give the tasks that can now run.
     pub fn poll(&mut self, timeout: Option<Duration>) -> Vec<TaskId> {

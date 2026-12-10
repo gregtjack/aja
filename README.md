@@ -50,7 +50,7 @@ The `aja` tool has a command for each thing you do with a program
 | `aja run main.aja [args]` | Compiles the program to a native executable, runs it with `args`, and removes the executable afterwards. Needs a C compiler, `cc`, to link. |
 | `aja build main.aja [-o out]` | Compiles the program to a native executable and keeps it. Needs `cc` too. |
 | `aja check main.aja` | Type-checks the program and the modules it imports, and prints the errors. Runs nothing; prints nothing if there are none. |
-| `aja test main.aja [filter]` | Runs the `test` blocks in the program and the modules it imports (see [Tests](#tests)), or only those whose names contain `filter`, on the bytecode interpreter. |
+| `aja test main.aja [filter]` | Runs the `test` blocks in the program and the modules it imports (see [Tests](#tests)), or only those whose names contain `filter`, on the bytecode interpreter. A test that starts tasks runs in many schedules. |
 | `aja repl` | Starts an interactive session on the bytecode interpreter. |
 | `aja lsp` | Starts the language server, for an editor to run (see [Editors](#editors)). |
 | `aja main.aja [args]` | Runs the program on the bytecode interpreter, without compiling it to native code. |
@@ -684,6 +684,60 @@ failed:
   none, `aja test` exits with an error, so a typo isn't taken for a pass.
 - **Output isn't captured.** What a test prints appears as it runs, before
   its `pass` or `FAIL` line.
+- **A test that starts tasks runs in many schedules.** First its tasks
+  take turns, as in a program; then `aja test` runs it again in the
+  schedules of up to 50 seeds (`--seeds N`), each an order in which its
+  tasks could run (see [Tests that start tasks](#tests-that-start-tasks)).
+
+#### Tests that start tasks
+
+A test that passes when its tasks take turns may still depend on the
+order they happen to run in. Tasks share no mutable memory, so the only
+thing that can differ between two runs of a test is the order in which
+its tasks reach their waits (`join`, `send`, `recv`, `sleep`) and
+safepoints. `aja test` tries other orders: a test that starts a task is
+run again in the two schedules of each of up to 50 seeds, chosen at
+random, for up to five seconds. In one, each task gets a random
+priority and the highest that can run always does; in the other, the
+running task's priority also drops below every other's at one or two
+random steps. This is Probabilistic Concurrency Testing (Burckhardt et
+al., ASPLOS 2010), which finds an ordering bug that needs `d` things to
+happen in a certain order with a known chance in each schedule, where
+tasks taking turns might never find it.
+
+```rust
+test "first come, first served" {
+    let (tx, rx) = channel::new(2);
+    task::scope(fn(s) {
+        s.spawn(fn() { tx.send("a"); });
+        s.spawn(fn() { tx.send("b"); });
+    });
+    assert_eq(rx.recv(), Some("a"));
+}
+```
+
+```
+$ aja test main.aja
+FAIL "first come, first served"
+error: assertion failed: the values are not equal
+  expected: Some("a")
+     found: Some("b")
+  ...
+   = note: in a schedule of seed 1426990, where tasks ran in another order than they take turns in; to run it again: aja test main.aja "first come, first served" --seed 1426990
+```
+
+- **A failure is named by its seed**, and `--seed` runs the test in that
+  seed's schedules again, failing the same way every time.
+- **In these schedules time is the scheduler's.** It passes a little with
+  each step, and jumps ahead to when the next task wakes when none can
+  run, so `sleep(1000)` takes no time, and a run depends on its seed
+  alone. `std::time::Instant::now()` still reads the system's clock.
+- **What a test prints** in these schedules is kept, and shown only for
+  the schedule that fails.
+- **A test that uses the network** (or watches files) runs once, with its
+  tasks taking turns, since what happens on a socket depends on more than
+  the schedule.
+- **`--seeds 0`** runs every test once, with its tasks taking turns.
 
 The assertions are in [`std::testing`](#stdtesting), with `assert` in the
 prelude. `test` is a keyword only at the top level, where a definition
