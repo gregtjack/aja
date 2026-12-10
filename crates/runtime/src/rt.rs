@@ -39,7 +39,7 @@ use std::{
 };
 
 use corosensei::{
-    stack::{DefaultStack, Stack as _},
+    stack::{Stack as _, StackPointer},
     Coroutine, CoroutineResult, Yielder,
 };
 
@@ -124,7 +124,7 @@ enum Yield {
 struct Fiber {
     /// The task's code, running on its own machine stack: it returns the
     /// status of the task's function.
-    coroutine: Option<Coroutine<(), Yield, i64>>,
+    coroutine: Option<Coroutine<(), Yield, i64, Memory>>,
     /// How the code switches back, once it has started.
     yielder: *const Yielder<(), Yield>,
     /// The first register, which holds the task's function.
@@ -167,29 +167,163 @@ impl Fiber {
 impl Drop for Fiber {
     fn drop(&mut self) {
         let uses = self.uses;
-        let reserved = |regs, stack| Reserved { regs, stack, uses };
         match self.coroutine.take() {
             // The task has finished: the next one can use what it had.
             Some(coroutine) if coroutine.done() => {
-                reserved(self.regs, Some(coroutine.into_stack())).keep();
+                Reserved {
+                    memory: coroutine.into_stack(),
+                    uses,
+                }
+                .keep();
             }
             // Dropping code that hasn't finished would unwind its stack,
-            // which compiled code can't do, so the stack is left as it is.
-            // It only happens as the program ends.
-            Some(coroutine) if coroutine.started() => {
-                std::mem::forget(coroutine);
-                drop(reserved(self.regs, None));
-            }
-            _ => drop(reserved(self.regs, None)),
+            // which compiled code can't do, so its memory is left as it
+            // is. It only happens as the program ends.
+            Some(coroutine) if coroutine.started() => std::mem::forget(coroutine),
+            // Code that never started is dropped with its memory.
+            _ => {}
         }
     }
 }
 
-/// The memory reserved for a task: its registers, and its machine stack
-/// unless the task's code still has it.
+/// A task's memory: one mapping that holds its machine stack and, right
+/// above it, its registers.
+///
+/// ```text
+/// | guard | machine stack ... -> base | registers ... |
+/// ```
+///
+/// The stack grows down from `base`, and the registers grow up from it.
+/// `base` is in the middle of a page, so a task that uses little of
+/// either (most tasks, while they wait) touches that one page, where two
+/// mappings would take a page each. A page is the least the system backs
+/// with memory, and 16 KiB on some machines. Compiled code checks both
+/// limits itself, so the registers need no guard page; the stack's is for
+/// the runtime functions it calls.
+struct Memory {
+    /// The start of the mapping, which is the guard page.
+    start: *mut u8,
+}
+
+impl Memory {
+    /// How many bytes of the page with `base` in it are the stack's.
+    fn shared() -> usize {
+        page_size() / 2
+    }
+
+    /// The whole mapping's length.
+    fn len() -> usize {
+        let page = page_size();
+        (page + MACHINE_STACK + Memory::shared() + Fiber::REGISTERS).next_multiple_of(page)
+    }
+
+    /// A new mapping, all of it zero.
+    fn new() -> Memory {
+        let page = page_size();
+        // SAFETY: an anonymous mapping, which nothing else refers to.
+        // Fresh pages from the system are zero, which is `Void`, and one
+        // that is never touched is never backed by memory, so a task costs
+        // only what it uses. (The allocator's zeroed memory isn't as cheap
+        // for a block this size.)
+        let start = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                Memory::len(),
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if start == libc::MAP_FAILED {
+            panic!(
+                "could not reserve memory for a task: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let memory = Memory {
+            start: start.cast(),
+        };
+        // SAFETY: the first page of the mapping just made.
+        if unsafe { libc::mprotect(start, page, libc::PROT_NONE) } != 0 {
+            panic!(
+                "could not protect a task's stack: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        memory
+    }
+
+    /// The top of the machine stack, where the registers start.
+    fn base(&self) -> usize {
+        self.start as usize + page_size() + MACHINE_STACK + Memory::shared()
+    }
+
+    /// The first register.
+    fn regs(&self) -> *mut Value {
+        self.base() as *mut Value
+    }
+
+    /// Give back to the system what the task used of its memory past the
+    /// top `KEPT` bytes of the stack and the first `KEPT` bytes of the
+    /// registers, so that a task that recursed deeply doesn't hold what it
+    /// used for good.
+    ///
+    /// # Safety
+    ///
+    /// Nothing may be using the memory, except for the stack's top `KEPT`
+    /// bytes and the registers' first `KEPT` bytes.
+    unsafe fn trim(&self) {
+        let page = page_size();
+        let base = self.base();
+        let regs = (base + Reserved::KEPT).next_multiple_of(page);
+        let end = self.start as usize + Memory::len();
+        // Not below the margin, which compiled code never reaches into.
+        let low = self.start as usize + MACHINE_STACK_MARGIN;
+        let high = (base - Reserved::KEPT) / page * page;
+        // Giving pages back only makes them zero when next touched.
+        libc::madvise(regs as *mut libc::c_void, end - regs, libc::MADV_DONTNEED);
+        libc::madvise(low as *mut libc::c_void, high - low, libc::MADV_DONTNEED);
+    }
+}
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        // SAFETY: a mapping of this length, made by `Memory::new`, that
+        // nothing uses any more.
+        unsafe { libc::munmap(self.start.cast(), Memory::len()) };
+    }
+}
+
+// SAFETY: `base` and `limit` are the ends of the stack, both page-aligned
+// or half a page past that, so aligned to `STACK_ALIGNMENT`. The limit
+// includes the guard page.
+unsafe impl corosensei::stack::Stack for Memory {
+    fn base(&self) -> StackPointer {
+        StackPointer::new(Memory::base(self)).expect("the stack isn't at 0")
+    }
+
+    fn limit(&self) -> StackPointer {
+        StackPointer::new(self.start as usize).expect("the stack isn't at 0")
+    }
+}
+
+/// The size of a page of memory, as the system gives it out.
+fn page_size() -> usize {
+    thread_local! {
+        static PAGE: usize = {
+            // SAFETY: `sysconf` only reads.
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+            assert!(page.is_power_of_two() && page >= 4096);
+            page
+        };
+    }
+    PAGE.with(|page| *page)
+}
+
+/// The memory of a finished task, for a new one.
 struct Reserved {
-    regs: *mut Value,
-    stack: Option<DefaultStack>,
+    memory: Memory,
     /// How many tasks have used it since its memory was last given back.
     uses: u32,
 }
@@ -213,81 +347,28 @@ impl Reserved {
     /// isn't done every time.
     const USES: u32 = 64;
 
-    /// Registers and a machine stack for a new task: a finished task's, or
-    /// newly reserved. Registers that were used before hold values that
-    /// are no longer live, which a call's window may anyway (see
-    /// `Heap::collect`).
-    fn take() -> (*mut Value, DefaultStack, u32) {
-        if let Some(spare) = SPARE.with(|spare| spare.borrow_mut().pop()) {
-            let mut spare = std::mem::ManuallyDrop::new(spare);
-            let stack = spare.stack.take().expect("a spare has a stack");
-            return (spare.regs, stack, spare.uses);
+    /// Memory for a new task: a finished task's, or newly reserved.
+    /// Registers that were used before hold values that are no longer
+    /// live, which a call's window may anyway (see `Heap::collect`).
+    fn take() -> (Memory, u32) {
+        match SPARE.with(|spare| spare.borrow_mut().pop()) {
+            Some(spare) => (spare.memory, spare.uses),
+            None => (Memory::new(), 0),
         }
-        // SAFETY: an anonymous mapping, which nothing else refers to.
-        // Fresh pages from the system are zero, which is `Void`, and one
-        // that is never touched is never backed by memory, so a task costs
-        // only what it uses. (The allocator's zeroed memory isn't as cheap
-        // for a block this size.)
-        let regs = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                Fiber::REGISTERS,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if regs == libc::MAP_FAILED {
-            panic!(
-                "could not reserve registers for a task: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        let stack = DefaultStack::new(MACHINE_STACK)
-            .unwrap_or_else(|e| panic!("could not reserve a stack for a task: {e}"));
-        (regs.cast(), stack, 0)
     }
 
-    /// Keep the reservation for a new task, if there is room for it.
+    /// Keep the memory for a new task, if there is room for it.
     fn keep(mut self) {
-        let Some(stack) = &self.stack else { return };
         if SPARE.with(|spare| spare.borrow().len()) >= Reserved::SPARES {
             return;
         }
         self.uses += 1;
-        if self.uses < Reserved::USES {
-            SPARE.with(|spare| spare.borrow_mut().push(self));
-            return;
-        }
-        self.uses = 0;
-        // SAFETY: both ranges are inside mappings this owns and nothing is
-        // using: the registers past the first `KEPT` bytes, and the stack
-        // (which grows down from its base) below its top `KEPT` bytes,
-        // above the margin compiled code never reaches into. Giving pages
-        // back only makes them zero when next touched.
-        unsafe {
-            libc::madvise(
-                self.regs.cast::<u8>().add(Reserved::KEPT).cast(),
-                Fiber::REGISTERS - Reserved::KEPT,
-                libc::MADV_DONTNEED,
-            );
-            let low = stack.limit().get() + MACHINE_STACK_MARGIN;
-            libc::madvise(
-                low as *mut libc::c_void,
-                stack.base().get() - Reserved::KEPT - low,
-                libc::MADV_DONTNEED,
-            );
+        if self.uses >= Reserved::USES {
+            self.uses = 0;
+            // SAFETY: the task that used it has finished.
+            unsafe { self.memory.trim() };
         }
         SPARE.with(|spare| spare.borrow_mut().push(self));
-    }
-}
-
-impl Drop for Reserved {
-    fn drop(&mut self) {
-        // SAFETY: the registers are a mapping of this size, made by
-        // `Reserved::take`, that nothing uses any more.
-        unsafe { libc::munmap(self.regs.cast(), Fiber::REGISTERS) };
     }
 }
 
@@ -451,7 +532,8 @@ impl Rt {
 
     /// A stack for a new task that will call `closure`.
     fn fiber(&mut self, closure: Gc) -> Stack {
-        let (regs, stack, uses) = Reserved::take();
+        let (stack, uses) = Reserved::take();
+        let regs = stack.regs();
         let stack_limit = stack.limit().get() + MACHINE_STACK_MARGIN;
         // SAFETY: the registers hold far more than two values.
         let (base, regs_limit) = unsafe {
@@ -1180,7 +1262,7 @@ unsafe fn run(rt: *mut Rt, main: usize) -> Result<Value, RuntimeError> {
         (*rt).begin_turn();
         // No reference to the runtime is held while the task runs.
         let fiber: *mut Fiber = &mut **(*rt).stack.0.as_mut().expect("a task is running");
-        let coroutine: *mut Coroutine<(), Yield, i64> =
+        let coroutine: *mut Coroutine<(), Yield, i64, Memory> =
             (*fiber).coroutine.as_mut().expect("a fiber has its code");
         let outcome = (*coroutine).resume(());
 
