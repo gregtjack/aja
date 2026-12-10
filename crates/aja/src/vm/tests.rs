@@ -3580,24 +3580,49 @@ fn deferred_code_runs_to_its_end_when_its_task_is_cancelled() {
 
 #[test]
 fn a_sleep_in_deferred_code_isnt_cut_short_or_restarted() {
-    // Cancelled 10 ms into a 60 ms sleep in deferred code, the task sleeps
+    // Cancelled 30 ms into a 60 ms sleep in deferred code, the task sleeps
     // out the rest of it: not less, and not 60 ms more.
+    //
+    // How late the OS ends the thread's sleep varies a lot (macOS coalesces
+    // timers, by tens of milliseconds for a process in the background), so
+    // an upper bound on the time can't tell a restarted sleep from a late
+    // wake-up. The scheduler wakes sleepers in the order they are due,
+    // however late, so an observer due at 75 ms, after the sleep (due at
+    // 60) and before a restarted one (due 60 ms after the cancel, at 90 or
+    // later), wakes after the task only if the sleep wasn't restarted.
     let src = "import std::task;
                fn main() {
                    let start = clock();
-                   task::scope(fn(s) {
-                       s.spawn(fn() {
-                           { defer { sleep(60); println(\"{clock() - start}\"); } }
-                           sleep(100_000);
+                   task::scope(fn(outer) {
+                       outer.spawn(fn() { sleep(75); println(\"observer\"); });
+                       task::scope(fn(s) {
+                           s.spawn(fn() {
+                               {
+                                   defer {
+                                       sleep(60);
+                                       println(\"deferred\");
+                                       println(\"{clock() - start}\");
+                                   }
+                               }
+                               sleep(100_000);
+                           });
+                           sleep(30);
+                           s.cancel();
                        });
-                       sleep(10);
-                       s.cancel();
                    });
                }";
     for (out, _) in std_output(src) {
-        let woke: i64 = out.trim().parse().unwrap();
-        // Restarting the sleep would make it 70.
-        assert!((60..67).contains(&woke), "woke after {woke} ms");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines[0], "deferred", "the sleep was restarted:\n{out}");
+        // The task stops once its deferred code has run, so under stress
+        // the observer may print before the time does.
+        let mut rest = lines[1..].to_vec();
+        rest.sort();
+        assert_eq!(rest.len(), 2, "{out}");
+        assert_eq!(rest[1], "observer", "{out}");
+        let woke: i64 = rest[0].parse().unwrap();
+        // A sleep never ends early; cut short, it would end at the cancel.
+        assert!(woke >= 60, "woke after {woke} ms");
     }
 }
 
