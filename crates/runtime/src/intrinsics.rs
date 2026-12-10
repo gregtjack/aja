@@ -3,7 +3,7 @@
 //! tasks, and so need the scheduler. Both backends run them through
 //! [`call`], each as a [`Host`].
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::ast::Span;
 
@@ -95,7 +95,7 @@ pub fn call<H: Host>(host: &mut H, f: Intrinsic, args: &[Value]) -> Outcome {
             let (_, scheduler) = host.parts();
             let mut origin = scheduler.origin().to_vec();
             origin.push(at);
-            scheduler.spawn(stack, Some(handle), Some(s), Rc::from(origin));
+            scheduler.spawn(stack, Some(handle), Some(s), Arc::from(origin));
             Outcome::Value(Value::Task(handle))
         }
         Intrinsic::ChannelOpen => {

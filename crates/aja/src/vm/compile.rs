@@ -21,7 +21,7 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    rc::Rc,
+    sync::Arc,
 };
 
 use crate::{
@@ -52,14 +52,14 @@ pub struct Compiler {
     /// The program's structs and enums, by name.
     data: HashMap<Id, DataDef>,
     /// The layout of the tuples with each number of values.
-    tuples: HashMap<usize, Rc<Layout>>,
+    tuples: HashMap<usize, Arc<Layout>>,
     /// Every string literal's number.
     literals: HashMap<Box<str>, u32>,
     /// The literals numbered since the last unit was finished.
     new_literals: Literals,
     /// Functions compiled ahead of the next unit (the prelude's), to give
     /// the VM with it.
-    new_functions: Vec<(u32, Rc<Proto>)>,
+    new_functions: Vec<(u32, Arc<Proto>)>,
     /// Native functions declared since the last unit was finished, with
     /// their slots, for the VM to define.
     new_natives: Vec<(u32, Id)>,
@@ -72,20 +72,18 @@ pub struct Compiler {
 #[derive(Debug, Clone)]
 enum DataDef {
     Struct {
-        layout: Rc<Layout>,
+        layout: Arc<Layout>,
         fields: Vec<Id>,
     },
     /// Each variant's name and layout, in declaration order (the variant's
     /// tag is its index).
-    Enum {
-        variants: Vec<(Id, Rc<Layout>)>,
-    },
+    Enum { variants: Vec<(Id, Arc<Layout>)> },
 }
 
 /// A compiled program: its top-level functions with the global slot each
 /// belongs in, the slot of `main`, and its string literals.
 pub struct Compiled {
-    pub functions: Vec<(u32, Rc<Proto>)>,
+    pub functions: Vec<(u32, Arc<Proto>)>,
     /// The slot of `main`, which only a program compiled for its tests
     /// (by [`Compiler::tests`]) can be without.
     pub main: Option<u32>,
@@ -120,11 +118,11 @@ pub struct Test {
 /// A compiled REPL input: a function that takes no arguments, and the string
 /// literals it introduced.
 pub struct ReplInput {
-    pub proto: Rc<Proto>,
+    pub proto: Arc<Proto>,
     pub literals: Literals,
     /// Functions to define first, with their global slots: the prelude's,
     /// with the first input.
-    pub functions: Vec<(u32, Rc<Proto>)>,
+    pub functions: Vec<(u32, Arc<Proto>)>,
     /// Likewise for native functions.
     pub natives: Vec<(u32, Id)>,
 }
@@ -211,7 +209,7 @@ impl Compiler {
         &mut self,
         methods: Vec<(u32, Id, &Method)>,
         types: &Types,
-    ) -> Vec<(u32, Rc<Proto>)> {
+    ) -> Vec<(u32, Arc<Proto>)> {
         methods
             .into_iter()
             .map(|(slot, global, m)| {
@@ -224,7 +222,7 @@ impl Compiler {
                     &m.body,
                     m.name_span,
                 );
-                (slot, Rc::new(proto))
+                (slot, Arc::new(proto))
             })
             .collect()
     }
@@ -234,7 +232,7 @@ impl Compiler {
         match def {
             Definition::Struct { name, fields, .. } => {
                 let fields: Vec<Id> = fields.iter().map(|f| f.name.clone()).collect();
-                let layout = Rc::new(Layout {
+                let layout = Arc::new(Layout {
                     name: name.to_string(),
                     tag: 0,
                     fields: Some(fields.clone()),
@@ -247,7 +245,7 @@ impl Compiler {
                     .iter()
                     .enumerate()
                     .map(|(tag, v)| {
-                        let layout = Rc::new(Layout {
+                        let layout = Arc::new(Layout {
                             // As written in source: `Some`, `Shape::Circle`.
                             name: prelude::variant_display(name, &v.name),
                             tag: tag as u32,
@@ -266,11 +264,11 @@ impl Compiler {
     }
 
     /// The layout of tuples of `n` values: shown as `(a, b)`, with no name.
-    fn tuple_layout(&mut self, n: usize) -> Rc<Layout> {
+    fn tuple_layout(&mut self, n: usize) -> Arc<Layout> {
         self.tuples
             .entry(n)
             .or_insert_with(|| {
-                Rc::new(Layout {
+                Arc::new(Layout {
                     name: String::new(),
                     tag: 0,
                     fields: None,
@@ -377,7 +375,7 @@ impl Compiler {
             let captured = captured_locals(params, body, false);
             let mut fc = FnCompiler::new(self, types, &captured, false);
             let proto = fc.function(Some(name.clone()), params, rtype.as_ref(), body, *name_span);
-            functions.push((slot, Rc::new(proto)));
+            functions.push((slot, Arc::new(proto)));
         }
         let methods = self.compile_methods(methods, types);
         functions.extend(methods);
@@ -409,7 +407,7 @@ impl Compiler {
     ) -> Result<ReplInput, Diagnostic> {
         let captured = captured_locals(&[], stmt, true);
         let mut fc = FnCompiler::new(self, types, &captured, true);
-        let proto = Rc::new(fc.function(None, &[], None, stmt, span));
+        let proto = Arc::new(fc.function(None, &[], None, stmt, span));
         if let Some(error) = self.error.take() {
             return Err(error);
         }
@@ -470,8 +468,8 @@ struct Local {
 struct FnState {
     code: Vec<Op>,
     spans: Vec<Span>,
-    protos: Vec<Rc<Proto>>,
-    layouts: Vec<Rc<Layout>>,
+    protos: Vec<Arc<Proto>>,
+    layouts: Vec<Arc<Layout>>,
     captures: Vec<Capture>,
     call_names: HashMap<usize, Id>,
     /// For a closure bound by `let`, the name it is bound to, which refers
@@ -1814,7 +1812,7 @@ impl<'a> FnCompiler<'a> {
             Expression::Closure(params, rtype, body) => {
                 let proto = self.function(None, params, rtype.as_ref(), body, span);
                 let protos = &mut self.cur().protos;
-                protos.push(Rc::new(proto));
+                protos.push(Arc::new(proto));
                 let index = (protos.len() - 1) as u32;
                 self.emit(Op::Closure { dst, proto: index }, span);
             }
@@ -1943,7 +1941,7 @@ impl<'a> FnCompiler<'a> {
 impl FnCompiler<'_> {
     // ---- Structs and enums -----------------------------------------------------
 
-    fn variant_layout(&self, enum_name: &Id, variant: &Id) -> Rc<Layout> {
+    fn variant_layout(&self, enum_name: &Id, variant: &Id) -> Arc<Layout> {
         match &self.compiler.data[enum_name] {
             DataDef::Enum { variants } => {
                 let (_, layout) = variants
@@ -1961,7 +1959,7 @@ impl FnCompiler<'_> {
         self.variant_layout(enum_name, variant).tag
     }
 
-    fn struct_def(&self, name: &Id) -> (Rc<Layout>, Vec<Id>) {
+    fn struct_def(&self, name: &Id) -> (Arc<Layout>, Vec<Id>) {
         match &self.compiler.data[name] {
             DataDef::Struct { layout, fields } => (layout.clone(), fields.clone()),
             DataDef::Enum { .. } => unreachable!("'{name}' is an enum"),
@@ -1969,9 +1967,9 @@ impl FnCompiler<'_> {
     }
 
     /// Make a value with `layout` from the `count` registers from `start`.
-    fn new_data(&mut self, dst: Reg, layout: Rc<Layout>, start: Reg, count: usize, span: Span) {
+    fn new_data(&mut self, dst: Reg, layout: Arc<Layout>, start: Reg, count: usize, span: Span) {
         let layouts = &mut self.cur().layouts;
-        let index = match layouts.iter().position(|l| Rc::ptr_eq(l, &layout)) {
+        let index = match layouts.iter().position(|l| Arc::ptr_eq(l, &layout)) {
             Some(i) => i,
             None => {
                 layouts.push(layout);

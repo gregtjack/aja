@@ -35,7 +35,7 @@ use std::{
     ffi::{c_char, CStr},
     io::Write,
     mem::size_of,
-    rc::Rc,
+    sync::Arc,
 };
 
 use corosensei::{
@@ -110,7 +110,7 @@ pub fn error_message(code: i64) -> String {
 
 /// Compiled code's entry point: calls the function at `code` with its
 /// register window at `base`, and returns its status.
-type Enter = extern "C" fn(rt: *mut Rt, base: *mut Value, code: usize) -> i64;
+type Enter = extern "C" fn(cx: *mut Context, base: *mut Value, code: usize) -> i64;
 
 /// Why a task's fiber switched back to [`run`] before finishing.
 enum Yield {
@@ -131,17 +131,12 @@ struct Fiber {
     regs: *mut Value,
     /// How many tasks have used the registers and stack (see [`Reserved`]).
     uses: u32,
-    /// The end of the registers.
-    regs_limit: *mut Value,
-    /// The lowest address the machine's stack pointer may have when a
-    /// function starts.
-    stack_limit: usize,
+    /// What the task's compiled code is given. It stays where it is for
+    /// as long as the task runs, since the fiber is boxed.
+    context: Context,
     /// While the task isn't running: the end of the window it is in, so
     /// the registers below it are the collector's roots.
     top: *const Value,
-    /// While the task isn't running: how many of its calls in progress
-    /// were made by deferred code.
-    deferred_calls: i64,
     /// While the task waits: the call of the intrinsic it waits in (a
     /// [`layout::site_note`]), the window of the function making it, and
     /// whether the call is in deferred code.
@@ -373,7 +368,7 @@ impl Reserved {
 }
 
 /// A task's call stack, as the scheduler keeps it; empty in the place of
-/// the running task's, which is in [`Rt::stack`].
+/// the running task's, which is in its [`Worker`]'s.
 #[derive(Default)]
 pub struct Stack(Option<Box<Fiber>>);
 
@@ -383,13 +378,19 @@ impl TaskStack for Stack {
     }
 }
 
-/// The state of a running native program. Compiled code reads and writes
-/// the first fields directly (see [`crate::layout`]), so they stay first
-/// and in this order.
+/// What compiled code is given, and passes to every runtime function: the
+/// context of the task it runs in. Compiled code reads and writes the
+/// first fields directly (see [`crate::layout`]), so they stay first and
+/// in this order.
+///
+/// It is the task's, not the thread's, because compiled code keeps the
+/// pointer in the frames on the task's machine stack, which go wherever
+/// the task goes. Once tasks run on several threads, a task that moves to
+/// another keeps its context, and the context is pointed at that thread's
+/// [`Worker`] when its turn starts.
 #[repr(C)]
-pub struct Rt {
-    /// The end of the running task's registers: a window may not reach
-    /// past it.
+pub struct Context {
+    /// The end of the task's registers: a window may not reach past it.
     regs_limit: *mut Value,
     /// The lowest address the machine's stack pointer may have when a
     /// function starts.
@@ -398,47 +399,89 @@ pub struct Rt {
     globals_ptr: *mut Value,
     /// The first string literal.
     literals_ptr: *mut Value,
-    /// How many safepoints the running task has before its turn ends.
-    /// Compiled code counts it down at each one, and calls
-    /// [`aja_rt_safepoint`] when it runs out.
+    /// How many safepoints the task has before its turn ends. Compiled
+    /// code counts it down at each one, and calls [`aja_rt_safepoint`]
+    /// when it runs out.
     budget: i64,
-    /// How many of the running task's calls in progress were made by
-    /// deferred code, which a cancelled task finishes before it stops.
+    /// How many of the task's calls in progress were made by deferred
+    /// code, which a cancelled task finishes before it stops.
     deferred_calls: i64,
 
-    heap: Heap,
+    /// The worker running the task, set when each of its turns starts.
+    worker: *mut Worker,
+    /// While the task has been asked to stop but can't yet (it is in
+    /// deferred code): `budget` is kept at 1, so that every safepoint asks
+    /// again, and this is what it would be otherwise.
+    turn_left: Option<i64>,
+    /// Whether the task, which has been asked to stop, has yet to start:
+    /// the safepoint at the start of its function isn't one, since no call
+    /// led there.
+    at_start: bool,
+}
+
+impl Context {
+    /// The task has been asked to stop: make its next safepoint call the
+    /// runtime, whatever is left of its turn.
+    fn ask_at_every_safepoint(&mut self) {
+        if self.turn_left.is_none() {
+            self.turn_left = Some(self.budget);
+            self.budget = 1;
+        }
+    }
+
+    /// If the task has been asked to stop, and isn't in deferred code,
+    /// which always runs to its end, start stopping it: returns whether it
+    /// did. `in_deferred` is whether the instruction asking is in deferred
+    /// code.
+    fn stopped(&mut self, scheduler: &mut Scheduler<Stack>, in_deferred: bool) -> bool {
+        if !scheduler.cancel_requested() {
+            return false;
+        }
+        if in_deferred || self.deferred_calls > 0 {
+            self.ask_at_every_safepoint();
+            return false;
+        }
+        scheduler.start_unwinding();
+        if let Some(left) = self.turn_left.take() {
+            self.budget = left;
+        }
+        true
+    }
+}
+
+/// What one OS thread needs to run tasks: the one it is running, and the
+/// error that is stopping the program, if one is.
+pub struct Worker {
+    /// What every worker shares.
+    runtime: *mut Runtime,
     /// The running task's stack.
     stack: Stack,
-    scheduler: Scheduler<Stack>,
-    globals: Vec<Value>,
-    literals: Vec<Value>,
-    /// The program's functions, in the order of the code table.
-    protos: Vec<Rc<Proto>>,
-    layouts: Vec<Rc<Layout>>,
-    /// Each function's fallible instructions and call names.
-    sites: Vec<FnSites>,
-    /// The source files of the standard library.
-    library: Vec<Source>,
     /// The error that is stopping the program, while compiled code returns
     /// to where it was entered.
     error: Option<RuntimeError>,
     /// The call the last entry of the error's trace is for.
     last_call: Option<(u32, u32)>,
-    /// While the running task has been asked to stop but can't yet (it is
-    /// in deferred code): `budget` is kept at 1, so that every safepoint
-    /// asks again, and this is what it would be otherwise.
-    turn_left: Option<i64>,
-    /// Whether the running task, which has been asked to stop, has yet to
-    /// start: the safepoint at the start of its function isn't one, since
-    /// no call led there.
-    at_start: bool,
     /// The call of the intrinsic that is running (a [`layout::site_note`]),
     /// and the window of the function making it and that window's end.
     call_note: i64,
     call_base: *const Value,
     call_top: *const Value,
-    /// This runtime, for the tasks it starts.
-    this: *mut Rt,
+}
+
+/// What the workers share: the program's code, globals, and literals, its
+/// heap, and its tasks.
+pub struct Runtime {
+    heap: Heap,
+    scheduler: Scheduler<Stack>,
+    globals: Vec<Value>,
+    literals: Vec<Value>,
+    /// The program's functions, in the order of the code table.
+    protos: Vec<Arc<Proto>>,
+    layouts: Vec<Arc<Layout>>,
+    /// Each function's fallible instructions and call names.
+    sites: Vec<FnSites>,
+    /// The source files of the standard library.
+    library: Vec<Source>,
     enter: Enter,
 }
 
@@ -448,12 +491,33 @@ struct FnSites {
     call_names: HashMap<u32, Id>,
 }
 
-impl Rt {
+/// The worker running the task whose context is `cx`.
+///
+/// # Safety
+///
+/// `cx` must be the context of the running task, as compiled code passes
+/// it, and no other reference to the worker may be live.
+unsafe fn worker<'a>(cx: *mut Context) -> &'a mut Worker {
+    &mut *(*cx).worker
+}
+
+impl Worker {
+    /// What every worker shares. Only one reference to it may be live at a
+    /// time, which borrowing the worker for it ensures.
+    fn rt(&mut self) -> &mut Runtime {
+        // SAFETY: the runtime outlives its workers, and while there is one
+        // worker nothing else refers to it.
+        unsafe { &mut *self.runtime }
+    }
+
     /// Collect garbage if the heap has grown enough to want it, counting
     /// `extra` bytes about to be allocated. Every live value must be in a
     /// register below `top` or of another task, a global, or a literal.
     fn collect_if_wanted(&mut self, extra: usize, top: *const Value) {
-        if !self.heap.wants_collection(extra) {
+        // SAFETY: as in `rt`; the runtime isn't the worker, which is
+        // borrowed below only for its running task's registers.
+        let rt = unsafe { &mut *self.runtime };
+        if !rt.heap.wants_collection(extra) {
             return;
         }
         let running = self.stack.0.as_ref().expect("a task is running");
@@ -461,19 +525,19 @@ impl Rt {
         // SAFETY: `top` is the end of a function's window, which the
         // function checked is inside the registers when it started.
         let running = unsafe { std::slice::from_raw_parts(running.regs, live) };
-        let others = self
+        let others = rt
             .scheduler
             .stacks()
             .filter_map(|s| s.0.as_ref())
             .flat_map(|f| f.live());
-        self.heap.collect(
+        rt.heap.collect(
             running
                 .iter()
                 .chain(others)
-                .chain(self.scheduler.results())
-                .chain(&self.globals)
-                .chain(&self.literals),
-            self.scheduler.held(),
+                .chain(rt.scheduler.results())
+                .chain(&rt.globals)
+                .chain(&rt.literals),
+            rt.scheduler.held(),
         );
     }
 
@@ -503,10 +567,11 @@ impl Rt {
         let Some((function, ip)) = layout::site_of(note).or(call) else {
             return;
         };
-        let Some(site) = self.span(function, ip) else {
+        let rt = self.rt();
+        let Some(site) = rt.span(function, ip) else {
             return;
         };
-        let name = self.sites[function as usize].call_names.get(&ip).cloned();
+        let name = rt.sites[function as usize].call_names.get(&ip).cloned();
         let repeated = self.last_call == Some((function, ip));
         let Some(error) = &mut self.error else { return };
         if repeated {
@@ -526,6 +591,29 @@ impl Rt {
         self.last_call = Some((function, ip));
     }
 
+    /// Give the running task a new turn on this worker: point its context
+    /// here, and start its budget.
+    fn begin_turn(&mut self) {
+        let this: *mut Worker = self;
+        // SAFETY: as in `rt`; the runtime isn't the running task's fiber.
+        let scheduler = unsafe { &mut (*self.runtime).scheduler };
+        let fiber = self.stack.0.as_mut().expect("a task is running");
+        // The safepoint at the start of a task's function isn't one of
+        // its turn's, since no call led there.
+        let starting = !fiber.coroutine.as_ref().is_some_and(|c| c.started());
+        let cx = &mut fiber.context;
+        cx.worker = this;
+        cx.budget = scheduler.slice() as i64 + starting as i64;
+        cx.turn_left = None;
+        cx.at_start = false;
+        if scheduler.cancel_requested() {
+            cx.ask_at_every_safepoint();
+            cx.at_start = starting;
+        }
+    }
+}
+
+impl Runtime {
     fn span(&self, function: u32, ip: u32) -> Option<Span> {
         self.sites[function as usize].spans.get(&ip).copied()
     }
@@ -555,71 +643,34 @@ impl Rt {
             yielder: std::ptr::null(),
             regs,
             uses,
-            regs_limit,
-            stack_limit,
+            context: Context {
+                regs_limit,
+                stack_limit,
+                globals_ptr: self.globals.as_mut_ptr(),
+                literals_ptr: self.literals.as_mut_ptr(),
+                budget: 0,
+                deferred_calls: 0,
+                worker: std::ptr::null_mut(),
+                turn_left: None,
+                at_start: false,
+            },
             top: base,
-            deferred_calls: 0,
             wait_note: 0,
             wait_base: std::ptr::null(),
             waits_in_deferred: false,
         });
-        let (rt, enter) = (self.this, self.enter);
+        let enter = self.enter;
         let code = self.heap.closure(closure).proto.native;
         let this: *mut Fiber = &mut *fiber;
+        // SAFETY: the fiber is boxed, so its context stays where it is.
+        let cx: *mut Context = unsafe { &mut (*this).context };
         fiber.coroutine = Some(Coroutine::with_stack(stack, move |yielder, ()| {
             // SAFETY: the fiber outlives its code, and nothing else uses
             // it while its code runs.
             unsafe { (*this).yielder = yielder };
-            enter(rt, base, code)
+            enter(cx, base, code)
         }));
         Stack(Some(fiber))
-    }
-
-    /// Give the running task a new turn: point compiled code at its
-    /// registers and stack, and start its budget.
-    fn begin_turn(&mut self) {
-        let fiber = self.stack.0.as_ref().expect("a task is running");
-        self.regs_limit = fiber.regs_limit;
-        self.stack_limit = fiber.stack_limit;
-        self.deferred_calls = fiber.deferred_calls;
-        // The safepoint at the start of a task's function isn't one of
-        // its turn's, since no call led there.
-        let starting = !fiber.coroutine.as_ref().is_some_and(|c| c.started());
-        self.budget = self.scheduler.slice() as i64 + starting as i64;
-        self.turn_left = None;
-        self.at_start = false;
-        if self.scheduler.cancel_requested() {
-            self.ask_at_every_safepoint();
-            self.at_start = starting;
-        }
-    }
-
-    /// The running task has been asked to stop: make its next safepoint
-    /// call the runtime, whatever is left of its turn.
-    fn ask_at_every_safepoint(&mut self) {
-        if self.turn_left.is_none() {
-            self.turn_left = Some(self.budget);
-            self.budget = 1;
-        }
-    }
-
-    /// If the running task has been asked to stop, and isn't in deferred
-    /// code, which always runs to its end, start stopping it: returns
-    /// whether it did. `in_deferred` is whether the instruction asking is
-    /// in deferred code.
-    fn stopped(&mut self, in_deferred: bool) -> bool {
-        if !self.scheduler.cancel_requested() {
-            return false;
-        }
-        if in_deferred || self.deferred_calls > 0 {
-            self.ask_at_every_safepoint();
-            return false;
-        }
-        self.scheduler.start_unwinding();
-        if let Some(left) = self.turn_left.take() {
-            self.budget = left;
-        }
-        true
     }
 
     /// The calls in progress, innermost first, as function number and
@@ -629,7 +680,7 @@ impl Rt {
     /// # Safety
     ///
     /// The task making the call must not have returned from it.
-    unsafe fn calls(&self, mut note: i64, mut base: *const Value) -> Vec<(u32, u32)> {
+    unsafe fn calls(mut note: i64, mut base: *const Value) -> Vec<(u32, u32)> {
         let word = |slot: *const Value, offset: i32| {
             slot.cast::<u8>().add(offset as usize).cast::<i64>().read()
         };
@@ -649,7 +700,7 @@ impl Rt {
     /// there.
     fn waiting_at(&self, fiber: &Fiber) -> Option<Span> {
         // SAFETY: a waiting task is still in the call it waits in.
-        let calls = unsafe { self.calls(fiber.wait_note, fiber.wait_base) };
+        let calls = unsafe { Runtime::calls(fiber.wait_note, fiber.wait_base) };
         let spans: Vec<Span> = calls
             .into_iter()
             .filter_map(|(function, ip)| self.span(function, ip))
@@ -661,9 +712,9 @@ impl Rt {
     }
 
     /// The error when every task is waiting for another, found while the
-    /// running task waits (or finishes, if `finished`), as the VM reports
-    /// it.
-    fn deadlock(&self, finished: bool) -> RuntimeError {
+    /// running task, whose stack is `running`, waits (or finishes, if
+    /// `finished`), as the VM reports it.
+    fn deadlock(&self, running: &Stack, finished: bool) -> RuntimeError {
         let mut notes = Vec::new();
         let mut describe = |what: &str, origin: &[Span], stack: &Stack| {
             let (who, mut places) = match origin.last() {
@@ -688,7 +739,7 @@ impl Rt {
             describe(
                 self.scheduler.current_wait(),
                 &self.scheduler.origin(),
-                &self.stack,
+                running,
             );
         }
         for (what, origin, stack) in self.scheduler.waiting() {
@@ -704,11 +755,12 @@ impl Rt {
     }
 }
 
-impl intrinsics::Host for Rt {
+impl intrinsics::Host for Worker {
     type Stack = Stack;
 
     fn parts(&mut self) -> (&mut Heap, &mut Scheduler<Stack>) {
-        (&mut self.heap, &mut self.scheduler)
+        let rt = self.rt();
+        (&mut rt.heap, &mut rt.scheduler)
     }
 
     fn collect_if_wanted(&mut self) {
@@ -716,48 +768,56 @@ impl intrinsics::Host for Rt {
     }
 
     fn call_site(&self) -> Span {
-        // SAFETY: the intrinsic's call is in progress.
-        let calls = unsafe { self.calls(self.call_note, self.call_base) };
+        // SAFETY: the intrinsic's call is in progress, and the runtime is
+        // only read.
+        let (calls, rt) = unsafe {
+            (
+                Runtime::calls(self.call_note, self.call_base),
+                &*self.runtime,
+            )
+        };
         calls
             .first()
-            .and_then(|&(function, ip)| self.span(function, ip))
+            .and_then(|&(function, ip)| rt.span(function, ip))
             .expect("compiled code notes every call")
     }
 
     fn new_stack(&mut self, closure: Gc) -> Stack {
-        self.fiber(closure)
+        self.rt().fiber(closure)
     }
 }
 
 // ---- Called by compiled code ------------------------------------------------
 //
-// Each takes the runtime and pointers to the registers it reads and writes.
-// One that can fail returns a status (see `layout`); one that allocates, or
-// can switch tasks, takes `top`.
+// Each takes the running task's context and pointers to the registers it
+// reads and writes. One that can fail returns a status (see `layout`); one
+// that allocates, or can switch tasks, takes `top`.
 //
-// SAFETY, for all of them: compiled code passes the runtime it was entered
-// with, and pointers into the registers of the running function's window
-// (or its closure's slot, just below it), which no Rust reference covers.
+// SAFETY, for all of them: compiled code passes the context of the task it
+// runs in, whose worker is the one running it, and pointers into the
+// registers of the running function's window (or its closure's slot, just
+// below it), which no Rust reference covers.
 //
-// The two that can switch tasks take the runtime as a pointer and borrow it
-// only between switches: while a task is switched away, the others use the
-// runtime, so no reference to it may be held across a switch.
+// The context is in the task's fiber, which the worker holds, so no
+// reference to the context is held while the worker's running task is
+// used. The two that can switch tasks borrow the worker only between
+// switches: while a task is switched away, the others use it.
 
 /// Start stopping the program for the reason `code`, found at instruction
 /// `ip` of `function` (`u32::MAX` for none: the call that led here is
 /// reported instead).
 #[no_mangle]
-pub unsafe extern "C" fn aja_rt_error(rt: &mut Rt, code: i64, function: u32, ip: u32) {
-    let message = error_message(code);
-    rt.fail(message);
-    aja_rt_at(rt, function, ip);
+pub unsafe extern "C" fn aja_rt_error(cx: *mut Context, code: i64, function: u32, ip: u32) {
+    worker(cx).fail(error_message(code));
+    aja_rt_at(cx, function, ip);
 }
 
 /// Say where the error a runtime function just reported happened.
 #[no_mangle]
-pub unsafe extern "C" fn aja_rt_at(rt: &mut Rt, function: u32, ip: u32) {
-    let span = rt.span(function, ip);
-    if let Some(error) = &mut rt.error {
+pub unsafe extern "C" fn aja_rt_at(cx: *mut Context, function: u32, ip: u32) {
+    let w = worker(cx);
+    let span = w.rt().span(function, ip);
+    if let Some(error) = &mut w.error {
         error.span = error.span.or(span);
     }
 }
@@ -767,61 +827,66 @@ pub unsafe extern "C" fn aja_rt_at(rt: &mut Rt, function: u32, ip: u32) {
 /// put: if a tail call replaced the frame since, that call is what the
 /// trace shows instead, as in the VM.
 #[no_mangle]
-pub unsafe extern "C" fn aja_rt_trace(rt: &mut Rt, function: u32, ip: u32, slot: *const Value) {
+pub unsafe extern "C" fn aja_rt_trace(
+    cx: *mut Context,
+    function: u32,
+    ip: u32,
+    slot: *const Value,
+) {
+    let w = worker(cx);
     // An error with no place yet came from starting the call itself.
-    if let Some(error) = &mut rt.error {
-        if error.span.is_none() {
-            error.span = rt.sites[function as usize].spans.get(&ip).copied();
-            return;
-        }
+    if w.error.as_ref().is_some_and(|e| e.span.is_none()) {
+        let span = w.rt().span(function, ip);
+        w.error.as_mut().expect("checked above").span = span;
+        return;
     }
-    rt.trace(slot, Some((function, ip)));
+    w.trace(slot, Some((function, ip)));
 }
 
 /// Switch from the running task back to [`run`], which runs the others
 /// until this one's next turn. `top` is the end of the window the task is
 /// in.
-unsafe fn switch_away(rt: *mut Rt, why: Yield, top: *const Value) {
-    let fiber: *mut Fiber = &mut **(*rt).stack.0.as_mut().expect("a task is running");
+unsafe fn switch_away(cx: *mut Context, why: Yield, top: *const Value) {
+    let fiber: *mut Fiber = &mut **worker(cx).stack.0.as_mut().expect("a task is running");
     (*fiber).top = top;
-    (*fiber).deferred_calls = (*rt).deferred_calls;
     (*(*fiber).yielder).suspend(why);
 }
 
 /// A safepoint whose count has run out: stop the running task if it has
 /// been cancelled, or else end its turn if another task wants one.
-unsafe fn safepoint(rt: *mut Rt, top: *const Value, in_deferred: bool) -> i64 {
+unsafe fn safepoint(cx: *mut Context, top: *const Value, in_deferred: bool) -> i64 {
     {
-        let rt = &mut *rt;
-        if std::mem::take(&mut rt.at_start) {
-            rt.turn_left = rt.turn_left.map(|left| left - 1);
-            rt.budget = 1;
+        let scheduler = &mut worker(cx).rt().scheduler;
+        let cx = &mut *cx;
+        if std::mem::take(&mut cx.at_start) {
+            cx.turn_left = cx.turn_left.map(|left| left - 1);
+            cx.budget = 1;
             return layout::STATUS_OK;
         }
         // The count ran out for real, or was kept at 1 to get here.
-        let before = rt.turn_left.unwrap_or(1);
-        if rt.stopped(in_deferred) {
-            rt.budget = rt.budget.max(1);
+        let before = cx.turn_left.unwrap_or(1);
+        if cx.stopped(scheduler, in_deferred) {
+            cx.budget = cx.budget.max(1);
             return layout::STATUS_STOPPED;
         }
-        let asked = rt.turn_left.take().is_some();
+        let asked = cx.turn_left.take().is_some();
         if before > 1 {
-            rt.budget = before - 1;
+            cx.budget = before - 1;
             if asked {
-                rt.ask_at_every_safepoint();
+                cx.ask_at_every_safepoint();
             }
             return layout::STATUS_OK;
         }
-        if !rt.scheduler.turn_is_wanted() {
-            rt.budget = rt.scheduler.slice() as i64;
+        if !scheduler.turn_is_wanted() {
+            cx.budget = scheduler.slice() as i64;
             if asked {
-                rt.ask_at_every_safepoint();
+                cx.ask_at_every_safepoint();
             }
             return layout::STATUS_OK;
         }
     }
     // The next turn starts with a new budget.
-    switch_away(rt, Yield::EndTurn, top);
+    switch_away(cx, Yield::EndTurn, top);
     layout::STATUS_OK
 }
 
@@ -830,8 +895,8 @@ unsafe fn safepoint(rt: *mut Rt, top: *const Value, in_deferred: bool) -> i64 {
 /// `flags` has [`layout::IN_DEFERRED`] set if the safepoint is in deferred
 /// code. Returns a status: OK, or stopped if the task was cancelled.
 #[no_mangle]
-pub unsafe extern "C" fn aja_rt_safepoint(rt: *mut Rt, top: *const Value, flags: u64) -> i64 {
-    safepoint(rt, top, flags as i64 & layout::IN_DEFERRED != 0)
+pub unsafe extern "C" fn aja_rt_safepoint(cx: *mut Context, top: *const Value, flags: u64) -> i64 {
+    safepoint(cx, top, flags as i64 & layout::IN_DEFERRED != 0)
 }
 
 /// Start a call of the value in `slot`, whose arguments are in the
@@ -844,7 +909,7 @@ pub unsafe extern "C" fn aja_rt_safepoint(rt: *mut Rt, top: *const Value, flags:
 /// here: returns a status, with its result in `slot` if that is OK.
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_call(
-    rt: *mut Rt,
+    cx: *mut Context,
     slot: *mut Value,
     argc: u64,
     top: *const Value,
@@ -856,7 +921,7 @@ pub unsafe extern "C" fn aja_rt_call(
     let argc = (argc & 0xff) as usize;
     let f = match &*slot {
         Value::Fn(f) => {
-            let code = (*rt).heap.closure(*f).proto.native;
+            let code = worker(cx).rt().heap.closure(*f).proto.native;
             let words = slot.cast::<u8>();
             let word = |offset: i32| words.add(offset as usize).cast::<i64>();
             word(layout::CALL_NOTE_OFFSET).write(note);
@@ -866,27 +931,27 @@ pub unsafe extern "C" fn aja_rt_call(
         }
         Value::Native(_, f) => {
             {
-                let rt = &mut *rt;
+                let w = worker(cx);
                 let args = std::slice::from_raw_parts(slot.add(1), argc);
-                match f(&mut rt.heap, args) {
+                match f(&mut w.rt().heap, args) {
                     Ok(v) => slot.write(v),
                     Err(message) => {
-                        rt.fail(message);
+                        w.fail(message);
                         return layout::STATUS_ERROR as usize;
                     }
                 }
                 // The result is in a register by now.
-                rt.collect_if_wanted(0, top);
+                w.collect_if_wanted(0, top);
                 // A call is a safepoint, unless its result is returned.
                 if is_tail_call {
                     return layout::STATUS_OK as usize;
                 }
-                rt.budget -= 1;
-                if rt.budget > 0 {
+                (*cx).budget -= 1;
+                if (*cx).budget > 0 {
                     return layout::STATUS_OK as usize;
                 }
             }
-            return safepoint(rt, top, in_deferred) as usize;
+            return safepoint(cx, top, in_deferred) as usize;
         }
         Value::Runtime(f) => *f,
         v => internal_error("Fn", v),
@@ -895,73 +960,75 @@ pub unsafe extern "C" fn aja_rt_call(
     // woken, and then finds what it waited for.
     loop {
         {
-            let rt = &mut *rt;
+            let w = worker(cx);
             // A cancelled task stops before an intrinsic, which may be one
             // it was woken from, except before ending a scope, which waits
             // for the scope's tasks to stop first.
-            if f != Intrinsic::CloseScope && rt.stopped(in_deferred) {
+            if f != Intrinsic::CloseScope && (*cx).stopped(&mut w.rt().scheduler, in_deferred) {
                 return layout::STATUS_STOPPED as usize;
             }
-            rt.call_note = note;
-            rt.call_base = base;
-            rt.call_top = top;
+            w.call_note = note;
+            w.call_base = base;
+            w.call_top = top;
             let args = std::slice::from_raw_parts(slot.add(1), argc).to_vec();
-            match intrinsics::call(rt, f, &args) {
+            match intrinsics::call(w, f, &args) {
                 Outcome::Value(v) => {
                     slot.write(v);
-                    rt.collect_if_wanted(0, top);
-                    return if rt.stopped(in_deferred) {
+                    w.collect_if_wanted(0, top);
+                    return if (*cx).stopped(&mut w.rt().scheduler, in_deferred) {
                         layout::STATUS_STOPPED
                     } else {
                         layout::STATUS_OK
                     } as usize;
                 }
                 Outcome::Error(message) => {
-                    rt.fail(message);
+                    w.fail(message);
                     return layout::STATUS_ERROR as usize;
                 }
                 Outcome::Wait => {
-                    let fiber = rt.stack.0.as_mut().expect("a task is running");
+                    let in_deferred = in_deferred || (*cx).deferred_calls > 0;
+                    let fiber = w.stack.0.as_mut().expect("a task is running");
                     fiber.wait_note = note;
                     fiber.wait_base = base;
-                    fiber.waits_in_deferred = in_deferred || rt.deferred_calls > 0;
+                    fiber.waits_in_deferred = in_deferred;
                 }
             }
         }
-        switch_away(rt, Yield::Wait, top);
+        switch_away(cx, Yield::Wait, top);
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_new_cell(
-    rt: &mut Rt,
+    cx: *mut Context,
     dst: *mut Value,
     src: *const Value,
     top: *const Value,
 ) {
-    rt.collect_if_wanted(0, top);
-    let cell = rt.heap.alloc_cell((*src).clone());
+    let w = worker(cx);
+    w.collect_if_wanted(0, top);
+    let cell = w.rt().heap.alloc_cell((*src).clone());
     dst.write(Value::Cell(cell));
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn aja_rt_get_cell(rt: &mut Rt, dst: *mut Value, cell: *const Value) {
+pub unsafe extern "C" fn aja_rt_get_cell(cx: *mut Context, dst: *mut Value, cell: *const Value) {
     let Value::Cell(cell) = &*cell else {
         internal_error("Cell", &*cell);
     };
-    dst.write(rt.heap.cell(*cell).clone());
+    dst.write(worker(cx).rt().heap.cell(*cell).clone());
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn aja_rt_set_cell(rt: &mut Rt, cell: *const Value, src: *const Value) {
+pub unsafe extern "C" fn aja_rt_set_cell(cx: *mut Context, cell: *const Value, src: *const Value) {
     let Value::Cell(cell) = &*cell else {
         internal_error("Cell", &*cell);
     };
-    rt.heap.set_cell(*cell, (*src).clone());
+    worker(cx).rt().heap.set_cell(*cell, (*src).clone());
 }
 
 /// The value the closure in `closure` captured as number `index`.
-unsafe fn upvalue(rt: &Rt, closure: *const Value, index: u64) -> Value {
+unsafe fn upvalue(rt: &Runtime, closure: *const Value, index: u64) -> Value {
     let Value::Fn(f) = &*closure else {
         internal_error("Fn", &*closure);
     };
@@ -970,21 +1037,22 @@ unsafe fn upvalue(rt: &Rt, closure: *const Value, index: u64) -> Value {
 
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_get_upvalue(
-    rt: &mut Rt,
+    cx: *mut Context,
     dst: *mut Value,
     closure: *const Value,
     index: u64,
 ) {
-    dst.write(upvalue(rt, closure, index));
+    dst.write(upvalue(worker(cx).rt(), closure, index));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_get_upvalue_cell(
-    rt: &mut Rt,
+    cx: *mut Context,
     dst: *mut Value,
     closure: *const Value,
     index: u64,
 ) {
+    let rt = worker(cx).rt();
     let Value::Cell(cell) = upvalue(rt, closure, index) else {
         unreachable!("upvalue {index} is not a cell")
     };
@@ -993,11 +1061,12 @@ pub unsafe extern "C" fn aja_rt_get_upvalue_cell(
 
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_set_upvalue_cell(
-    rt: &mut Rt,
+    cx: *mut Context,
     closure: *const Value,
     index: u64,
     src: *const Value,
 ) {
+    let rt = worker(cx).rt();
     let Value::Cell(cell) = upvalue(rt, closure, index) else {
         unreachable!("upvalue {index} is not a cell")
     };
@@ -1008,12 +1077,14 @@ pub unsafe extern "C" fn aja_rt_set_upvalue_cell(
 /// and from the running closure, which is in the slot below them.
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_closure(
-    rt: &mut Rt,
+    cx: *mut Context,
     dst: *mut Value,
     base: *const Value,
     function: u32,
     top: *const Value,
 ) {
+    let w = worker(cx);
+    let rt = w.rt();
     let proto = rt.protos[function as usize].clone();
     let upvalues: Box<[Value]> = proto
         .captures
@@ -1027,46 +1098,50 @@ pub unsafe extern "C" fn aja_rt_closure(
         .collect();
     let itself = proto.captures.iter().position(|c| *c == Capture::Itself);
     // What is captured is still in a register, or in the running closure.
-    rt.collect_if_wanted(upvalues.len() * size_of::<Value>(), top);
-    let f = rt.heap.alloc_closure(Closure { proto, upvalues });
+    w.collect_if_wanted(upvalues.len() * size_of::<Value>(), top);
+    let heap = &mut w.rt().heap;
+    let f = heap.alloc_closure(Closure { proto, upvalues });
     if let Some(i) = itself {
-        rt.heap.set_upvalue(f, i, Value::Fn(f));
+        heap.set_upvalue(f, i, Value::Fn(f));
     }
     dst.write(Value::Fn(f));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_new_data(
-    rt: &mut Rt,
+    cx: *mut Context,
     dst: *mut Value,
     start: *const Value,
     count: u64,
     layout: u32,
     top: *const Value,
 ) {
+    let w = worker(cx);
     let fields: Box<[Value]> = std::slice::from_raw_parts(start, count as usize).into();
-    rt.collect_if_wanted(fields.len() * size_of::<Value>(), top);
+    w.collect_if_wanted(fields.len() * size_of::<Value>(), top);
+    let rt = w.rt();
     let layout = rt.layouts[layout as usize].clone();
     dst.write(Value::Data(rt.heap.alloc_data(layout, fields)));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_new_list(
-    rt: &mut Rt,
+    cx: *mut Context,
     dst: *mut Value,
     start: *const Value,
     count: u64,
     top: *const Value,
 ) {
+    let w = worker(cx);
     let items = std::slice::from_raw_parts(start, count as usize);
-    rt.collect_if_wanted(std::mem::size_of_val(items), top);
+    w.collect_if_wanted(std::mem::size_of_val(items), top);
     let list = items.iter().cloned().collect();
-    dst.write(Value::List(rt.heap.alloc_list(list)));
+    dst.write(Value::List(w.rt().heap.alloc_list(list)));
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_index(
-    rt: &mut Rt,
+    cx: *mut Context,
     dst: *mut Value,
     list: *const Value,
     index: *const Value,
@@ -1074,14 +1149,15 @@ pub unsafe extern "C" fn aja_rt_index(
     let (Value::List(list), Value::Int(i)) = (&*list, &*index) else {
         internal_error("List and Int", &*index);
     };
-    let items = rt.heap.list(*list);
+    let w = worker(cx);
+    let items = w.rt().heap.list(*list);
     match native::in_range(*i, items.len()) {
         Ok(i) => {
             dst.write(items.get(i).unwrap().clone());
             0
         }
         Err(message) => {
-            rt.fail(message);
+            w.fail(message);
             1
         }
     }
@@ -1089,7 +1165,7 @@ pub unsafe extern "C" fn aja_rt_index(
 
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_get_field(
-    rt: &mut Rt,
+    cx: *mut Context,
     dst: *mut Value,
     obj: *const Value,
     index: u64,
@@ -1097,21 +1173,21 @@ pub unsafe extern "C" fn aja_rt_get_field(
     let Value::Data(data) = &*obj else {
         internal_error("Data", &*obj);
     };
-    dst.write(rt.heap.data(*data).1[index as usize].clone());
+    dst.write(worker(cx).rt().heap.data(*data).1[index as usize].clone());
 }
 
 /// Whether the enum value in `obj` is the variant numbered `tag`: 1 or 0.
 #[no_mangle]
-pub unsafe extern "C" fn aja_rt_test_tag(rt: &mut Rt, obj: *const Value, tag: u32) -> i64 {
+pub unsafe extern "C" fn aja_rt_test_tag(cx: *mut Context, obj: *const Value, tag: u32) -> i64 {
     let Value::Data(data) = &*obj else {
         internal_error("Data", &*obj);
     };
-    (rt.heap.data(*data).0.tag == tag) as i64
+    (worker(cx).rt().heap.data(*data).0.tag == tag) as i64
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_add_str(
-    rt: &mut Rt,
+    cx: *mut Context,
     dst: *mut Value,
     a: *const Value,
     b: *const Value,
@@ -1120,42 +1196,44 @@ pub unsafe extern "C" fn aja_rt_add_str(
     let (Value::Str(a), Value::Str(b)) = (&*a, &*b) else {
         internal_error("Str", &*a);
     };
-    let (a, b) = (rt.heap.str(*a), rt.heap.str(*b));
+    let w = worker(cx);
+    let heap = &w.rt().heap;
+    let (a, b) = (heap.str(*a), heap.str(*b));
     if a.len() + b.len() > MAX_STR_LEN {
         let message = format!(
             "string too long: '+' would make a string of {} bytes, but the most is {MAX_STR_LEN}",
             a.len() + b.len()
         );
-        rt.fail(message);
+        w.fail(message);
         return 1;
     }
     let s = [a, b].concat().into_boxed_str();
     // The operands are still in their registers.
-    rt.collect_if_wanted(s.len(), top);
-    dst.write(Value::Str(rt.heap.alloc_str(s)));
+    w.collect_if_wanted(s.len(), top);
+    dst.write(Value::Str(w.rt().heap.alloc_str(s)));
     0
 }
 
 /// Whether `a` and `b` are equal: 1 or 0.
 #[no_mangle]
-pub unsafe extern "C" fn aja_rt_equal(rt: &mut Rt, a: *const Value, b: *const Value) -> i64 {
-    rt.heap.equal(&*a, &*b) as i64
+pub unsafe extern "C" fn aja_rt_equal(cx: *mut Context, a: *const Value, b: *const Value) -> i64 {
+    worker(cx).rt().heap.equal(&*a, &*b) as i64
 }
 
 /// Whether `a` comes before `b`: 1 or 0.
 #[no_mangle]
-pub unsafe extern "C" fn aja_rt_less(rt: &mut Rt, a: *const Value, b: *const Value) -> i64 {
-    rt.heap.compare(&*a, &*b).is_lt() as i64
+pub unsafe extern "C" fn aja_rt_less(cx: *mut Context, a: *const Value, b: *const Value) -> i64 {
+    worker(cx).rt().heap.compare(&*a, &*b).is_lt() as i64
 }
 
 /// Whether `a` comes before `b` or is equal to it: 1 or 0.
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_less_or_equal(
-    rt: &mut Rt,
+    cx: *mut Context,
     a: *const Value,
     b: *const Value,
 ) -> i64 {
-    rt.heap.compare(&*a, &*b).is_le() as i64
+    worker(cx).rt().heap.compare(&*a, &*b).is_le() as i64
 }
 
 /// `a % b` for floats.
@@ -1197,11 +1275,10 @@ pub unsafe extern "C" fn aja_rt_main(
     }
     let main_result = meta.main_result;
     let main = meta.main as usize;
-    // The runtime is never freed: when the program ends with tasks still
-    // waiting, their stacks can't be unwound, and the process is about to
-    // exit anyway.
+    // The runtime and its worker are never freed: when the program ends
+    // with tasks still waiting, their stacks can't be unwound, and the
+    // process is about to exit anyway.
     let rt = Box::into_raw(load(meta, code, enter));
-    (*rt).this = rt;
     // For `aja`'s own tests: collect at every allocation and end every
     // turn at its first safepoint, to flush out code that depends on when
     // either happens.
@@ -1209,8 +1286,17 @@ pub unsafe extern "C" fn aja_rt_main(
         (*rt).heap.stress = true;
         (*rt).scheduler.stress = true;
     }
+    let worker = Box::into_raw(Box::new(Worker {
+        runtime: rt,
+        stack: Stack::default(),
+        error: None,
+        last_call: None,
+        call_note: 0,
+        call_base: std::ptr::null(),
+        call_top: std::ptr::null(),
+    }));
 
-    let result = run(rt, main).and_then(|value| {
+    let result = run(worker, main).and_then(|value| {
         let rt = &*rt;
         match (main_result, &value) {
             // `Result::Err` is the second variant.
@@ -1246,54 +1332,55 @@ pub unsafe extern "C" fn aja_rt_main(
 /// that stopped the program.
 ///
 /// The running task's fiber runs until the task waits, ends its turn, or
-/// finishes; then the scheduler puts the next task's stack in
-/// [`Rt::stack`], and that one runs.
-unsafe fn run(rt: *mut Rt, main: usize) -> Result<Value, RuntimeError> {
+/// finishes; then the scheduler puts the next task's stack in the worker's
+/// [`Worker::stack`], and that one runs.
+unsafe fn run(worker: *mut Worker, main: usize) -> Result<Value, RuntimeError> {
+    let rt = (*worker).runtime;
     {
         let rt = &mut *rt;
         let Value::Fn(f) = rt.globals[main] else {
             unreachable!("'main' is a function");
         };
         let stack = rt.fiber(f);
-        rt.scheduler.spawn(stack, None, None, Rc::from(Vec::new()));
-        rt.scheduler.start(&mut rt.stack);
+        rt.scheduler.spawn(stack, None, None, Arc::from(Vec::new()));
+        rt.scheduler.start(&mut (*worker).stack);
     }
     loop {
-        (*rt).begin_turn();
-        // No reference to the runtime is held while the task runs.
-        let fiber: *mut Fiber = &mut **(*rt).stack.0.as_mut().expect("a task is running");
+        (*worker).begin_turn();
+        // No reference to the worker or the runtime is held while the task
+        // runs.
+        let fiber: *mut Fiber = &mut **(*worker).stack.0.as_mut().expect("a task is running");
         let coroutine: *mut Coroutine<(), Yield, i64, Memory> =
             (*fiber).coroutine.as_mut().expect("a fiber has its code");
         let outcome = (*coroutine).resume(());
 
-        let rt = &mut *rt;
+        let (w, rt) = (&mut *worker, &mut *rt);
         let next = match outcome {
             CoroutineResult::Yield(Yield::EndTurn) => {
-                rt.scheduler.end_turn(&mut rt.stack);
+                rt.scheduler.end_turn(&mut w.stack);
                 continue;
             }
-            CoroutineResult::Yield(Yield::Wait) => match rt.scheduler.wait(&mut rt.stack) {
+            CoroutineResult::Yield(Yield::Wait) => match rt.scheduler.wait(&mut w.stack) {
                 Next::Switched => continue,
                 Next::Finished | Next::Deadlock => {
-                    let mut error = rt.deadlock(false);
-                    error.span = rt.stack.0.as_ref().and_then(|f| rt.waiting_at(f));
+                    let mut error = rt.deadlock(&w.stack, false);
+                    error.span = w.stack.0.as_ref().and_then(|f| rt.waiting_at(f));
                     return Err(error);
                 }
             },
             CoroutineResult::Return(layout::STATUS_OK) => {
                 let value = (*(*fiber).regs).clone();
-                rt.scheduler
-                    .finish(Some(value), &mut rt.heap, &mut rt.stack)
+                rt.scheduler.finish(Some(value), &mut rt.heap, &mut w.stack)
             }
             // A cancelled task has left its last frame.
             CoroutineResult::Return(layout::STATUS_STOPPED) => {
-                rt.scheduler.finish(None, &mut rt.heap, &mut rt.stack)
+                rt.scheduler.finish(None, &mut rt.heap, &mut w.stack)
             }
             CoroutineResult::Return(_) => {
                 // No call led to the task's function, but a tail call may
                 // have replaced it.
-                rt.trace((*fiber).regs, None);
-                let mut error = rt.error.take().expect("a failed task left its error");
+                w.trace((*fiber).regs, None);
+                let mut error = w.error.take().expect("a failed task left its error");
                 // Where the task was spawned, and the tasks it came from,
                 // lead back to `main`.
                 error.notes = rt
@@ -1312,7 +1399,7 @@ unsafe fn run(rt: *mut Rt, main: usize) -> Result<Value, RuntimeError> {
         match next {
             Next::Switched => {}
             Next::Finished => break,
-            Next::Deadlock => return Err((*rt).deadlock(true)),
+            Next::Deadlock => return Err(rt.deadlock(&w.stack, true)),
         }
     }
     Ok((*rt).scheduler.take_results().swap_remove(0))
@@ -1321,7 +1408,7 @@ unsafe fn run(rt: *mut Rt, main: usize) -> Result<Value, RuntimeError> {
 /// Set up the runtime for the program `meta` describes: its globals (the
 /// built-ins, native functions, and top-level functions) and string
 /// literals.
-fn load(meta: Meta, code: &[usize], enter: Enter) -> Box<Rt> {
+fn load(meta: Meta, code: &[usize], enter: Enter) -> Box<Runtime> {
     let mut heap = Heap::new();
     let native = |name: &str| {
         if let Some(f) = Intrinsic::named(name) {
@@ -1342,7 +1429,7 @@ fn load(meta: Meta, code: &[usize], enter: Enter) -> Box<Rt> {
     let mut protos = Vec::new();
     let mut sites = Vec::new();
     for (f, &native) in meta.functions.into_iter().zip(code) {
-        let proto = Rc::new(Proto {
+        let proto = Arc::new(Proto {
             name: f.name.map(Id::from),
             signature: f.signature,
             arity: f.arity,
@@ -1388,7 +1475,7 @@ fn load(meta: Meta, code: &[usize], enter: Enter) -> Box<Rt> {
         .layouts
         .into_iter()
         .map(|l| {
-            Rc::new(Layout {
+            Arc::new(Layout {
                 name: l.name,
                 tag: l.tag,
                 fields: l
@@ -1398,15 +1485,8 @@ fn load(meta: Meta, code: &[usize], enter: Enter) -> Box<Rt> {
         })
         .collect();
 
-    Box::new(Rt {
-        regs_limit: std::ptr::null_mut(),
-        stack_limit: 0,
-        globals_ptr: globals.as_mut_ptr(),
-        literals_ptr: literals.as_mut_ptr(),
-        budget: 0,
-        deferred_calls: 0,
+    Box::new(Runtime {
         heap,
-        stack: Stack::default(),
         scheduler: Scheduler::new(),
         globals,
         literals,
@@ -1418,14 +1498,6 @@ fn load(meta: Meta, code: &[usize], enter: Enter) -> Box<Rt> {
             .into_iter()
             .map(|id| Source::File(id as u16))
             .collect(),
-        error: None,
-        last_call: None,
-        turn_left: None,
-        at_start: false,
-        call_note: 0,
-        call_base: std::ptr::null(),
-        call_top: std::ptr::null(),
-        this: std::ptr::null_mut(),
         enter,
     })
 }
@@ -1436,14 +1508,26 @@ mod tests {
     use std::mem::offset_of;
 
     #[test]
-    fn the_runtime_is_laid_out_as_compiled_code_expects() {
-        assert_eq!(offset_of!(Rt, regs_limit), layout::RT_REGS_LIMIT as usize);
-        assert_eq!(offset_of!(Rt, stack_limit), layout::RT_STACK_LIMIT as usize);
-        assert_eq!(offset_of!(Rt, globals_ptr), layout::RT_GLOBALS as usize);
-        assert_eq!(offset_of!(Rt, literals_ptr), layout::RT_LITERALS as usize);
-        assert_eq!(offset_of!(Rt, budget), layout::RT_BUDGET as usize);
+    fn the_context_is_laid_out_as_compiled_code_expects() {
         assert_eq!(
-            offset_of!(Rt, deferred_calls),
+            offset_of!(Context, regs_limit),
+            layout::RT_REGS_LIMIT as usize
+        );
+        assert_eq!(
+            offset_of!(Context, stack_limit),
+            layout::RT_STACK_LIMIT as usize
+        );
+        assert_eq!(
+            offset_of!(Context, globals_ptr),
+            layout::RT_GLOBALS as usize
+        );
+        assert_eq!(
+            offset_of!(Context, literals_ptr),
+            layout::RT_LITERALS as usize
+        );
+        assert_eq!(offset_of!(Context, budget), layout::RT_BUDGET as usize);
+        assert_eq!(
+            offset_of!(Context, deferred_calls),
             layout::RT_DEFERRED_CALLS as usize
         );
     }

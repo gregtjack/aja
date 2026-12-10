@@ -21,7 +21,7 @@ use std::{
     cmp::Ordering,
     collections::HashSet,
     hash::{DefaultHasher, Hash, Hasher},
-    rc::Rc,
+    sync::Arc,
 };
 
 use super::{
@@ -47,7 +47,7 @@ impl std::fmt::Display for Gc {
 /// A function value: compiled code plus the values it captured (a cell, for
 /// a captured `var`).
 pub struct Closure {
-    pub proto: Rc<Proto>,
+    pub proto: Arc<Proto>,
     pub upvalues: Box<[Value]>,
 }
 
@@ -56,7 +56,7 @@ enum Obj {
     /// A captured variable.
     Cell(Value),
     /// A struct or enum value. Its fields never change after it is made.
-    Data(Rc<Layout>, Box<[Value]>),
+    Data(Arc<Layout>, Box<[Value]>),
     /// A string. Its contents never change after it is made.
     Str(Box<str>),
     /// A list. It never changes after it is made, but shares parts with
@@ -212,7 +212,7 @@ impl Heap {
         self.alloc(Obj::Cell(value))
     }
 
-    pub fn alloc_data(&mut self, layout: Rc<Layout>, fields: Box<[Value]>) -> Gc {
+    pub fn alloc_data(&mut self, layout: Arc<Layout>, fields: Box<[Value]>) -> Gc {
         self.alloc(Obj::Data(layout, fields))
     }
 

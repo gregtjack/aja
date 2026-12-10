@@ -11,7 +11,7 @@
 //! [`scheduler`]). Each has its own frames and registers, and so its own
 //! stack limit.
 
-use std::{mem::size_of, rc::Rc};
+use std::{mem::size_of, sync::Arc};
 
 use crate::{
     ast::{Id, Source, Span},
@@ -48,7 +48,7 @@ pub fn native_implemented(name: &str) -> bool {
 pub struct Frame {
     closure: Gc,
     /// The closure's code, kept here to avoid a heap lookup per instruction.
-    proto: Rc<Proto>,
+    proto: Arc<Proto>,
     /// The next instruction to run. Only up to date for frames other than
     /// the innermost one, which keeps its own copy while it runs.
     ip: usize,
@@ -59,7 +59,7 @@ pub struct Frame {
     /// If a tail call replaced this frame's original function, the tail call
     /// instruction (the calling function's code and the instruction's
     /// index), for error traces.
-    tail_call: Option<(Rc<Proto>, usize)>,
+    tail_call: Option<(Arc<Proto>, usize)>,
 }
 
 /// A task's call stack in the VM.
@@ -74,7 +74,7 @@ pub struct Stack {
 impl Stack {
     /// The stack of a task about to call `closure`, whose code is `proto`
     /// and which takes no arguments.
-    fn new(closure: Gc, proto: Rc<Proto>) -> Stack {
+    fn new(closure: Gc, proto: Arc<Proto>) -> Stack {
         Stack {
             regs: vec![Value::Void; proto.num_regs as usize],
             frames: vec![Frame {
@@ -283,7 +283,7 @@ impl Vm {
     }
 
     /// Define top-level functions in their global slots.
-    fn load_functions(&mut self, functions: &[(u32, Rc<Proto>)]) {
+    fn load_functions(&mut self, functions: &[(u32, Arc<Proto>)]) {
         for (slot, proto) in functions {
             let f = self.alloc_closure(proto.clone(), Box::new([]));
             self.set_global(*slot, Value::Fn(f));
@@ -327,7 +327,7 @@ impl Vm {
     // Allocation may collect, so every value still in use must be in a
     // register, global, or frame, or passed in, when these are called.
 
-    fn alloc_closure(&mut self, proto: Rc<Proto>, upvalues: Box<[Value]>) -> Gc {
+    fn alloc_closure(&mut self, proto: Arc<Proto>, upvalues: Box<[Value]>) -> Gc {
         if self
             .heap
             .wants_collection(upvalues.len() * size_of::<Value>())
@@ -341,7 +341,7 @@ impl Vm {
         self.heap.alloc_closure(Closure { proto, upvalues })
     }
 
-    fn alloc_data(&mut self, layout: Rc<Layout>, fields: Box<[Value]>) -> Gc {
+    fn alloc_data(&mut self, layout: Arc<Layout>, fields: Box<[Value]>) -> Gc {
         if self
             .heap
             .wants_collection(fields.len() * size_of::<Value>())
@@ -430,8 +430,12 @@ impl Vm {
         self.scheduler.clear();
         for &closure in closures {
             let proto = self.heap.closure(closure).proto.clone();
-            self.scheduler
-                .spawn(Stack::new(closure, proto), None, None, Rc::from(Vec::new()));
+            self.scheduler.spawn(
+                Stack::new(closure, proto),
+                None,
+                None,
+                Arc::from(Vec::new()),
+            );
         }
         self.scheduler.start(&mut self.stack);
         let result = self.execute();
@@ -1038,7 +1042,7 @@ impl Vm {
         let mut trace: Vec<TraceEntry> = Vec::new();
         let mut last: Option<(*const Proto, usize)> = None;
         for (proto, at) in calls {
-            let key = (Rc::as_ptr(proto), at);
+            let key = (Arc::as_ptr(proto), at);
             if last == Some(key) {
                 trace.last_mut().unwrap().count += 1;
                 continue;

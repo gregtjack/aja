@@ -211,17 +211,34 @@ today, the same every run.
    replays one. A task that keeps others waiting for 1,000 steps drops
    in priority, since PCT assumes every task finishes on its own and an
    Aja task may run until another cancels it.
-2. **Split the runtime into shared and per-worker parts.** `Rt` becomes
-   a shared `Runtime` (code, globals, literals, scheduler state) and a
-   per-worker `Worker` (the fields compiled code reads at fixed offsets,
-   the running task). Compiled code gets the `Worker` where it gets the
-   `Rt` now. `Proto` and `Layout` go behind `Arc`; scope, task, and
-   channel state behind locks. Still one thread.
+2. **Split the runtime into shared and per-worker parts.** ✅ The
+   native `Rt` is now three things:
+   - a `Runtime` that the workers will share: the heap, the scheduler,
+     globals, literals, and code;
+   - a `Worker` for each OS thread: the task it is running, and an
+     error on its way out;
+   - a `Context` for each task, kept in its fiber: the fields compiled
+     code reads at fixed offsets (register and stack limits, budget,
+     deferred calls), the task's turn state, and the worker running it.
+
+   Compiled code gets the task's `Context`, not the `Worker` as first
+   planned: it keeps the pointer in the frames on the task's machine
+   stack, which go wherever the task goes, so a task that moves to
+   another thread must keep pointing at the same thing. Its context is
+   pointed at the new worker when the turn starts. `Proto`, `Layout`,
+   and the spawn sites the scheduler keeps are behind `Arc`. The
+   benchmarks (`fib`, a channel ping-pong, and allocating closures and
+   structs) are unchanged, within 1%. The locks for scope, task, and
+   channel state wait for step 3: they only matter once the heap is
+   shared, and how they are taken depends on how it is shared.
 3. **Several workers, one shared heap that stops every thread to
    collect.** Local queues, stealing, the next slot, per-worker timers,
    the shared poller, the deadlock check, the blocking pool. This is a
    complete, correct M:N runtime, and the baseline every later step is
-   measured and tested against.
+   measured and tested against. The scope, task, and channel state goes
+   behind locks, and the nodes of lists, maps, and sorted maps, which
+   are `Rc`s outside the heap, become `Arc`s until step 4 moves them
+   into it, since tasks on different threads share them.
 4. **Task heaps, promoting to the shared heap.** Collection nodes become
    heap objects; each task allocates into and collects its own heap;
    `spawn`, `send`, and `join` promote. The shared heap still stops

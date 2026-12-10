@@ -16,7 +16,7 @@
 //! of the functions' addresses, and a `main` that hands both to the
 //! runtime.
 
-use std::{collections::HashMap, rc::Rc};
+use std::{collections::HashMap, sync::Arc};
 
 use cranelift_codegen::{
     ir::{
@@ -80,7 +80,7 @@ pub fn compile(program: &Compiled, files: &Files) -> Result<Vec<u8>, String> {
         by_proto: functions
             .iter()
             .enumerate()
-            .map(|(i, f)| (Rc::as_ptr(&f.proto), i as u32))
+            .map(|(i, f)| (Arc::as_ptr(&f.proto), i as u32))
             .collect(),
         ids,
         layouts: Vec::new(),
@@ -191,12 +191,12 @@ fn host() -> Result<OwnedTargetIsa, String> {
 /// A function to compile: a top-level one, with its global slot, or a
 /// closure.
 struct Function {
-    proto: Rc<Proto>,
+    proto: Arc<Proto>,
     slot: Option<u32>,
 }
 
 /// List `proto` and the closures inside it, outermost first.
-fn flatten(proto: &Rc<Proto>, slot: Option<u32>, out: &mut Vec<Function>) {
+fn flatten(proto: &Arc<Proto>, slot: Option<u32>, out: &mut Vec<Function>) {
     out.push(Function {
         proto: proto.clone(),
         slot,
@@ -206,7 +206,8 @@ fn flatten(proto: &Rc<Proto>, slot: Option<u32>, out: &mut Vec<Function>) {
     }
 }
 
-/// The signature of every compiled Aja function: the runtime and the
+/// The signature of every compiled Aja function: the running task's
+/// context (an `rt::Context`, which leads to the runtime) and the
 /// function's register window, to a status. The `tail` calling convention
 /// is what lets one tail-call another.
 fn function_signature(module: &ObjectModule) -> Signature {
@@ -295,15 +296,15 @@ struct ModuleCx {
     /// Each function's number.
     by_proto: HashMap<*const Proto, u32>,
     /// The layouts `NewData` instructions use, by number.
-    layouts: Vec<Rc<Layout>>,
+    layouts: Vec<Arc<Layout>>,
     layout_numbers: HashMap<*const Layout, u32>,
 }
 
 impl ModuleCx {
-    fn layout(&mut self, layout: &Rc<Layout>) -> u32 {
+    fn layout(&mut self, layout: &Arc<Layout>) -> u32 {
         *self
             .layout_numbers
-            .entry(Rc::as_ptr(layout))
+            .entry(Arc::as_ptr(layout))
             .or_insert_with(|| {
                 self.layouts.push(layout.clone());
                 self.layouts.len() as u32 - 1
@@ -467,6 +468,7 @@ struct FnCx<'a, 'b> {
     proto: &'a Proto,
     /// This function's number.
     index: u32,
+    /// The running task's context, which every runtime function takes.
     rt: Value,
     base: Value,
     runtime: RuntimeRefs,
@@ -964,7 +966,7 @@ impl<'a, 'b> FnCx<'a, 'b> {
                 self.b.ins().call(r.set_upvalue_cell, &[rt, f, i, s]);
             }
             Op::Closure { dst, proto } => {
-                let inner = Rc::as_ptr(&self.proto.protos[proto as usize]);
+                let inner = Arc::as_ptr(&self.proto.protos[proto as usize]);
                 let number = self.cx.by_proto[&inner];
                 let (d, top) = (self.addr(dst), self.top());
                 let f = self.b.ins().iconst(I32, number as i64);

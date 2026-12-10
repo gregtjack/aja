@@ -44,7 +44,8 @@ pub fn site_of(note: i64) -> Option<(u32, u32)> {
     Some((function.checked_sub(1)?, note as u32))
 }
 
-/// The fields at the start of [`crate::rt::Rt`]: pointers, then counters.
+/// The fields at the start of [`crate::rt::Context`], the running task's
+/// context, which compiled code is given: pointers, then counters.
 pub const RT_REGS_LIMIT: i32 = 0;
 pub const RT_STACK_LIMIT: i32 = 8;
 pub const RT_GLOBALS: i32 = 16;

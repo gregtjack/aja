@@ -47,7 +47,7 @@
 use std::{
     cmp::Reverse,
     collections::{BinaryHeap, VecDeque},
-    rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -222,7 +222,7 @@ struct Task<S> {
     cancel: Cancel,
     /// Where it and the tasks it was spawned from were spawned, outermost
     /// first; empty for the tasks a run starts with.
-    origin: Rc<[Span]>,
+    origin: Arc<[Span]>,
     /// Its priority, while a schedule is explored: the runnable task with
     /// the highest runs. 0 otherwise.
     priority: u64,
@@ -500,7 +500,7 @@ impl<S: TaskStack> Scheduler<S> {
         stack: S,
         handle: Option<Gc>,
         scope: Option<Gc>,
-        origin: Rc<[Span]>,
+        origin: Arc<[Span]>,
     ) -> TaskId {
         let task = Task {
             stack,
@@ -597,7 +597,7 @@ impl<S: TaskStack> Scheduler<S> {
     }
 
     /// Where the running task and those it was spawned from were spawned.
-    pub fn origin(&self) -> Rc<[Span]> {
+    pub fn origin(&self) -> Arc<[Span]> {
         self.tasks[self.current].origin.clone()
     }
 

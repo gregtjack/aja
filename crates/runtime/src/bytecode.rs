@@ -9,7 +9,7 @@
 //! adds ints or floats, so the compiler emits `AddI` or `AddF` and the VM never
 //! inspects operand types to choose what to do.
 
-use std::{collections::HashMap, fmt, rc::Rc};
+use std::{collections::HashMap, fmt, sync::Arc};
 
 use crate::ast::{Id, Span};
 
@@ -446,9 +446,9 @@ pub struct Proto {
     /// The source span each instruction came from, for error messages.
     pub spans: Vec<Span>,
     /// Closures defined inside this function.
-    pub protos: Vec<Rc<Proto>>,
+    pub protos: Vec<Arc<Proto>>,
     /// The struct and variant layouts `NewData` instructions refer to.
-    pub layouts: Vec<Rc<Layout>>,
+    pub layouts: Vec<Arc<Layout>>,
     /// The values a closure made from this proto captures, in upvalue order.
     pub captures: Vec<Capture>,
     /// For `Call` instructions whose callee is a name, that name (by
