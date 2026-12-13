@@ -48,6 +48,7 @@ The `aja` tool has a command for each thing you do with a program
 | Command | What it does |
 |---|---|
 | `aja run main.aja [args]` | Compiles the program to a native executable, runs it with `args`, and removes the executable afterwards. Needs a C compiler, `cc`, to link. |
+| `aja profile [--html PATH] main.aja [args]` | Runs the program on the bytecode interpreter and writes a [runtime profile](#profiling) to stderr or an HTML file. |
 | `aja build main.aja [-o out]` | Compiles the program to a native executable and keeps it. Needs `cc` too. |
 | `aja check main.aja` | Type-checks the program and the modules it imports, and prints the errors. Runs nothing; prints nothing if there are none. |
 | `aja test main.aja [filter]` | Runs the `test` blocks in the program and the modules it imports (see [Tests](#tests)), or only those whose names contain `filter`, on the bytecode interpreter. A test that starts tasks runs in many schedules. |
@@ -74,6 +75,49 @@ Run the tests:
 ```bash
 cargo test
 ```
+
+### Profiling
+
+```bash
+cargo run --release -- profile examples/tasks.aja
+```
+
+`aja profile` lists functions and closures across all tasks, busiest first.
+**Self ms** is wall time in that function, excluding calls to other Aja
+functions. **Self %** is its share of the whole run. Native operations and
+garbage collection count toward the calling function; time the scheduler
+spends waiting for work is shown separately. Compilation is excluded.
+
+Use **calls** (including tail calls) and **instructions** (bytecode operations
+executed) to distinguish repeated calls from expensive loops. Each location
+points to the function's first instruction. Timings include profiler overhead
+and describe the interpreter, not the native executable built by `aja build`.
+
+By default the report goes to stderr. To write a standalone HTML report
+instead, put `--html` before the program name:
+
+```bash
+aja profile --html profile.html examples/tasks.aja
+```
+
+Open `profile.html` in a browser to explore the flamegraph offline. Read it
+from the top down: each frame sits below its caller, and its width includes
+time spent in callees. Tasks start at the root, and tail calls replace their
+caller. The graph groups repeated paths rather than showing a timeline.
+Use the mouse wheel over the graph to zoom around the pointer, drag to pan,
+or click a frame to fit its width. Shift-scroll to move through deep stacks.
+Press Escape or click **Reset zoom** to see the full run again.
+Drag the divider to resize the panes. Filter the table by function or file,
+click a column to sort, or select a function name to highlight its frames.
+The graph shows up to 128 stack levels; the table includes every level.
+
+Both formats preserve program output and include work up to a runtime error.
+
+The [report UI](crates/aja/profile-ui) uses Svelte. Cargo embeds the checked-in
+`bundle.js`, so Node is only needed to edit the UI. After changing the Svelte
+components or JavaScript, run `npm ci` and `npm run build` in
+`crates/aja/profile-ui`, then rebuild Aja. Include the regenerated bundle
+with your changes.
 
 ### Editors
 

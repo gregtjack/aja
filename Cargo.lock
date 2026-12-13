@@ -33,6 +33,7 @@ dependencies = [
  "cranelift-object",
  "ecow",
  "libc",
+ "serde_json",
  "tracing",
  "tracing-subscriber",
 ]

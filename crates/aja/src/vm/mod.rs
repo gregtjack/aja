@@ -19,6 +19,7 @@ use crate::{
 };
 
 pub mod compile;
+mod profile;
 pub use aja_runtime::{
     bytecode, hamt, heap, internal_error, intrinsics, list, native,
     native::{set_args, OUTPUT_CLOSED},
@@ -26,6 +27,7 @@ pub use aja_runtime::{
     scheduler::Intrinsic,
     sorted, value, Note, RuntimeError, TraceEntry, DEFAULT_STACK_LIMIT,
 };
+pub use profile::Profile;
 
 #[cfg(test)]
 mod tests;
@@ -65,6 +67,8 @@ pub struct Frame {
 /// A task's call stack in the VM.
 #[derive(Default)]
 pub struct Stack {
+    /// Current call path in the profiler, carried along on task switches.
+    profile_node: usize,
     /// The registers, every call's window one after another.
     regs: Vec<Value>,
     /// The calls in progress.
@@ -76,6 +80,7 @@ impl Stack {
     /// and which takes no arguments.
     fn new(closure: Gc, proto: Arc<Proto>) -> Stack {
         Stack {
+            profile_node: 0,
             regs: vec![Value::Void; proto.num_regs as usize],
             frames: vec![Frame {
                 closure,
@@ -115,7 +120,12 @@ impl intrinsics::Host for Vm {
     }
 
     fn new_stack(&mut self, closure: Gc) -> Stack {
-        Stack::new(closure, self.heap.closure(closure).proto.clone())
+        let proto = self.heap.closure(closure).proto.clone();
+        let mut stack = Stack::new(closure, proto);
+        if let Some(profile) = &mut self.profile {
+            profile.spawn(&mut stack);
+        }
+        stack
     }
 }
 
@@ -128,6 +138,7 @@ pub struct Vm {
     stack: Stack,
     /// The other tasks, and which runs next.
     scheduler: Scheduler<Stack>,
+    profile: Option<Box<Profile>>,
     /// The most memory, in bytes, each task's call stack may use.
     pub stack_limit: usize,
     /// The program's standard library files (see [`Compiled::library`]).
@@ -161,6 +172,7 @@ impl Vm {
             literals: Vec::new(),
             stack: Stack::default(),
             scheduler: Scheduler::new(),
+            profile: None,
             stack_limit: DEFAULT_STACK_LIMIT,
             library: Vec::new(),
         }
@@ -170,6 +182,10 @@ impl Vm {
     /// its result.
     pub fn run_program(&mut self, program: &Compiled) -> Result<Value, RuntimeError> {
         self.load_program(program);
+        self.run_main(program)
+    }
+
+    fn run_main(&mut self, program: &Compiled) -> Result<Value, RuntimeError> {
         let main = program.main.expect("a program to run has a 'main'");
         let value = self.run_slot(main)?;
         match program.main_result {
@@ -386,6 +402,7 @@ impl Vm {
 
     /// Collect, keeping `extra` and everything it reaches alive too.
     fn collect_garbage_with(&mut self, extra: Vec<Gc>) {
+        let started = self.profile.as_ref().map(|_| std::time::Instant::now());
         // Every task's registers and frames, the running one's included.
         // Registers above every frame's window hold only dead values; inside
         // one, a register not yet written may hold a stale handle (see
@@ -407,6 +424,10 @@ impl Vm {
                 .chain(&self.literals),
             roots,
         );
+        if let (Some(profile), Some(started)) = (&mut self.profile, started) {
+            profile.collections += 1;
+            profile.gc_time += started.elapsed();
+        }
     }
 
     fn set_global(&mut self, slot: u32, value: Value) {
@@ -430,12 +451,12 @@ impl Vm {
         self.scheduler.clear();
         for &closure in closures {
             let proto = self.heap.closure(closure).proto.clone();
-            self.scheduler.spawn(
-                Stack::new(closure, proto),
-                None,
-                None,
-                Arc::from(Vec::new()),
-            );
+            let mut stack = Stack::new(closure, proto);
+            if let Some(profile) = &mut self.profile {
+                profile.call(&mut stack);
+            }
+            self.scheduler
+                .spawn(stack, None, None, Arc::from(Vec::new()));
         }
         self.scheduler.start(&mut self.stack);
         let result = self.execute();
@@ -460,6 +481,14 @@ impl Vm {
         let mut ip = frame.ip;
         let mut budget = self.scheduler.slice();
 
+        // Waiting or finishing can block until a timer or I/O wakes a task.
+        macro_rules! scheduling {
+            () => {
+                if let Some(profile) = &mut self.profile {
+                    profile.switch(None);
+                }
+            };
+        }
         // Pick up where the innermost frame is, after a switch.
         macro_rules! load {
             () => {{
@@ -488,8 +517,12 @@ impl Vm {
                         load!();
                         break;
                     }
+                    if let Some(profile) = &self.profile {
+                        profile.leave(&mut self.stack);
+                    }
                     self.stack.frames.pop();
                     if self.stack.frames.is_empty() {
+                        scheduling!();
                         let next = self.scheduler.finish(None, &mut self.heap, &mut self.stack);
                         match next {
                             Next::Switched => {
@@ -532,6 +565,7 @@ impl Vm {
                     if budget == 0 {
                         budget = self.scheduler.slice();
                         self.stack.frames.last_mut().unwrap().ip = ip;
+                        scheduling!();
                         if self.scheduler.end_turn(&mut self.stack) {
                             load!();
                         }
@@ -595,8 +629,12 @@ impl Vm {
         macro_rules! ret {
             ($v:expr) => {{
                 let v = $v;
+                if let Some(profile) = &self.profile {
+                    profile.leave(&mut self.stack);
+                }
                 let done = self.stack.frames.pop().unwrap();
                 if self.stack.frames.is_empty() {
+                    scheduling!();
                     let next = self
                         .scheduler
                         .finish(Some(v), &mut self.heap, &mut self.stack);
@@ -619,6 +657,7 @@ impl Vm {
         macro_rules! wait {
             () => {{
                 self.stack.frames.last_mut().unwrap().ip = ip - 1;
+                scheduling!();
                 match self.scheduler.wait(&mut self.stack) {
                     Next::Switched => {
                         load!();
@@ -640,6 +679,9 @@ impl Vm {
         }
 
         loop {
+            if let Some(profile) = &mut self.profile {
+                profile.instruction(&proto, self.stack.profile_node);
+            }
             let op = proto.code[ip];
             ip += 1;
             match op {
@@ -911,6 +953,9 @@ impl Vm {
                         proto = callee_proto;
                         base = new_base;
                         ip = 0;
+                        if let Some(profile) = &mut self.profile {
+                            profile.call(&mut self.stack);
+                        }
                         safepoint!(None);
                     }
                     Value::Native(_, f) => {
@@ -966,6 +1011,10 @@ impl Vm {
                         closure = f;
                         proto = callee_proto;
                         ip = 0;
+                        if let Some(profile) = &mut self.profile {
+                            profile.leave(&mut self.stack);
+                            profile.call(&mut self.stack);
+                        }
                         safepoint!(None);
                     }
                     Value::Native(_, f) => {

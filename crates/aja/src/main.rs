@@ -48,6 +48,17 @@ enum Command {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Run on the bytecode interpreter and report a runtime profile
+    Profile {
+        /// Write a standalone HTML report instead of printing the profile to stderr
+        #[arg(long, value_name = "PATH")]
+        html: Option<PathBuf>,
+        /// Source file
+        file: PathBuf,
+        /// Arguments for the program, which `std::env::args` gives it
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Type-check a program without running it
     Check {
         /// Source file
@@ -424,6 +435,10 @@ fn main() -> ExitCode {
     match cli.command {
         Some(Command::Build { file, output }) => return build(&file, output),
         Some(Command::Run { file, args }) => return run(&file, &args),
+        Some(Command::Profile { file, args, html }) => {
+            let output = html.map_or(ProfileOutput::Stderr, ProfileOutput::Html);
+            return interpret(&file, args, Some(output));
+        }
         Some(Command::Check { file }) => return check_only(&file),
         Some(Command::Test {
             file,
@@ -459,14 +474,23 @@ fn main() -> ExitCode {
         None => {}
     }
 
-    vm::set_args(cli.args);
     let Some(file) = cli.file else {
         // REPL mode
         run_repl();
         return ExitCode::SUCCESS;
     };
 
-    let (files, program) = load(&file);
+    interpret(&file, cli.args, None)
+}
+
+enum ProfileOutput {
+    Stderr,
+    Html(PathBuf),
+}
+
+fn interpret(file: &Path, args: Vec<String>, profile: Option<ProfileOutput>) -> ExitCode {
+    vm::set_args(args);
+    let (files, program) = load(file);
     let program = match program {
         Ok(program) => program,
         Err(errors) => {
@@ -475,7 +499,28 @@ fn main() -> ExitCode {
         }
     };
 
-    match Vm::new().run_program(&program) {
+    let mut vm = Vm::new();
+    let result = if let Some(output) = profile {
+        let (result, report) = vm.profile_program(&program);
+        match output {
+            ProfileOutput::Stderr => eprint!("{}", report.render(&files)),
+            ProfileOutput::Html(path) => {
+                if let Err(error) = std::fs::write(&path, report.render_html(&files)) {
+                    eprintln!(
+                        "error: could not write profile to '{}': {error}",
+                        path.display()
+                    );
+                    if result.is_ok() {
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        }
+        result
+    } else {
+        vm.run_program(&program)
+    };
+    match result {
         Ok(_) => ExitCode::SUCCESS,
         // Whoever was reading has all they wanted, so there's nothing to
         // report; the status is that of a program stopped by SIGPIPE.

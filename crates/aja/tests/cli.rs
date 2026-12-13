@@ -1,4 +1,4 @@
-//! The `aja` tool's commands: `run`, `check`, `test`, and `repl`.
+//! The `aja` tool's commands: `run`, `profile`, `check`, `test`, and `repl`.
 //! (`build` is in `aot.rs`.)
 
 use std::{
@@ -67,6 +67,78 @@ fn run(command: &mut Command, input: &str) -> (String, String, Option<i32>) {
         String::from_utf8_lossy(&stderr).into_owned(),
         status.code(),
     )
+}
+
+#[test]
+fn profile_counts_tail_calls_across_tasks_and_preserves_program_output() {
+    let dir = Dir::new("profile");
+    let file = dir.program(
+        "import std::env;
+import std::task;
+fn down(n: int) -> int { if n == 0 { 0 } else { down(n - 1) } }
+fn main() {
+    println(env::args());
+    task::scope(fn(s) {
+        let child = s.spawn(fn() { down(3) });
+        println(down(2) + child.join());
+    });
+}",
+    );
+    let (out, err, status) = run(aja().arg("profile").arg(&file).arg("--flag"), "");
+    assert_eq!(status, Some(0), "{err}");
+    assert_eq!(out, "[\"--flag\"]\n0\n");
+    assert!(err.contains("Tasks spawned: 1"), "{err}");
+    let row = err.lines().find(|line| line.contains("  down (")).unwrap();
+    assert!(row.contains("main.aja:3:"), "{row}");
+    let columns: Vec<_> = row.split_whitespace().collect();
+    assert_eq!(columns[2], "7");
+    assert!(columns[3].parse::<u64>().unwrap() >= 7);
+    assert_eq!(
+        run(aja().arg(file).arg("--flag"), ""),
+        (out, String::new(), status)
+    );
+}
+
+#[test]
+fn profile_exports_standalone_html_with_escaped_source_locations() {
+    let dir = Dir::new("profile-html");
+    let file = dir.0.join("a&b.aja");
+    std::fs::write(&file, "fn main() { let f = fn() { 42 }; println(f()); }").unwrap();
+    let report = dir.0.join("report.html");
+    let result = run(aja().args(["profile", "--html"]).arg(&report).arg(file), "");
+    assert_eq!(result, ("42\n".into(), String::new(), Some(0)));
+    let html = std::fs::read_to_string(report).unwrap();
+    assert!(html.contains("a&amp;b.aja</title>"));
+    let (_, data) = html.split_once(r#"type="application/json">"#).unwrap();
+    let (data, _) = data.split_once("</script>").unwrap();
+    assert!(!data.contains('<'));
+    let data: serde_json::Value = serde_json::from_str(data).unwrap();
+    let rows = data["rows"].as_array().unwrap();
+    assert!(rows.iter().any(|r| r["name"] == "<closure>"));
+    assert!(rows.iter().any(|r| r["name"] == "main"));
+    assert!(rows
+        .iter()
+        .all(|r| r["location"].as_str().unwrap().contains("a&b.aja:1:")));
+    assert!(!html.contains("<script src="));
+}
+
+#[test]
+fn profile_reports_html_write_failures() {
+    let dir = Dir::new("profile-html-error");
+    let file = dir.program("fn main() {}");
+    let (_, err, status) = run(aja().args(["profile", "--html"]).arg(&dir.0).arg(file), "");
+    assert_eq!(status, Some(1));
+    assert!(err.contains("could not write profile"), "{err}");
+}
+
+#[test]
+fn profile_includes_the_failing_function_and_reports_the_error() {
+    let dir = Dir::new("profile-error");
+    let file = dir.program("fn divide(n: int) -> int { 1 / n } fn main() { println(divide(0)); }");
+    let (_, err, status) = run(aja().arg("profile").arg(file), "");
+    assert_eq!(status, Some(1));
+    assert!(err.contains("error: division by zero"), "{err}");
+    assert!(err.contains("  divide ("), "{err}");
 }
 
 #[test]
