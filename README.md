@@ -1250,8 +1250,12 @@ fn main() {
 | `s.cancel()` | Stop every task in the scope, and in the scopes they opened |
 
 - **Tasks are green threads** that the runtime switches between on its
-  own, all on one OS thread for now. Waiting (`join`, `sleep`, a socket)
-  blocks only the task that waits.
+  own. A compiled program (`aja build`, `aja run`) runs them on one OS
+  thread per core, so tasks run in parallel (`AJA_THREADS` sets how
+  many threads); the VM (`aja FILE`, `aja test`) runs them all on one,
+  in an order that is the same every run. Waiting (`join`, `sleep`, a socket) blocks only the
+  task that waits. Tasks running at once print in whatever order they
+  get there.
 - **No task outlives its scope:** `scope` returns only once every task in
   it has finished, so nothing a task does happens after the code that
   started it has moved on.

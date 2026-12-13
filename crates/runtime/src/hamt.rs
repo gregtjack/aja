@@ -11,10 +11,10 @@
 //! heap they live in; callers pass a key's hash and a function for equality.
 //! A set is a map whose values are all `void`.
 //!
-//! Nodes are reference-counted and changed through [`Rc::make_mut`], so a
+//! Nodes are reference-counted and changed through [`Arc::make_mut`], so a
 //! node only this map uses is changed in place, and a shared one is copied.
 
-use std::{collections::HashSet, mem::size_of, rc::Rc};
+use std::{collections::HashSet, mem::size_of, sync::Arc};
 
 use super::value::Value;
 
@@ -34,21 +34,21 @@ enum Node {
 enum Child {
     /// A key's hash, the key, and its value.
     Entry(u64, Value, Value),
-    Node(Rc<Node>),
+    Node(Arc<Node>),
 }
 
 /// A persistent map from values to values.
 #[derive(Clone)]
 pub struct Hamt {
     len: usize,
-    root: Rc<Node>,
+    root: Arc<Node>,
 }
 
 impl Default for Hamt {
     fn default() -> Self {
         Hamt {
             len: 0,
-            root: Rc::new(Node::Branch(0, Vec::new())),
+            root: Arc::new(Node::Branch(0, Vec::new())),
         }
     }
 }
@@ -155,8 +155,8 @@ impl Hamt {
 
     /// The bytes of the nodes no other map shares (see `List::unshared_bytes`).
     pub fn unshared_bytes(&self) -> usize {
-        fn node(n: &Rc<Node>) -> usize {
-            if Rc::strong_count(n) > 1 {
+        fn node(n: &Arc<Node>) -> usize {
+            if Arc::strong_count(n) > 1 {
                 return 0;
             }
             own_bytes(n) + children(n).map(node).sum::<usize>()
@@ -168,8 +168,8 @@ impl Hamt {
     /// `seen`, adding them to it, and return the bytes those nodes use (see
     /// `List::visit_unseen`).
     pub fn visit_unseen(&self, seen: &mut HashSet<usize>, mut f: impl FnMut(&Value)) -> usize {
-        fn visit(n: &Rc<Node>, seen: &mut HashSet<usize>, f: &mut impl FnMut(&Value)) -> usize {
-            if !seen.insert(Rc::as_ptr(n) as usize) {
+        fn visit(n: &Arc<Node>, seen: &mut HashSet<usize>, f: &mut impl FnMut(&Value)) -> usize {
+            if !seen.insert(Arc::as_ptr(n) as usize) {
                 return 0;
             }
             match &**n {
@@ -203,7 +203,7 @@ fn own_bytes(n: &Node) -> usize {
 }
 
 /// A node's child nodes.
-fn children(n: &Node) -> impl Iterator<Item = &Rc<Node>> {
+fn children(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
     let cs: &[Child] = match n {
         Node::Branch(_, cs) => cs,
         Node::Collision(..) => &[],
@@ -217,7 +217,7 @@ fn children(n: &Node) -> impl Iterator<Item = &Rc<Node>> {
 /// Insert into `node`, at `shift` bits into the hash. Returns whether the
 /// key is new.
 fn insert(
-    node: &mut Rc<Node>,
+    node: &mut Arc<Node>,
     shift: u32,
     hash: u64,
     key: Value,
@@ -230,10 +230,10 @@ fn insert(
             // A key with another hash shares this node's hash up to here:
             // put the collision node in a branch, which tells them apart.
             let collision = node.clone();
-            *node = Rc::new(Node::Branch(bit(h, shift), vec![Child::Node(collision)]));
+            *node = Arc::new(Node::Branch(bit(h, shift), vec![Child::Node(collision)]));
         }
     }
-    match Rc::make_mut(node) {
+    match Arc::make_mut(node) {
         Node::Branch(bitmap, children) => {
             let b = bit(hash, shift);
             let i = index(*bitmap, b);
@@ -275,31 +275,31 @@ fn insert(
 
 /// A node holding two entries with different keys, at `shift` bits into
 /// the hash.
-fn two(shift: u32, a: (u64, Value, Value), b: (u64, Value, Value)) -> Rc<Node> {
+fn two(shift: u32, a: (u64, Value, Value), b: (u64, Value, Value)) -> Arc<Node> {
     if a.0 == b.0 {
-        return Rc::new(Node::Collision(a.0, vec![(a.1, a.2), (b.1, b.2)]));
+        return Arc::new(Node::Collision(a.0, vec![(a.1, a.2), (b.1, b.2)]));
     }
     let (ba, bb) = (bit(a.0, shift), bit(b.0, shift));
     if ba == bb {
         // The same child here: they part further down.
-        return Rc::new(Node::Branch(ba, vec![Child::Node(two(shift + BITS, a, b))]));
+        return Arc::new(Node::Branch(ba, vec![Child::Node(two(shift + BITS, a, b))]));
     }
     let (ea, eb) = (Child::Entry(a.0, a.1, a.2), Child::Entry(b.0, b.1, b.2));
     let children = if ba < bb { vec![ea, eb] } else { vec![eb, ea] };
-    Rc::new(Node::Branch(ba | bb, children))
+    Arc::new(Node::Branch(ba | bb, children))
 }
 
 /// Remove `key`, which is in `node`, at `shift` bits into the hash. A node
 /// left with a single entry is replaced by the entry in its parent, so maps
 /// don't keep long chains after their keys are removed.
 fn remove(
-    node: &mut Rc<Node>,
+    node: &mut Arc<Node>,
     shift: u32,
     hash: u64,
     key: &Value,
     eq: &dyn Fn(&Value, &Value) -> bool,
 ) {
-    match Rc::make_mut(node) {
+    match Arc::make_mut(node) {
         Node::Branch(bitmap, children) => {
             let b = bit(hash, shift);
             let i = index(*bitmap, b);

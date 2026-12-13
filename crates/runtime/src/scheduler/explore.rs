@@ -167,9 +167,13 @@ impl RunQueue {
     }
 
     pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn len(&self) -> usize {
         match self {
-            RunQueue::Fifo(queue) => queue.is_empty(),
-            RunQueue::Priority(queue) => queue.is_empty(),
+            RunQueue::Fifo(queue) => queue.len(),
+            RunQueue::Priority(queue) => queue.len(),
         }
     }
 

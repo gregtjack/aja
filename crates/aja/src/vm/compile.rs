@@ -628,7 +628,7 @@ impl<'a> FnCompiler<'a> {
             code: f.code,
             spans: f.spans,
             protos: f.protos,
-            layouts: f.layouts,
+            layouts: f.layouts.iter().map(Layout::pin).collect(),
             captures: f.captures,
             call_names: f.call_names,
             cleanups,

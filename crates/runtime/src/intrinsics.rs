@@ -8,9 +8,10 @@ use std::sync::Arc;
 use crate::ast::Span;
 
 use super::{
+    heap::Table,
     heap::{Gc, Heap},
     internal_error, native,
-    scheduler::{Intrinsic, Outcome, Scheduler, TaskStack, Wait},
+    scheduler::{Intrinsic, Outcome, Scheduler, TaskId, TaskStack, Wait},
     value::Value,
 };
 
@@ -111,96 +112,8 @@ pub fn call<H: Host>(host: &mut H, f: Intrinsic, args: &[Value]) -> Outcome {
             let (heap, _) = host.parts();
             Outcome::Value(Value::Channel(heap.alloc_channel(capacity as usize)))
         }
-        Intrinsic::Send => {
-            let (Value::Channel(ch), value) = (arg(0), arg(1)) else {
-                internal_error("Channel", &arg(0));
-            };
-            // Run again after a receiver took the value.
-            if scheduler.take_done() {
-                native::set_status(native::OK, String::new());
-                return Outcome::Value(Value::Void);
-            }
-            if heap.reaches_cell(&value) {
-                return Outcome::Error(
-                    "cannot send this value: it can reach a `var` of the task sending it, \
-                     and a `var` belongs to one task (send a copy, made with `let`)"
-                        .to_string(),
-                );
-            }
-            let current = scheduler.current();
-            let c = heap.channel(ch);
-            if c.closed {
-                native::set_status(native::END_OF_INPUT, "the channel is closed".to_string());
-                return Outcome::Value(Value::Void);
-            }
-            native::set_status(native::OK, String::new());
-            if c.buffer.len() < c.capacity {
-                c.buffer.push_back(value);
-                scheduler.wake_receiver(&mut c.receivers, ch);
-                Outcome::Value(Value::Void)
-            } else {
-                // Waits until a receiver takes it: at once, for a
-                // receiver already waiting on a channel that holds none.
-                c.senders.push_back((current, value));
-                scheduler.wake_receiver(&mut c.receivers, ch);
-                scheduler.waiting_for(Wait::Send(ch));
-                Outcome::Wait
-            }
-        }
-        Intrinsic::Receive => {
-            let Value::Channel(ch) = arg(0) else {
-                internal_error("Channel", &arg(0));
-            };
-            let current = scheduler.current();
-            let c = heap.channel(ch);
-            let got = match c.buffer.pop_front() {
-                // A waiting sender's value takes the room this leaves.
-                Some(v) => {
-                    if let Some((sender, next)) = c.senders.pop_front() {
-                        c.buffer.push_back(next);
-                        scheduler.delivered(sender, ch);
-                    }
-                    Some(v)
-                }
-                None => match c.senders.pop_front() {
-                    Some((sender, v)) => {
-                        scheduler.delivered(sender, ch);
-                        Some(v)
-                    }
-                    None => None,
-                },
-            };
-            match got {
-                Some(v) => {
-                    native::set_status(native::OK, String::new());
-                    Outcome::Value(v)
-                }
-                None if c.closed => {
-                    native::set_status(native::END_OF_INPUT, String::new());
-                    Outcome::Value(Value::Void)
-                }
-                None => {
-                    c.receivers.push_back(current);
-                    scheduler.waiting_for(Wait::Recv(ch));
-                    Outcome::Wait
-                }
-            }
-        }
-        Intrinsic::CloseChannel => {
-            let Value::Channel(ch) = arg(0) else {
-                internal_error("Channel", &arg(0));
-            };
-            let c = heap.channel(ch);
-            c.closed = true;
-            // Receivers get what is left, then `None`; senders still
-            // waiting find it closed and keep their values.
-            for id in std::mem::take(&mut c.receivers) {
-                scheduler.wake_for(id, Wait::Recv(ch));
-            }
-            for (id, _) in std::mem::take(&mut c.senders) {
-                scheduler.wake_for(id, Wait::Send(ch));
-            }
-            Outcome::Value(Value::Void)
+        Intrinsic::Send | Intrinsic::Receive | Intrinsic::CloseChannel => {
+            channel_op(heap, scheduler, f, args)
         }
         Intrinsic::Cancel => {
             let Value::Scope(s) = arg(0) else {
@@ -276,5 +189,154 @@ pub fn call<H: Host>(host: &mut H, f: Intrinsic, args: &[Value]) -> Outcome {
                 Outcome::Wait
             }
         }
+    }
+}
+
+/// What the channel intrinsics need of the tasks, so that a native
+/// program's workers can run them without the scheduler's lock.
+pub trait Tasks {
+    /// The running task.
+    fn current(&self) -> TaskId;
+    /// Whether what the running task waited for was done for it.
+    fn take_done(&mut self) -> bool;
+    /// The running task starts to wait for `what`: returns the number of
+    /// the wait.
+    fn waiting_for(&mut self, what: Wait) -> u64;
+    /// End task `id`'s wait `n`, if it still waits in it: returns whether
+    /// it did.
+    fn wake(&mut self, id: TaskId, n: u64, done: bool) -> bool;
+}
+
+impl<S: TaskStack> Tasks for Scheduler<S> {
+    fn current(&self) -> TaskId {
+        Scheduler::current(self)
+    }
+
+    fn take_done(&mut self) -> bool {
+        Scheduler::take_done(self)
+    }
+
+    fn waiting_for(&mut self, what: Wait) -> u64 {
+        Scheduler::waiting_for(self, what)
+    }
+
+    fn wake(&mut self, id: TaskId, n: u64, done: bool) -> bool {
+        Scheduler::wake(self, id, n, done)
+    }
+}
+
+/// Wake the first of `receivers`, tasks by the wait in which each started
+/// to receive, that still waits.
+fn wake_receiver(
+    tasks: &mut impl Tasks,
+    receivers: &mut std::collections::VecDeque<(TaskId, u64)>,
+) {
+    while let Some((id, n)) = receivers.pop_front() {
+        if tasks.wake(id, n, false) {
+            break;
+        }
+    }
+}
+
+/// Run `f`, which sends on, receives from, or closes a channel, for the
+/// running task: under the channel's lock, and nothing else's.
+pub fn channel_op(table: &Table, tasks: &mut impl Tasks, f: Intrinsic, args: &[Value]) -> Outcome {
+    let arg = |i: usize| args[i].clone();
+    match f {
+        Intrinsic::Send => {
+            let (Value::Channel(ch), value) = (arg(0), arg(1)) else {
+                internal_error("Channel", &arg(0));
+            };
+            // Run again after a receiver took the value.
+            if tasks.take_done() {
+                native::set_status(native::OK, String::new());
+                return Outcome::Value(Value::Void);
+            }
+            if table.reaches_cell(&value) {
+                return Outcome::Error(
+                    "cannot send this value: it can reach a `var` of the task sending it, \
+                     and a `var` belongs to one task (send a copy, made with `let`)"
+                        .to_string(),
+                );
+            }
+            let current = tasks.current();
+            let mut c = table.lock_channel(ch);
+            if c.closed {
+                native::set_status(native::END_OF_INPUT, "the channel is closed".to_string());
+                return Outcome::Value(Value::Void);
+            }
+            native::set_status(native::OK, String::new());
+            if c.buffer.len() < c.capacity {
+                c.buffer.push_back(value);
+                wake_receiver(tasks, &mut c.receivers);
+                Outcome::Value(Value::Void)
+            } else {
+                // Waits until a receiver takes it: at once, for a
+                // receiver already waiting on a channel that holds none.
+                let n = tasks.waiting_for(Wait::Send(ch));
+                c.senders.push_back((current, n, value));
+                wake_receiver(tasks, &mut c.receivers);
+                Outcome::Wait
+            }
+        }
+        Intrinsic::Receive => {
+            let Value::Channel(ch) = arg(0) else {
+                internal_error("Channel", &arg(0));
+            };
+            let current = tasks.current();
+            let c = &mut *table.lock_channel(ch);
+            // The value of the first sender still waiting, whose wait this
+            // ends, as its value is taken.
+            let mut next_sent = || {
+                while let Some((sender, n, v)) = c.senders.pop_front() {
+                    if tasks.wake(sender, n, true) {
+                        return Some(v);
+                    }
+                }
+                None
+            };
+            let got = match c.buffer.pop_front() {
+                // A waiting sender's value takes the room this leaves.
+                Some(v) => {
+                    if let Some(next) = next_sent() {
+                        c.buffer.push_back(next);
+                    }
+                    Some(v)
+                }
+                None => next_sent(),
+            };
+            match got {
+                Some(v) => {
+                    native::set_status(native::OK, String::new());
+                    Outcome::Value(v)
+                }
+                None if c.closed => {
+                    native::set_status(native::END_OF_INPUT, String::new());
+                    Outcome::Value(Value::Void)
+                }
+                None => {
+                    let n = tasks.waiting_for(Wait::Recv(ch));
+                    c.receivers.push_back((current, n));
+                    Outcome::Wait
+                }
+            }
+        }
+        Intrinsic::CloseChannel => {
+            let Value::Channel(ch) = arg(0) else {
+                internal_error("Channel", &arg(0));
+            };
+            let mut c = table.lock_channel(ch);
+            c.closed = true;
+            // Receivers get what is left, then `None`; senders still
+            // waiting find it closed and keep their values.
+            for (id, n) in std::mem::take(&mut c.receivers) {
+                tasks.wake(id, n, false);
+            }
+            for (id, n, _) in std::mem::take(&mut c.senders) {
+                tasks.wake(id, n, false);
+            }
+            Outcome::Value(Value::Void)
+        }
+        _ => unreachable!("{f:?} is not a channel's"),
     }
 }

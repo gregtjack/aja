@@ -16,12 +16,30 @@
 //! value is in a register, global, or frame. It runs once the heap's size in
 //! bytes has doubled since the last collection, so a few large strings
 //! trigger it as surely as many small objects.
+//!
+//! The objects are in a [`Table`], in memory reserved once for as many as
+//! the heap can hold, so an object never moves while it lives. Several
+//! threads can use one heap, each through a [`Heap`] of its own, a view of
+//! it ([`Heap::share`]): a view makes objects in slots it has taken from
+//! the heap for itself, without a lock, and reads any object, which never
+//! changes once made, and isn't freed while anything can reach it. The
+//! objects that do change are changed by one thread at a time, which those
+//! using them arrange: a cell by the task whose `var` it is, the state of a
+//! scope, task, or channel under the lock of the scheduler that runs them.
+//! The collector runs only while every other view is stopped, at a point
+//! where it keeps no value outside the roots it is given.
 
 use std::{
+    cell::{Cell, UnsafeCell},
     cmp::Ordering,
     collections::HashSet,
     hash::{DefaultHasher, Hash, Hasher},
-    sync::Arc,
+    ops::Deref,
+    ptr::NonNull,
+    sync::{
+        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed},
+        Arc, Mutex, MutexGuard, PoisonError,
+    },
 };
 
 use super::{
@@ -56,7 +74,7 @@ enum Obj {
     /// A captured variable.
     Cell(Value),
     /// A struct or enum value. Its fields never change after it is made.
-    Data(Arc<Layout>, Box<[Value]>),
+    Data(&'static Layout, Box<[Value]>),
     /// A string. Its contents never change after it is made.
     Str(Box<str>),
     /// A list. It never changes after it is made, but shares parts with
@@ -70,12 +88,14 @@ enum Obj {
     SortedMap(Tree),
     /// A `std::collections::SortedSet`: a sorted map whose values are all `void`.
     SortedSet(Tree),
-    /// A `std::task::Scope`.
-    Scope(ScopeState),
+    /// A `std::task::Scope`. Boxed, like the two below, so that every
+    /// other object, and the slot each is in, isn't as big.
+    Scope(Box<ScopeState>),
     /// A `std::task::Task`.
-    Task(TaskState),
-    /// A `std::channel` channel.
-    Channel(ChannelState),
+    Task(Box<TaskState>),
+    /// A `std::channel` channel, behind a lock of its own: a native
+    /// program's workers send and receive without the scheduler's.
+    Channel(Box<Mutex<ChannelState>>),
 }
 
 /// What a `std::task::Scope` keeps track of.
@@ -97,16 +117,19 @@ pub struct ScopeState {
 
 /// What a `std::channel` channel holds.
 #[derive(Debug, Default)]
+#[repr(align(128))]
 pub struct ChannelState {
     /// How many values it holds before a send waits; 0 for one where each
     /// send waits for a receiver to take its value.
     pub capacity: usize,
     /// The values sent and not yet received, oldest first.
     pub buffer: std::collections::VecDeque<Value>,
-    /// The tasks waiting to send, oldest first, with what each is sending.
-    pub senders: std::collections::VecDeque<(TaskId, Value)>,
-    /// The tasks waiting to receive, oldest first.
-    pub receivers: std::collections::VecDeque<TaskId>,
+    /// The tasks waiting to send, oldest first, each by the wait in which
+    /// it started to (see `scheduler::table`), with what it is sending. A
+    /// task that has stopped waiting since is stale, and skipped.
+    pub senders: std::collections::VecDeque<(TaskId, u64, Value)>,
+    /// The tasks waiting to receive, oldest first, as `senders` has them.
+    pub receivers: std::collections::VecDeque<(TaskId, u64)>,
     /// Whether it has been closed, so nothing more can be sent.
     pub closed: bool,
 }
@@ -137,10 +160,13 @@ impl Obj {
                 Obj::List(l) => l.unshared_bytes(),
                 Obj::Map(m) | Obj::Set(m) => m.unshared_bytes(),
                 Obj::SortedMap(t) | Obj::SortedSet(t) => t.unshared_bytes(),
-                Obj::Scope(_) => 0,
-                Obj::Task(t) => t.joiners.len() * size_of::<TaskId>(),
+                Obj::Scope(_) => size_of::<ScopeState>(),
+                Obj::Task(t) => size_of::<TaskState>() + t.joiners.len() * size_of::<TaskId>(),
                 Obj::Channel(c) => {
-                    (c.buffer.len() + c.senders.len() + c.receivers.len()) * size_of::<Value>()
+                    let c = c.lock().unwrap_or_else(PoisonError::into_inner);
+                    size_of::<ChannelState>()
+                        + (c.buffer.len() + c.senders.len() + c.receivers.len())
+                            * size_of::<Value>()
                 }
             }
     }
@@ -153,162 +179,60 @@ const MIN_THRESHOLD: usize = 64 << 10;
 /// The longest string, in bytes. Lengths fit in an `int`.
 pub const MAX_STR_LEN: usize = i32::MAX as usize;
 
-pub struct Heap {
-    /// Objects by handle; `None` for a free slot.
-    objects: Vec<Option<Obj>>,
-    marks: Vec<bool>,
-    /// By slot, whether the object there has been found to reach no cell
-    /// (see [`Heap::reaches_cell`]). Objects never change once made, so
-    /// that stays true until the slot is reused.
-    cell_free: Vec<bool>,
-    /// Free slots, reused before the heap grows.
-    free: Vec<u32>,
-    live: usize,
-    /// The bytes the objects that survived the last collection use, plus the
-    /// [`Obj::size`] of each object allocated since.
-    bytes: usize,
-    /// Collect when `bytes` would pass this.
-    threshold: usize,
-    /// Collect before every allocation, to flush out values the VM forgot to
-    /// keep reachable. Used by tests.
-    pub stress: bool,
+/// The most objects a heap can hold at once.
+const MAX_OBJECTS: usize = 1 << 30;
+
+/// The memory reserved for a heap's objects, by handle. It is reserved
+/// once, for [`MAX_OBJECTS`], and made usable as the heap grows, so an
+/// object stays where it is for as long as it lives, and a reference to it
+/// stays good however many objects are made after it.
+///
+/// Reading an object (all of this type's methods) is safe from any thread
+/// while other views make objects; see the module's documentation. A
+/// `Table` is a pointer to the memory, copied freely; the views of the
+/// heap own the memory, and one must outlive the copies.
+#[derive(Clone, Copy)]
+pub struct Table {
+    slots: NonNull<Slot>,
 }
 
-impl Heap {
-    pub fn new() -> Self {
-        Heap {
-            objects: Vec::new(),
-            marks: Vec::new(),
-            cell_free: Vec::new(),
-            free: Vec::new(),
-            live: 0,
-            bytes: 0,
-            threshold: MIN_THRESHOLD,
-            stress: false,
-        }
-    }
+/// An object's place in the table.
+struct Slot {
+    /// The object; `None` for a free slot, or one never used.
+    obj: UnsafeCell<Option<Obj>>,
+    /// Whether the collector has found the object reachable.
+    marked: Cell<bool>,
+    /// Whether the object has been found to reach no cell (see
+    /// [`Table::reaches_cell`]). Objects never change once made, so that
+    /// stays true until the slot is reused.
+    cell_free: AtomicBool,
+}
 
-    /// The number of objects not yet freed.
-    pub fn live(&self) -> usize {
-        self.live
-    }
+// SAFETY: an object is read by several threads only while nothing changes
+// it, and changed by one at a time (see the module's documentation), but
+// for a channel's state, which is behind a lock. The marks are used only
+// by the collector, while every other view is stopped.
+unsafe impl Send for Table {}
+unsafe impl Sync for Table {}
 
-    /// The bytes used by objects not yet freed.
-    pub fn bytes(&self) -> usize {
-        self.bytes
-    }
-
-    /// Whether the VM should collect before allocating an object that holds
-    /// `extra` bytes besides its fixed size (a string's length, say).
-    pub fn wants_collection(&self, extra: usize) -> bool {
-        self.stress || self.bytes + size_of::<Option<Obj>>() + extra > self.threshold
-    }
-
-    pub fn alloc_closure(&mut self, closure: Closure) -> Gc {
-        self.alloc(Obj::Closure(closure))
-    }
-
-    pub fn alloc_cell(&mut self, value: Value) -> Gc {
-        self.alloc(Obj::Cell(value))
-    }
-
-    pub fn alloc_data(&mut self, layout: Arc<Layout>, fields: Box<[Value]>) -> Gc {
-        self.alloc(Obj::Data(layout, fields))
-    }
-
-    /// A new string. Longer than [`MAX_STR_LEN`] is the caller's error to report.
-    pub fn alloc_str(&mut self, s: Box<str>) -> Gc {
-        debug_assert!(s.len() <= MAX_STR_LEN);
-        self.alloc(Obj::Str(s))
-    }
-
-    pub fn alloc_list(&mut self, list: List) -> Gc {
-        self.alloc(Obj::List(list))
-    }
-
-    pub fn alloc_map(&mut self, map: Hamt) -> Gc {
-        self.alloc(Obj::Map(map))
-    }
-
-    pub fn alloc_set(&mut self, set: Hamt) -> Gc {
-        self.alloc(Obj::Set(set))
-    }
-
-    pub fn alloc_sorted_map(&mut self, tree: Tree) -> Gc {
-        self.alloc(Obj::SortedMap(tree))
-    }
-
-    pub fn alloc_sorted_set(&mut self, tree: Tree) -> Gc {
-        self.alloc(Obj::SortedSet(tree))
-    }
-
-    /// A new scope, opened by task `owner`.
-    pub fn alloc_scope(&mut self, owner: TaskId) -> Gc {
-        self.alloc(Obj::Scope(ScopeState {
-            owner,
-            ..ScopeState::default()
-        }))
-    }
-
-    pub fn alloc_task(&mut self) -> Gc {
-        self.alloc(Obj::Task(TaskState::default()))
-    }
-
-    /// A new, empty channel.
-    pub fn alloc_channel(&mut self, capacity: usize) -> Gc {
-        self.alloc(Obj::Channel(ChannelState {
-            capacity,
-            ..ChannelState::default()
-        }))
-    }
-
-    fn alloc(&mut self, obj: Obj) -> Gc {
-        self.live += 1;
-        self.bytes += obj.size();
-        match self.free.pop() {
-            Some(i) => {
-                self.objects[i as usize] = Some(obj);
-                self.cell_free[i as usize] = false;
-                Gc(i)
-            }
-            None => {
-                let i = u32::try_from(self.objects.len()).expect("the heap is full");
-                self.objects.push(Some(obj));
-                self.marks.push(false);
-                self.cell_free.push(false);
-                Gc(i)
-            }
-        }
-    }
-
+impl Table {
     /// Whether `value` can reach a cell: a `var` that a closure captured.
     /// A `Task` and a `Scope` are handles to share, so what is behind them
     /// doesn't count. Each object found to reach none is remembered, so
     /// asking again about it, or about a value that holds it, takes a step.
-    pub fn reaches_cell(&mut self, value: &Value) -> bool {
+    /// Several threads may ask at once: an object is marked only once
+    /// everything it reaches has been found to reach no cell.
+    pub fn reaches_cell(&self, value: &Value) -> bool {
         let mut work: Vec<Gc> = value.handle().into_iter().collect();
-        let mut visited = Vec::new();
+        let mut visited = HashSet::new();
         let mut seen_nodes = HashSet::new();
         while let Some(gc) = work.pop() {
-            let i = gc.0 as usize;
-            if self.cell_free[i] {
+            if self.slot(gc).cell_free.load(Relaxed) || !visited.insert(gc.0) {
                 continue;
             }
-            // Marked as found free below; set early so a cycle (a closure
-            // that captures itself) is visited once.
-            self.cell_free[i] = true;
-            visited.push(i);
             let mut add = |v: &Value| work.extend(v.handle());
-            match self.objects[i]
-                .as_ref()
-                .expect("a live value's object is live")
-            {
-                Obj::Cell(_) => {
-                    for i in visited {
-                        self.cell_free[i] = false;
-                    }
-                    return true;
-                }
+            match self.get(gc) {
+                Obj::Cell(_) => return true,
                 Obj::Closure(c) => c.upvalues.iter().for_each(&mut add),
                 Obj::Data(_, fields) => fields.iter().for_each(&mut add),
                 Obj::List(l) => {
@@ -325,11 +249,59 @@ impl Heap {
                 Obj::Str(_) | Obj::Scope(_) | Obj::Task(_) | Obj::Channel(_) => {}
             }
         }
+        for i in visited {
+            self.slot(Gc(i)).cell_free.store(true, Relaxed);
+        }
         false
     }
 
+    /// The state of channel `gc`, locked.
+    pub fn lock_channel(&self, gc: Gc) -> MutexGuard<'_, ChannelState> {
+        match self.get(gc) {
+            Obj::Channel(c) => c.lock().unwrap_or_else(PoisonError::into_inner),
+            _ => panic!("internal error: object {gc} is not a channel"),
+        }
+    }
+
+    /// The memory for a new heap's objects, none of it usable yet.
+    fn reserve() -> Table {
+        // SAFETY: an anonymous mapping that nothing else refers to, with no
+        // access: the system only counts what `Heap::grow` makes usable.
+        let start = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                Table::bytes(MAX_OBJECTS),
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        if start == libc::MAP_FAILED {
+            panic!(
+                "could not reserve memory for the heap: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Table {
+            slots: NonNull::new(start.cast()).expect("a mapping isn't at 0"),
+        }
+    }
+
+    /// How many bytes `count` slots take.
+    fn bytes(count: usize) -> usize {
+        count * size_of::<Slot>()
+    }
+
+    fn slot(&self, gc: Gc) -> &Slot {
+        // SAFETY: a handle is to a slot the heap has made usable, since the
+        // heap made it.
+        unsafe { &*self.slots.as_ptr().add(gc.0 as usize) }
+    }
+
     fn get(&self, gc: Gc) -> &Obj {
-        match &self.objects[gc.0 as usize] {
+        // SAFETY: the object is reachable, so not being changed.
+        match unsafe { &*self.slot(gc).obj.get() } {
             Some(obj) => obj,
             None => panic!("internal error: object {gc} was used after being freed"),
         }
@@ -395,34 +367,6 @@ impl Heap {
         match self.get(gc) {
             Obj::Map(m) | Obj::Set(m) => m,
             _ => panic!("internal error: object {gc} is not a map or set"),
-        }
-    }
-
-    fn get_mut(&mut self, gc: Gc) -> &mut Obj {
-        match &mut self.objects[gc.0 as usize] {
-            Some(obj) => obj,
-            None => panic!("internal error: object {gc} was used after being freed"),
-        }
-    }
-
-    pub fn scope(&mut self, gc: Gc) -> &mut ScopeState {
-        match self.get_mut(gc) {
-            Obj::Scope(s) => s,
-            _ => panic!("internal error: object {gc} is not a scope"),
-        }
-    }
-
-    pub fn task(&mut self, gc: Gc) -> &mut TaskState {
-        match self.get_mut(gc) {
-            Obj::Task(t) => t,
-            _ => panic!("internal error: object {gc} is not a task"),
-        }
-    }
-
-    pub fn channel(&mut self, gc: Gc) -> &mut ChannelState {
-        match self.get_mut(gc) {
-            Obj::Channel(c) => c,
-            _ => panic!("internal error: object {gc} is not a channel"),
         }
     }
 
@@ -660,99 +604,6 @@ impl Heap {
         h.finish()
     }
 
-    pub fn set_cell(&mut self, gc: Gc, value: Value) {
-        match &mut self.objects[gc.0 as usize] {
-            Some(Obj::Cell(v)) => *v = value,
-            _ => panic!("internal error: object {gc} is not a cell"),
-        }
-    }
-
-    /// Fill in a captured value of a closure that was just made, for a
-    /// closure that captures itself ([`Capture::Itself`]).
-    ///
-    /// [`Capture::Itself`]: super::bytecode::Capture::Itself
-    pub fn set_upvalue(&mut self, gc: Gc, index: usize, value: Value) {
-        match &mut self.objects[gc.0 as usize] {
-            Some(Obj::Closure(c)) => c.upvalues[index] = value,
-            _ => panic!("internal error: object {gc} is not a closure"),
-        }
-    }
-
-    /// Free every object not reachable from `roots` or `extra`.
-    pub fn collect<'a>(
-        &mut self,
-        roots: impl IntoIterator<Item = &'a Value>,
-        extra: impl IntoIterator<Item = Gc>,
-    ) {
-        // Mark, with an explicit worklist so long chains can't overflow the stack.
-        let mut work: Vec<Gc> = roots.into_iter().filter_map(Value::handle).collect();
-        work.extend(extra);
-        // What the reachable objects use, counting each list node once
-        // however many versions of a list share it.
-        let mut live_bytes = 0;
-        let mut seen_nodes = HashSet::new();
-        while let Some(gc) = work.pop() {
-            let i = gc.0 as usize;
-            // A register in a frame's window that the frame hasn't written
-            // yet may still hold a handle an earlier call left there, to an
-            // object freed since. The frame never reads it, so it is no
-            // reason to keep anything; if its slot has been reused, keeping
-            // that object a while longer does no harm.
-            if self.marks[i] || self.objects[i].is_none() {
-                continue;
-            }
-            self.marks[i] = true;
-            let obj = self.objects[i].as_ref().expect("checked above");
-            live_bytes += match obj {
-                Obj::List(l) => {
-                    size_of::<Option<Obj>>()
-                        + l.visit_unseen(&mut seen_nodes, |v| work.extend(v.handle()))
-                }
-                Obj::Map(m) | Obj::Set(m) => {
-                    size_of::<Option<Obj>>()
-                        + m.visit_unseen(&mut seen_nodes, |v| work.extend(v.handle()))
-                }
-                Obj::SortedMap(t) | Obj::SortedSet(t) => {
-                    size_of::<Option<Obj>>()
-                        + t.visit_unseen(&mut seen_nodes, |v| work.extend(v.handle()))
-                }
-                other => other.size(),
-            };
-            match obj {
-                Obj::Closure(c) => work.extend(c.upvalues.iter().filter_map(Value::handle)),
-                Obj::Cell(v) => work.extend(v.handle()),
-                Obj::Data(_, fields) => work.extend(fields.iter().filter_map(Value::handle)),
-                Obj::Str(_)
-                | Obj::Scope(_)
-                | Obj::List(_)
-                | Obj::Map(_)
-                | Obj::Set(_)
-                | Obj::SortedMap(_)
-                | Obj::SortedSet(_) => {}
-                Obj::Task(t) => work.extend(t.result.as_ref().and_then(Value::handle)),
-                Obj::Channel(c) => work.extend(
-                    c.buffer
-                        .iter()
-                        .chain(c.senders.iter().map(|(_, v)| v))
-                        .filter_map(Value::handle),
-                ),
-            }
-        }
-
-        // Sweep.
-        for (i, (obj, marked)) in self.objects.iter_mut().zip(&mut self.marks).enumerate() {
-            if !*marked && obj.take().is_some() {
-                self.free.push(i as u32);
-                self.live -= 1;
-            }
-            *marked = false;
-        }
-        // Collect again once as much has been allocated as survived, so the
-        // time spent collecting stays proportional to the time allocating.
-        self.bytes = live_bytes;
-        self.threshold = (self.bytes * 2).max(MIN_THRESHOLD);
-    }
-
     /// How `print` shows a value. Strings inside structs and enums are quoted.
     pub fn display(&self, value: &Value) -> String {
         self.show(value, false)
@@ -893,8 +744,560 @@ impl Heap {
     }
 }
 
+/// What the views of a heap share: the objects, and which slots are free.
+struct Store {
+    table: Table,
+    slots: Mutex<Slots>,
+    /// The bytes the objects that survived the last collection use, plus
+    /// the [`Obj::size`] of each object allocated since, as the views have
+    /// counted them.
+    bytes: AtomicUsize,
+    /// Collect when `bytes` would pass this.
+    threshold: AtomicUsize,
+    /// The least `threshold` is.
+    min_threshold: AtomicUsize,
+    /// How many objects haven't been freed, as the views have counted them.
+    live: AtomicIsize,
+}
+
+/// The heap's slots.
+struct Slots {
+    /// How many slots have been used, and how many have been made usable.
+    len: usize,
+    usable: usize,
+    /// Free slots that no view has taken.
+    free: Vec<u32>,
+}
+
+/// A view of a heap, which one thread uses to make, read, and change its
+/// objects (see the module's documentation). A heap is made with one view,
+/// and [`share`](Heap::share) makes more.
+pub struct Heap {
+    store: Arc<Store>,
+    /// The store's, here to read objects with one step fewer.
+    table: Table,
+    /// Free slots this view has taken, for its new objects.
+    taken: Vec<u32>,
+    /// The bytes and objects this view has made since it last added them
+    /// to the store's counts.
+    bytes: usize,
+    live: isize,
+    /// How many bytes the heap could take before a collection, when this
+    /// view last added to its count, and how many this view makes before
+    /// it adds them and looks again: no more than [`COUNT_EVERY`], so that
+    /// views looking at the count at once don't overshoot by much.
+    left: usize,
+    room: usize,
+    /// Collect before every allocation, to flush out values the VM forgot to
+    /// keep reachable. Used by tests.
+    pub stress: bool,
+    /// What this view's thread does around a call that may block.
+    blocking: Option<Arc<dyn Blocking>>,
+}
+
+/// The objects a collection found unreachable, which dropping this frees.
+/// They are out of the heap already, and nothing else can reach them, so
+/// a thread can drop them while the others use the heap.
+pub struct Garbage {
+    _objects: Vec<Obj>,
+}
+
+/// What a thread does around a call that may block for long, such as one
+/// that reads a file, so that other threads can collect garbage meanwhile
+/// (see [`Heap::blocking`]).
+pub trait Blocking: Send + Sync {
+    /// The thread is about to block, and makes no objects until `end`.
+    fn start(&self);
+    /// The thread is back; once this returns it may make objects again.
+    fn end(&self);
+}
+
+/// How many more slots the heap makes usable at a time.
+const GROWTH: usize = 1 << 14;
+
+/// How many free slots a view takes at a time.
+const TAKE: usize = 256;
+
+/// How many bytes a view makes before adding them to the store's count,
+/// which decides when to collect.
+const COUNT_EVERY: usize = 16 << 10;
+
+impl Heap {
+    pub fn new() -> Self {
+        let table = Table::reserve();
+        let store = Arc::new(Store {
+            table,
+            slots: Mutex::new(Slots {
+                len: 0,
+                usable: 0,
+                free: Vec::new(),
+            }),
+            bytes: AtomicUsize::new(0),
+            threshold: AtomicUsize::new(MIN_THRESHOLD),
+            min_threshold: AtomicUsize::new(MIN_THRESHOLD),
+            live: AtomicIsize::new(0),
+        });
+        Heap::view(store, false)
+    }
+
+    fn view(store: Arc<Store>, stress: bool) -> Heap {
+        Heap {
+            table: store.table,
+            store,
+            taken: Vec::new(),
+            bytes: 0,
+            live: 0,
+            left: 0,
+            room: 0,
+            stress,
+            blocking: None,
+        }
+    }
+
+    /// Have this view's thread call `blocking` around calls that may block.
+    pub fn set_blocking(&mut self, blocking: Arc<dyn Blocking>) {
+        self.blocking = Some(blocking);
+    }
+
+    /// Run `f`, which may block for long, such as to read a file, while
+    /// other threads may collect garbage. It may read objects that its
+    /// caller's roots reach, which a collection keeps, but make none.
+    pub fn blocking<T>(&self, f: impl FnOnce() -> T) -> T {
+        let Some(blocking) = &self.blocking else {
+            return f();
+        };
+        blocking.start();
+        let result = f();
+        blocking.end();
+        result
+    }
+
+    /// Another view of this heap, for another thread.
+    pub fn share(&self) -> Heap {
+        Heap::view(self.store.clone(), self.stress)
+    }
+
+    /// The slot with handle `i`, to change.
+    fn slot_mut(&mut self, i: usize) -> &mut Option<Obj> {
+        // SAFETY: the slot has been made usable, since a handle to it was
+        // made, and whoever changes an object is the only one using it (see
+        // the module's documentation).
+        unsafe { &mut *(*self.table.slots.as_ptr().add(i)).obj.get() }
+    }
+
+    /// Add what this view has made to the store's counts, and see how
+    /// much more the heap can take before a collection.
+    pub fn count(&mut self) {
+        let made = std::mem::take(&mut self.bytes);
+        let total = self.store.bytes.fetch_add(made, Relaxed) + made;
+        if self.live != 0 {
+            self.store
+                .live
+                .fetch_add(std::mem::take(&mut self.live), Relaxed);
+        }
+        self.left = self.store.threshold.load(Relaxed).saturating_sub(total);
+        self.room = self.left.min(COUNT_EVERY);
+    }
+
+    /// Collect no more often than once `min` bytes are live: for threads
+    /// that would otherwise all stop for every small collection.
+    pub fn set_min_threshold(&mut self, min: usize) {
+        self.store.min_threshold.store(min, Relaxed);
+        self.store.threshold.fetch_max(min, Relaxed);
+        self.count();
+    }
+
+    /// The number of objects not yet freed, counting what other views have
+    /// made only as far as they have [`count`](Heap::count)ed it.
+    pub fn live(&self) -> usize {
+        (self.store.live.load(Relaxed) + self.live) as usize
+    }
+
+    /// The bytes used by objects not yet freed, counted as `live` is.
+    pub fn bytes(&self) -> usize {
+        self.store.bytes.load(Relaxed) + self.bytes
+    }
+
+    /// Whether the VM should collect before allocating an object that holds
+    /// `extra` bytes besides its fixed size (a string's length, say).
+    pub fn wants_collection(&mut self, extra: usize) -> bool {
+        let wanted = size_of::<Option<Obj>>() + extra;
+        if self.stress {
+            return true;
+        }
+        if self.bytes + wanted <= self.room {
+            return false;
+        }
+        self.count();
+        wanted > self.left
+    }
+
+    pub fn alloc_closure(&mut self, closure: Closure) -> Gc {
+        self.alloc(Obj::Closure(closure))
+    }
+
+    pub fn alloc_cell(&mut self, value: Value) -> Gc {
+        self.alloc(Obj::Cell(value))
+    }
+
+    pub fn alloc_data(&mut self, layout: &'static Layout, fields: Box<[Value]>) -> Gc {
+        self.alloc(Obj::Data(layout, fields))
+    }
+
+    /// A new string. Longer than [`MAX_STR_LEN`] is the caller's error to report.
+    pub fn alloc_str(&mut self, s: Box<str>) -> Gc {
+        debug_assert!(s.len() <= MAX_STR_LEN);
+        self.alloc(Obj::Str(s))
+    }
+
+    pub fn alloc_list(&mut self, list: List) -> Gc {
+        self.alloc(Obj::List(list))
+    }
+
+    pub fn alloc_map(&mut self, map: Hamt) -> Gc {
+        self.alloc(Obj::Map(map))
+    }
+
+    pub fn alloc_set(&mut self, set: Hamt) -> Gc {
+        self.alloc(Obj::Set(set))
+    }
+
+    pub fn alloc_sorted_map(&mut self, tree: Tree) -> Gc {
+        self.alloc(Obj::SortedMap(tree))
+    }
+
+    pub fn alloc_sorted_set(&mut self, tree: Tree) -> Gc {
+        self.alloc(Obj::SortedSet(tree))
+    }
+
+    /// A new scope, opened by task `owner`.
+    pub fn alloc_scope(&mut self, owner: TaskId) -> Gc {
+        self.alloc(Obj::Scope(Box::new(ScopeState {
+            owner,
+            ..ScopeState::default()
+        })))
+    }
+
+    pub fn alloc_task(&mut self) -> Gc {
+        self.alloc(Obj::Task(Box::default()))
+    }
+
+    /// A new, empty channel.
+    pub fn alloc_channel(&mut self, capacity: usize) -> Gc {
+        self.alloc(Obj::Channel(Box::new(Mutex::new(ChannelState {
+            capacity,
+            ..ChannelState::default()
+        }))))
+    }
+
+    fn alloc(&mut self, obj: Obj) -> Gc {
+        self.live += 1;
+        self.bytes += obj.size();
+        // Natives make objects without asking whether to collect first.
+        if self.bytes >= COUNT_EVERY {
+            self.count();
+        }
+        let i = match self.taken.pop() {
+            Some(i) => i,
+            None => self.take(),
+        };
+        // Only this view has the slot, which is free.
+        *self.slot_mut(i as usize) = Some(obj);
+        self.table.slot(Gc(i)).cell_free.store(false, Relaxed);
+        Gc(i)
+    }
+
+    /// Take free slots for this view's new objects, and return one of them.
+    #[cold]
+    fn take(&mut self) -> u32 {
+        self.count();
+        let store = self.store.clone();
+        let mut slots = store.slots();
+        let from = slots.free.len().saturating_sub(TAKE);
+        self.taken.extend(slots.free.drain(from..));
+        while self.taken.len() < TAKE {
+            if slots.len == slots.usable {
+                store.grow(&mut slots);
+            }
+            self.taken.push(slots.len as u32);
+            slots.len += 1;
+        }
+        // Lowest first, as they were used before views took them.
+        self.taken.sort_unstable_by(|a, b| b.cmp(a));
+        self.taken.pop().expect("just taken")
+    }
+
+    fn get_mut(&mut self, gc: Gc) -> &mut Obj {
+        match self.slot_mut(gc.0 as usize) {
+            Some(obj) => obj,
+            None => panic!("internal error: object {gc} was used after being freed"),
+        }
+    }
+
+    pub fn scope(&mut self, gc: Gc) -> &mut ScopeState {
+        match self.get_mut(gc) {
+            Obj::Scope(s) => s,
+            _ => panic!("internal error: object {gc} is not a scope"),
+        }
+    }
+
+    pub fn task(&mut self, gc: Gc) -> &mut TaskState {
+        match self.get_mut(gc) {
+            Obj::Task(t) => t,
+            _ => panic!("internal error: object {gc} is not a task"),
+        }
+    }
+
+    pub fn channel(&mut self, gc: Gc) -> &mut ChannelState {
+        match self.get_mut(gc) {
+            Obj::Channel(c) => c.get_mut().unwrap_or_else(PoisonError::into_inner),
+            _ => panic!("internal error: object {gc} is not a channel"),
+        }
+    }
+
+    pub fn set_cell(&mut self, gc: Gc, value: Value) {
+        match self.get_mut(gc) {
+            Obj::Cell(v) => *v = value,
+            _ => panic!("internal error: object {gc} is not a cell"),
+        }
+    }
+
+    /// Fill in a captured value of a closure that was just made, for a
+    /// closure that captures itself ([`Capture::Itself`]).
+    ///
+    /// [`Capture::Itself`]: super::bytecode::Capture::Itself
+    pub fn set_upvalue(&mut self, gc: Gc, index: usize, value: Value) {
+        match self.get_mut(gc) {
+            Obj::Closure(c) => c.upvalues[index] = value,
+            _ => panic!("internal error: object {gc} is not a closure"),
+        }
+    }
+
+    /// Free every object not reachable from `roots` or `extra`: their
+    /// slots at once, and what they hold once the [`Garbage`] returned is
+    /// dropped, which another view may do while the others go on.
+    pub fn collect<'a>(
+        &mut self,
+        roots: impl IntoIterator<Item = &'a Value>,
+        extra: impl IntoIterator<Item = Gc>,
+    ) -> Garbage {
+        self.count();
+        let store = self.store.clone();
+        let mut slots = store.slots();
+        let len = slots.len;
+        // Mark, with an explicit worklist so long chains can't overflow the stack.
+        let mut work: Vec<Gc> = roots.into_iter().filter_map(Value::handle).collect();
+        work.extend(extra);
+        // What the reachable objects use, counting each list node once
+        // however many versions of a list share it.
+        let mut live_bytes = 0;
+        let mut seen_nodes = HashSet::new();
+        while let Some(gc) = work.pop() {
+            // A register in a frame's window that the frame hasn't written
+            // yet may still hold a handle an earlier call left there, to an
+            // object freed since, or never made. The frame never reads it,
+            // so it is no reason to keep anything; if its slot has been
+            // reused, keeping that object a while longer does no harm.
+            if gc.0 as usize >= len {
+                continue;
+            }
+            let slot = self.table.slot(gc);
+            // SAFETY: every other view is stopped while one collects.
+            let Some(obj) = (unsafe { &*slot.obj.get() }) else {
+                continue;
+            };
+            if slot.marked.replace(true) {
+                continue;
+            }
+            live_bytes += match obj {
+                Obj::List(l) => {
+                    size_of::<Option<Obj>>()
+                        + l.visit_unseen(&mut seen_nodes, |v| work.extend(v.handle()))
+                }
+                Obj::Map(m) | Obj::Set(m) => {
+                    size_of::<Option<Obj>>()
+                        + m.visit_unseen(&mut seen_nodes, |v| work.extend(v.handle()))
+                }
+                Obj::SortedMap(t) | Obj::SortedSet(t) => {
+                    size_of::<Option<Obj>>()
+                        + t.visit_unseen(&mut seen_nodes, |v| work.extend(v.handle()))
+                }
+                other => other.size(),
+            };
+            match obj {
+                Obj::Closure(c) => work.extend(c.upvalues.iter().filter_map(Value::handle)),
+                Obj::Cell(v) => work.extend(v.handle()),
+                Obj::Data(_, fields) => work.extend(fields.iter().filter_map(Value::handle)),
+                Obj::Str(_)
+                | Obj::Scope(_)
+                | Obj::List(_)
+                | Obj::Map(_)
+                | Obj::Set(_)
+                | Obj::SortedMap(_)
+                | Obj::SortedSet(_) => {}
+                Obj::Task(t) => work.extend(t.result.as_ref().and_then(Value::handle)),
+                Obj::Channel(c) => {
+                    let c = c.lock().unwrap_or_else(PoisonError::into_inner);
+                    work.extend(
+                        c.buffer
+                            .iter()
+                            .chain(c.senders.iter().map(|(_, _, v)| v))
+                            .filter_map(Value::handle),
+                    );
+                }
+            }
+        }
+
+        // Sweep. The slots views have taken are free, so stay as they are.
+        let mut garbage = Vec::new();
+        for i in 0..len {
+            let marked = self.table.slot(Gc(i as u32)).marked.replace(false);
+            if marked {
+                continue;
+            }
+            if let Some(obj) = self.slot_mut(i).take() {
+                garbage.push(obj);
+                slots.free.push(i as u32);
+            }
+        }
+        store.live.fetch_sub(garbage.len() as isize, Relaxed);
+        // Collect again once as much has been allocated as survived, so the
+        // time spent collecting stays proportional to the time allocating.
+        store.bytes.store(live_bytes, Relaxed);
+        let min = store.min_threshold.load(Relaxed);
+        store.threshold.store((live_bytes * 2).max(min), Relaxed);
+        drop(slots);
+        self.count();
+        Garbage { _objects: garbage }
+    }
+}
+
+impl Drop for Heap {
+    /// Give back the slots this view took, and its counts.
+    fn drop(&mut self) {
+        self.count();
+        let taken = std::mem::take(&mut self.taken);
+        self.store.slots().free.extend(taken);
+    }
+}
+
+impl Store {
+    fn slots(&self) -> MutexGuard<'_, Slots> {
+        self.slots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Make `GROWTH` more slots usable.
+    fn grow(&self, slots: &mut Slots) {
+        let from = Table::bytes(slots.usable);
+        let more = Table::bytes(GROWTH);
+        assert!(slots.usable + GROWTH <= MAX_OBJECTS, "the heap is full");
+        // SAFETY: inside the mapping the table reserved, past what is
+        // usable.
+        let failed = unsafe {
+            libc::mprotect(
+                self.table.slots.as_ptr().cast::<u8>().add(from).cast(),
+                more,
+                libc::PROT_READ | libc::PROT_WRITE,
+            )
+        } != 0;
+        if failed {
+            panic!(
+                "could not grow the heap: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        // The new pages are zero, which isn't a free slot: `None` isn't
+        // zero bytes. So each gets one written in.
+        for i in slots.usable..slots.usable + GROWTH {
+            // SAFETY: just made usable, and nothing reads it yet.
+            unsafe {
+                self.table.slots.as_ptr().add(i).write(Slot {
+                    obj: UnsafeCell::new(None),
+                    marked: Cell::new(false),
+                    cell_free: AtomicBool::new(false),
+                })
+            };
+        }
+        slots.usable += GROWTH;
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        let len = self.slots.get_mut().unwrap_or_else(|e| e.into_inner()).len;
+        for i in 0..len {
+            // SAFETY: the last view is gone, so nothing else uses objects.
+            unsafe { (*(*self.table.slots.as_ptr().add(i)).obj.get()).take() };
+        }
+        // SAFETY: the mapping `Table::reserve` made, which no copy of the
+        // table may use once the heap is gone.
+        unsafe { libc::munmap(self.table.slots.as_ptr().cast(), Table::bytes(MAX_OBJECTS)) };
+    }
+}
+
 impl Default for Heap {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Deref for Heap {
+    type Target = Table;
+
+    fn deref(&self) -> &Table {
+        &self.table
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn objects_stay_where_they_are_as_the_heap_grows() {
+        let mut heap = Heap::new();
+        let first = heap.alloc_str("first".into());
+        let reader: Table = *heap;
+        let at: *const str = reader.str(first);
+        for i in 0..3 * GROWTH {
+            heap.alloc_str(i.to_string().into());
+        }
+        assert!(std::ptr::eq(at, reader.str(first)));
+        assert_eq!(reader.str(first), "first");
+        assert_eq!(heap.live(), 3 * GROWTH + 1);
+    }
+
+    #[test]
+    fn views_of_a_heap_make_objects_in_slots_of_their_own() {
+        let mut a = Heap::new();
+        let mut b = a.share();
+        let mut made = Vec::new();
+        for i in 0..3 * TAKE {
+            made.push((a.alloc_str(format!("a{i}").into()), format!("a{i}")));
+            made.push((b.alloc_str(format!("b{i}").into()), format!("b{i}")));
+        }
+        let mut handles: Vec<Gc> = made.iter().map(|(gc, _)| *gc).collect();
+        handles.sort_unstable_by_key(|gc| gc.0);
+        handles.dedup();
+        assert_eq!(handles.len(), made.len());
+        for (gc, text) in &made {
+            assert_eq!(a.str(*gc), text);
+            assert_eq!(b.str(*gc), text);
+        }
+        b.count();
+        assert_eq!(a.live(), made.len());
+        // What b made and a doesn't keep is freed, and a can reuse it.
+        let kept: Vec<Value> = made[..2].iter().map(|(gc, _)| Value::Str(*gc)).collect();
+        a.collect(&kept, []);
+        assert_eq!(a.live(), 2);
+        drop(b);
+        assert_eq!(a.str(made[1].0), "b0");
+    }
+
+    #[test]
+    fn a_slot_is_small() {
+        // Boxing the state of scopes, tasks, and channels keeps every slot
+        // as small as the biggest of the common objects.
+        assert!(size_of::<Slot>() <= 48, "{}", size_of::<Slot>());
     }
 }

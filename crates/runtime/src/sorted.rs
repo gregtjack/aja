@@ -12,7 +12,7 @@
 //! depends on the heap they live in; callers pass the comparison. A sorted
 //! set is a sorted map whose values are all `void`.
 
-use std::{cmp::Ordering, collections::HashSet, mem::size_of, rc::Rc};
+use std::{cmp::Ordering, collections::HashSet, mem::size_of, sync::Arc};
 
 use super::value::Value;
 
@@ -21,7 +21,7 @@ const DELTA: usize = 3;
 /// When rebalancing, whether one rotation is enough or two are needed (Γ).
 const RATIO: usize = 2;
 
-type Link = Option<Rc<Node>>;
+type Link = Option<Arc<Node>>;
 
 struct Node {
     size: usize,
@@ -45,7 +45,7 @@ fn size(t: &Link) -> usize {
 }
 
 fn node(key: Value, value: Value, left: Link, right: Link) -> Link {
-    Some(Rc::new(Node {
+    Some(Arc::new(Node {
         size: size(&left) + size(&right) + 1,
         key,
         value,
@@ -171,7 +171,7 @@ fn glue(left: &Link, right: &Link) -> Link {
     }
 }
 
-fn remove_first(n: &Rc<Node>) -> (Value, Value, Link) {
+fn remove_first(n: &Arc<Node>) -> (Value, Value, Link) {
     match &n.left {
         None => (n.key.clone(), n.value.clone(), n.right.clone()),
         Some(l) => {
@@ -185,7 +185,7 @@ fn remove_first(n: &Rc<Node>) -> (Value, Value, Link) {
     }
 }
 
-fn remove_last(n: &Rc<Node>) -> (Value, Value, Link) {
+fn remove_last(n: &Arc<Node>) -> (Value, Value, Link) {
     match &n.right {
         None => (n.key.clone(), n.value.clone(), n.left.clone()),
         Some(r) => {
@@ -296,7 +296,7 @@ impl Tree {
     pub fn unshared_bytes(&self) -> usize {
         fn bytes(t: &Link) -> usize {
             match t {
-                Some(n) if Rc::strong_count(n) == 1 => {
+                Some(n) if Arc::strong_count(n) == 1 => {
                     size_of::<Node>() + bytes(&n.left) + bytes(&n.right)
                 }
                 _ => 0,
@@ -310,9 +310,9 @@ impl Tree {
     /// `List::visit_unseen`).
     pub fn visit_unseen(&self, seen: &mut HashSet<usize>, mut f: impl FnMut(&Value)) -> usize {
         let mut bytes = 0;
-        let mut work: Vec<&Rc<Node>> = self.root.iter().collect();
+        let mut work: Vec<&Arc<Node>> = self.root.iter().collect();
         while let Some(n) = work.pop() {
-            if !seen.insert(Rc::as_ptr(n) as usize) {
+            if !seen.insert(Arc::as_ptr(n) as usize) {
                 continue;
             }
             bytes += size_of::<Node>();

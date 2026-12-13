@@ -7,11 +7,11 @@
 //! 7 steps for any list that fits in memory) and adding one to the end is
 //! usually just a push onto the tail.
 //!
-//! Nodes are reference-counted and changed through [`Rc::make_mut`], so a
+//! Nodes are reference-counted and changed through [`Arc::make_mut`], so a
 //! node only this list uses is changed in place, and a shared one is copied
 //! first. Building a list from scratch therefore copies nothing.
 
-use std::{collections::HashSet, mem::size_of, rc::Rc};
+use std::{collections::HashSet, mem::size_of, sync::Arc};
 
 use super::value::Value;
 
@@ -21,19 +21,19 @@ const MASK: usize = WIDTH - 1;
 
 #[derive(Clone)]
 enum Node {
-    Branch(Vec<Rc<Node>>),
+    Branch(Vec<Arc<Node>>),
     Leaf(Vec<Value>),
 }
 
 impl Node {
-    fn children(&self) -> &Vec<Rc<Node>> {
+    fn children(&self) -> &Vec<Arc<Node>> {
         match self {
             Node::Branch(c) => c,
             Node::Leaf(_) => unreachable!("a branch was expected"),
         }
     }
 
-    fn children_mut(&mut self) -> &mut Vec<Rc<Node>> {
+    fn children_mut(&mut self) -> &mut Vec<Arc<Node>> {
         match self {
             Node::Branch(c) => c,
             Node::Leaf(_) => unreachable!("a branch was expected"),
@@ -60,8 +60,8 @@ pub struct List {
     len: usize,
     /// How far to shift an index to find its child of the root.
     shift: u32,
-    root: Rc<Node>,
-    tail: Rc<Vec<Value>>,
+    root: Arc<Node>,
+    tail: Arc<Vec<Value>>,
 }
 
 impl Default for List {
@@ -69,8 +69,8 @@ impl Default for List {
         List {
             len: 0,
             shift: BITS,
-            root: Rc::new(Node::Branch(Vec::new())),
-            tail: Rc::new(Vec::new()),
+            root: Arc::new(Node::Branch(Vec::new())),
+            tail: Arc::new(Vec::new()),
         }
     }
 }
@@ -127,18 +127,18 @@ impl List {
 
     pub fn push(&mut self, value: Value) {
         if self.len - self.tail_offset() < WIDTH {
-            Rc::make_mut(&mut self.tail).push(value);
+            Arc::make_mut(&mut self.tail).push(value);
             self.len += 1;
             return;
         }
         // The tail is full: move it into the tree.
-        let full = std::mem::replace(&mut self.tail, Rc::new(vec![value]));
-        let leaf = Rc::new(Node::Leaf(Rc::unwrap_or_clone(full)));
+        let full = std::mem::replace(&mut self.tail, Arc::new(vec![value]));
+        let leaf = Arc::new(Node::Leaf(Arc::unwrap_or_clone(full)));
         if (self.len >> BITS) > (1 << self.shift) {
             // The tree is full too: add a level.
-            let old = std::mem::replace(&mut self.root, Rc::new(Node::Branch(Vec::new())));
+            let old = std::mem::replace(&mut self.root, Arc::new(Node::Branch(Vec::new())));
             let path = new_path(self.shift, leaf);
-            *Rc::make_mut(&mut self.root).children_mut() = vec![old, path];
+            *Arc::make_mut(&mut self.root).children_mut() = vec![old, path];
             self.shift += BITS;
         } else {
             push_tail(self.len, self.shift, &mut self.root, leaf);
@@ -150,14 +150,14 @@ impl List {
     pub fn set(&mut self, i: usize, value: Value) {
         assert!(i < self.len, "index in range");
         if i >= self.tail_offset() {
-            Rc::make_mut(&mut self.tail)[i & MASK] = value;
+            Arc::make_mut(&mut self.tail)[i & MASK] = value;
             return;
         }
-        let mut node = Rc::make_mut(&mut self.root);
+        let mut node = Arc::make_mut(&mut self.root);
         let mut level = self.shift;
         while level > 0 {
             let child = &mut node.children_mut()[(i >> level) & MASK];
-            node = Rc::make_mut(child);
+            node = Arc::make_mut(child);
             level -= BITS;
         }
         node.values_mut()[i & MASK] = value;
@@ -174,20 +174,20 @@ impl List {
             _ => {}
         }
         if self.len - self.tail_offset() > 1 {
-            Rc::make_mut(&mut self.tail).pop();
+            Arc::make_mut(&mut self.tail).pop();
             self.len -= 1;
             return;
         }
         // The tail empties: the last leaf of the tree becomes the tail.
         let new_tail = self.leaf(self.len - 2).clone();
         let root = pop_tail(self.len, self.shift, &self.root)
-            .unwrap_or_else(|| Rc::new(Node::Branch(Vec::new())));
+            .unwrap_or_else(|| Arc::new(Node::Branch(Vec::new())));
         self.root = root;
         if self.shift > BITS && self.root.children().len() == 1 {
             self.root = self.root.children()[0].clone();
             self.shift -= BITS;
         }
-        self.tail = Rc::new(new_tail);
+        self.tail = Arc::new(new_tail);
         self.len -= 1;
     }
 
@@ -201,19 +201,19 @@ impl List {
     /// counted, and so are the nodes below it that only it holds; a shared
     /// node belongs to another list as well, as does everything below it.
     pub fn unshared_bytes(&self) -> usize {
-        fn node(n: &Rc<Node>) -> usize {
-            if Rc::strong_count(n) > 1 {
+        fn node(n: &Arc<Node>) -> usize {
+            if Arc::strong_count(n) > 1 {
                 return 0;
             }
             match &**n {
                 Node::Branch(children) => {
-                    children.len() * size_of::<Rc<Node>>()
+                    children.len() * size_of::<Arc<Node>>()
                         + children.iter().map(node).sum::<usize>()
                 }
                 Node::Leaf(values) => values.len() * size_of::<Value>(),
             }
         }
-        let tail = if Rc::strong_count(&self.tail) > 1 {
+        let tail = if Arc::strong_count(&self.tail) > 1 {
             0
         } else {
             self.tail.len() * size_of::<Value>()
@@ -226,13 +226,13 @@ impl List {
     /// use. The collector marks lists with this, so the nodes that versions
     /// of a list share are visited, and counted, once.
     pub fn visit_unseen(&self, seen: &mut HashSet<usize>, mut f: impl FnMut(&Value)) -> usize {
-        fn visit(n: &Rc<Node>, seen: &mut HashSet<usize>, f: &mut impl FnMut(&Value)) -> usize {
-            if !seen.insert(Rc::as_ptr(n) as usize) {
+        fn visit(n: &Arc<Node>, seen: &mut HashSet<usize>, f: &mut impl FnMut(&Value)) -> usize {
+            if !seen.insert(Arc::as_ptr(n) as usize) {
                 return 0;
             }
             match &**n {
                 Node::Branch(children) => {
-                    children.len() * size_of::<Rc<Node>>()
+                    children.len() * size_of::<Arc<Node>>()
                         + children.iter().map(|c| visit(c, seen, f)).sum::<usize>()
                 }
                 Node::Leaf(values) => {
@@ -242,7 +242,7 @@ impl List {
             }
         }
         let mut bytes = visit(&self.root, seen, &mut f);
-        if seen.insert(Rc::as_ptr(&self.tail) as usize) {
+        if seen.insert(Arc::as_ptr(&self.tail) as usize) {
             self.tail.iter().for_each(f);
             bytes += self.tail.len() * size_of::<Value>();
         }
@@ -263,19 +263,19 @@ impl List {
 }
 
 /// A chain of branches down to `leaf`, from a node at `level`.
-fn new_path(level: u32, leaf: Rc<Node>) -> Rc<Node> {
+fn new_path(level: u32, leaf: Arc<Node>) -> Arc<Node> {
     if level == 0 {
         leaf
     } else {
-        Rc::new(Node::Branch(vec![new_path(level - BITS, leaf)]))
+        Arc::new(Node::Branch(vec![new_path(level - BITS, leaf)]))
     }
 }
 
 /// Add `leaf` to the tree under `parent` (at `level`), for a list of `len`
 /// values whose full tail `leaf` was.
-fn push_tail(len: usize, level: u32, parent: &mut Rc<Node>, leaf: Rc<Node>) {
+fn push_tail(len: usize, level: u32, parent: &mut Arc<Node>, leaf: Arc<Node>) {
     let index = ((len - 1) >> level) & MASK;
-    let children = Rc::make_mut(parent).children_mut();
+    let children = Arc::make_mut(parent).children_mut();
     if level == BITS {
         children.push(leaf);
     } else if index < children.len() {
@@ -287,7 +287,7 @@ fn push_tail(len: usize, level: u32, parent: &mut Rc<Node>, leaf: Rc<Node>) {
 
 /// `node` (at `level`) without the tree's last leaf, for a list of `len`
 /// values, or `None` if nothing would be left.
-fn pop_tail(len: usize, level: u32, node: &Rc<Node>) -> Option<Rc<Node>> {
+fn pop_tail(len: usize, level: u32, node: &Arc<Node>) -> Option<Arc<Node>> {
     let index = ((len - 2) >> level) & MASK;
     let children = node.children();
     if level > BITS {
@@ -297,11 +297,11 @@ fn pop_tail(len: usize, level: u32, node: &Rc<Node>) -> Option<Rc<Node>> {
         }
         let mut kept = children[..index].to_vec();
         kept.extend(child);
-        Some(Rc::new(Node::Branch(kept)))
+        Some(Arc::new(Node::Branch(kept)))
     } else if index == 0 {
         None
     } else {
-        Some(Rc::new(Node::Branch(children[..index].to_vec())))
+        Some(Arc::new(Node::Branch(children[..index].to_vec())))
     }
 }
 

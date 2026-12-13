@@ -362,7 +362,9 @@ by a number with a fractional part.
    its scope and propagates to the parent. A cancelled task stops silently
    at its next safepoint (a call or a loop's back edge). Blocking
    intrinsics run on worker threads so that they block only their task.
-   Several OS threads, `select`, and timeouts come after. Started: tasks
+   `select` and timeouts come after; several OS threads are under way
+   (see [the M:N plan](plans/m-n.md)): compiled programs run tasks on a
+   worker thread per core, sharing one heap. Started: tasks
    in the VM ✅, `std::task` (scopes, `spawn`, `join`) ✅, a `sleep`
    that sleeps only its task ✅, and `std::time` (`Duration`, `Instant`,
    `sleep_for`, `sleep_until`) ✅. Cancelling a scope, which unwinds its

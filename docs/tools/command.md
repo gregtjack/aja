@@ -43,6 +43,10 @@ aja build main.aja -o myprogram
 `aja build` produces a self-contained executable that runs without Aja
 installed. Without `-o`, it's named after the source file.
 
+A compiled program runs its tasks on one OS thread per core. Set
+`AJA_THREADS` to use another number: `AJA_THREADS=1 ./myprogram` runs
+every task on one thread, in the same order each run, as the VM does.
+
 `aja run` and `aja build` need a C compiler, `cc`, for linking (see
 [Getting started](../getting-started.md#install-aja)).
 

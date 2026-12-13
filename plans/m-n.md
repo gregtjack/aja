@@ -235,10 +235,112 @@ today, the same every run.
    collect.** Local queues, stealing, the next slot, per-worker timers,
    the shared poller, the deadlock check, the blocking pool. This is a
    complete, correct M:N runtime, and the baseline every later step is
-   measured and tested against. The scope, task, and channel state goes
-   behind locks, and the nodes of lists, maps, and sorted maps, which
-   are `Rc`s outside the heap, become `Arc`s until step 4 moves them
-   into it, since tasks on different threads share them.
+   measured and tested against. In three parts, each leaving every
+   test passing:
+
+   1. **A heap other threads can read.** ✅ The objects are in a table
+      reserved once for the most a heap can hold (2^30), made usable
+      as it grows, so an object never moves and a thread can read it
+      while the heap's owner makes others: a reachable object is never
+      changed, cells and the state of scopes, tasks, and channels
+      aside. Reading goes through the table, changing through the
+      `Heap`. Scope, task, and channel state is boxed, which brings
+      a slot from 112 bytes to 48, and made allocating 8% faster. The
+      nodes of lists, maps, and sorted maps, which are outside the
+      heap, are `Arc`s instead of `Rc`s, since tasks on different
+      threads share them, until step 4 moves them into it; that cost
+      nothing measurable in a benchmark of building them.
+   2. **Several workers, one queue, stopping every worker to
+      collect.** ✅ A compiled program runs a worker thread per core
+      (`AJA_THREADS` to choose), all sharing one scheduler behind one
+      lock; scope, task, and channel state is changed only under it.
+      - **Allocation:** each worker has a view of the heap that
+        allocates into slots it has taken 256 at a time, without a
+        lock, and adds what it made to the heap's counts every 16 KiB.
+      - **Collection** stops every worker, as Go's does: the worker
+        that wants one sets a flag, and the others stop at their next
+        safepoint, allocation, or taking of the lock, with their
+        registers noted; a worker with no task counts as stopped. With
+        several workers the heap grows to at least 4 MiB between
+        collections, since each stops them all. What a collection
+        frees is dropped after the others go on.
+      - **Blocking natives** (input, output, the file system) count as
+        stopped while they block, so a task waiting for input doesn't
+        hold up a collection; they read only rooted objects meanwhile,
+        and make none.
+      - **The next slot** (Go's `runnext`) came forward from part 3: a
+        task woken by a running one goes to its worker's slot, to run
+        next there, and another worker takes it only after 20 µs. A
+        channel ping-pong on 4 workers was 7 times slower without it.
+      - **Tests:** the native tests that compare output with the VM's
+        run on one worker; the examples also run on 4, stressed and
+        not, printing the same lines in some order, with tests for
+        allocating tasks on 4 and 8 workers and for a collection while
+        a task waits for input.
+
+      Benchmarks, best of 5, before this part and after, on 1 worker
+      and on many: `fib(37)` 0.32 s throughout; a channel ping-pong
+      0.59 s, now 0.80 s on 1 worker (the lock taken at each channel
+      operation) and 0.72 s on 15; allocating closures and structs
+      1.01 s, now 1.10 s and 0.92 s. Eight tasks computing `fib(32)`
+      take 0.23 s on 1 worker, 0.06 s on 4, and 0.03 s on 8. Eight
+      tasks allocating lists, which every collection stops, take
+      0.38 s on 1 and 0.22 s on 4, but no less on 8: stopping every
+      worker is the limit, until step 4 gives each task a heap of
+      its own.
+   3. **A queue per worker, and channels off the lock.** ✅ (timers
+      per worker and the blocking pool wait; see below.) No lock is
+      held while a task switches away, and sending, receiving, and
+      closing take only the channel's lock.
+      - **Task slots:** each task has a slot that never moves, with an
+        atomic wait word: its state (runnable, parking, waiting), a
+        flag for a wait that was done for it, and the number of its
+        wait. A waker ends a wait by number, with one compare-and-swap,
+        so a channel's record of a waiter that was cancelled, or whose
+        slot was reused, is stale and skipped rather than removed. A
+        task woken while it is still switching away (parking) is queued
+        by its own worker once its stack is down.
+      - **Queues:** each worker has a queue and a next slot; a task
+        that a running task wakes or spawns goes in its worker's next
+        slot, and one with nothing to run takes half of another's
+        queue, or a task that has waited 20 µs in another's next slot.
+        A task in a next slot wakes no idle worker, as in Go: it would
+        find the task too new to take, and spin. With one worker every
+        task goes to the back of the one queue, in the VM's order.
+      - **The deadlock check** needs no shared counter changed at each
+        switch: each worker counts the tasks it takes and puts back
+        (odd while it has one), and the worker checking reads every
+        count before and after looking in the queues, since a task can
+        move from one worker to another between two reads.
+      - **Cancelling** a task that is parking leaves it to its worker,
+        which wakes it once it is down, still counted as busy.
+      - **What all workers wrote at every switch** costs as much as a
+        lock: a shared count of running tasks, the count of references
+        to a struct's layout that every value of it took (now a pinned
+        `&'static Layout`), and per-worker state on shared cache lines
+        (now 128 bytes apart). Eight pairs on 4 workers took 4.2 s
+        and 15 s of CPU with them, 2.9 s and 10 s without.
+      - **Tests:** the examples on several workers, and a pipeline and
+        scopes cancelled while their tasks send and receive, repeated,
+        on 2, 4, and 8 workers and stressed on 4; that test found two
+        races in this part's first versions.
+
+      Benchmarks, best of 3 (wall time): eight independent ping-pong
+      pairs 0.63 s on 1 worker, 0.24 s on 4, 0.20 s on 8 (before this
+      part: 0.64 s, 1.83 s, 2.61 s); one ping-pong pair, 20 million
+      round trips, 5.8 s on 1 worker and on 15 (6.3 s at step 2);
+      `fib(37)`, allocating closures and structs, and eight tasks
+      computing `fib(32)` as before. Eight tasks allocating lists take
+      0.37 s on 1 worker and 0.22 s on 4: every collection stops every
+      worker, and the collecting worker frees everyone's garbage, which
+      costs `malloc` twice what freeing it where it was made does.
+      Step 4, a heap per task, is the fix for both.
+
+      Not done yet, for the next part: timers per worker (sleeping
+      still takes the lock), waking a worker that waits on the network
+      when tasks are queued and no other worker is free, and a pool for
+      blocking natives (now they only count as stopped while they
+      block, so they hold up their worker's other tasks).
 4. **Task heaps, promoting to the shared heap.** Collection nodes become
    heap objects; each task allocates into and collects its own heap;
    `spawn`, `send`, and `join` promote. The shared heap still stops

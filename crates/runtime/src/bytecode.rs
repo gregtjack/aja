@@ -409,7 +409,8 @@ pub enum Op {
 pub type Literals = Vec<(u32, Box<str>)>;
 
 /// What the VM needs to know about a struct or one variant of an enum to
-/// build and show its values.
+/// build and show its values. Each value points at its layout, which
+/// lives as long as the program: see [`Layout::pin`].
 #[derive(Debug)]
 pub struct Layout {
     /// How values are shown: `Point`, or `Shape::Circle`.
@@ -418,6 +419,19 @@ pub struct Layout {
     pub tag: u32,
     /// A struct's field names; `None` for a variant, whose values are positional.
     pub fields: Option<Vec<Id>>,
+}
+
+impl Layout {
+    /// The layout `layout`, kept for as long as the program runs, for the
+    /// values made with it to point at. Values don't count references to
+    /// their layout: every allocation on every thread would change the one
+    /// count. A program has a layout for each struct and variant, so what
+    /// this keeps is small; pinning one again keeps nothing more.
+    pub fn pin(layout: &Arc<Layout>) -> &'static Layout {
+        // SAFETY: the reference this leaks is never given back, so the
+        // layout is never freed.
+        unsafe { &*Arc::into_raw(Arc::clone(layout)) }
+    }
 }
 
 /// Where a closure gets one of its captured values when it is created.
@@ -448,7 +462,7 @@ pub struct Proto {
     /// Closures defined inside this function.
     pub protos: Vec<Arc<Proto>>,
     /// The struct and variant layouts `NewData` instructions refer to.
-    pub layouts: Vec<Arc<Layout>>,
+    pub layouts: Vec<&'static Layout>,
     /// The values a closure made from this proto captures, in upvalue order.
     pub captures: Vec<Capture>,
     /// For `Call` instructions whose callee is a name, that name (by

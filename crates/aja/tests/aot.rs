@@ -79,12 +79,33 @@ fn outcome(out: &Output) -> (String, String, Option<i32>) {
     )
 }
 
+/// A compiled program's command, with one worker, which runs tasks in the
+/// order the VM does.
+fn one_worker(exe: &Path) -> Command {
+    let mut command = Command::new(exe);
+    command.env("AJA_THREADS", "1");
+    command
+}
+
+/// A compiled program's command, with `threads` workers, collecting at
+/// every allocation and ending every turn at its first safepoint if
+/// `stress`.
+fn workers(exe: &Path, threads: usize, stress: bool) -> Command {
+    let mut command = Command::new(exe);
+    command.env("AJA_THREADS", threads.to_string());
+    if stress {
+        command.env("AJA_STRESS", "1");
+    }
+    command
+}
+
 /// Check that `file`, given `args` and `input`, does the same compiled as
-/// on the VM: what it prints, the error that stops it, and its status.
+/// on the VM: what it prints, the error that stops it, and its status. On
+/// one worker, so that its tasks run in the same order.
 fn same_as_vm(file: &Path, dir: &Dir, args: &[&str], input: &str) {
     let exe = build(file, dir);
     let vm = run(aja().arg(file).args(args), input);
-    let native = run(Command::new(&exe).args(args), input);
+    let native = run(one_worker(&exe).args(args), input);
     assert_eq!(
         outcome(&native),
         outcome(&vm),
@@ -374,10 +395,284 @@ fn compiled_tasks_are_cancelled_and_cleaned_up_as_on_the_vm() {
     // And the same when every turn ends at its first safepoint and every
     // allocation collects.
     let exe = build(&file, &dir);
-    let usual = run(&mut Command::new(&exe), "");
-    let stressed = run(Command::new(&exe).env("AJA_STRESS", "1"), "");
+    let usual = run(&mut one_worker(&exe), "");
+    let stressed = run(one_worker(&exe).env("AJA_STRESS", "1"), "");
     assert_eq!(outcome(&stressed), outcome(&usual));
     assert_eq!(usual.status.code(), Some(0));
+
+    // On several workers, tasks run at once, so the lines come in another
+    // order; but they are the same lines.
+    for stress in [false, true] {
+        let out = run(&mut workers(&exe, 4, stress), "");
+        assert_eq!(
+            sorted_outcome(&out),
+            sorted_outcome(&usual),
+            "on 4 workers, stressed: {stress}"
+        );
+    }
+}
+
+/// What a run printed, its lines sorted, and how it ended: what doesn't
+/// depend on which of the tasks running at once prints first.
+fn sorted_outcome(out: &Output) -> (Vec<String>, String, Option<i32>) {
+    let (stdout, stderr, status) = outcome(out);
+    let mut lines: Vec<String> = stdout.lines().map(String::from).collect();
+    lines.sort();
+    (lines, stderr, status)
+}
+
+/// The examples print the same lines on several workers, in some order,
+/// as on the VM, whether or not every allocation collects and every turn
+/// ends at its first safepoint.
+#[test]
+fn compiled_examples_print_the_same_on_several_workers() {
+    let dir = Dir::new("workers");
+    // Not `channels`, which reports the longest of words that tie, nor
+    // `errors/deadlock`, which reports the task that waited last.
+    for name in [
+        "tasks",
+        "shutdown",
+        "http",
+        "defer",
+        "closures",
+        "collections",
+        "fs/watch",
+        "errors/task_failure",
+        "errors/cancelled_join",
+        "errors/scope_ended",
+    ] {
+        let file = Path::new("../../examples").join(format!("{name}.aja"));
+        let exe = build(&file, &dir);
+        let vm = run(aja().arg(&file), "");
+        for stress in [false, true] {
+            let out = run(&mut workers(&exe, 4, stress), "");
+            assert_eq!(
+                sorted_outcome(&out),
+                sorted_outcome(&vm),
+                "{name} on 4 workers (left) and on the VM (right), stressed: {stress}"
+            );
+        }
+    }
+    // Every task waits for another however they ran.
+    let exe = build(Path::new("../../examples/errors/deadlock.aja"), &dir);
+    let out = run(&mut workers(&exe, 4, false), "");
+    let (_, stderr, status) = outcome(&out);
+    assert!(stderr.starts_with("error: deadlock: "), "{stderr}");
+    assert_eq!(status, Some(1));
+}
+
+/// Tasks that allocate as they compute, so that every worker stops for
+/// collections, and pass their results over channels: `SIZE` strings
+/// each, ten times.
+const BUSY: &str = r#"import std::task;
+import std::channel;
+
+fn churn(seed: int, n: int) -> int {
+    var xs: List<str> = [];
+    var total = 0;
+    for i in 0..n {
+        xs = xs.push("{seed}:{i}");
+        if xs.len() == 100 {
+            for x in xs { total = total + x.len(); }
+            xs = [];
+        }
+    }
+    total
+}
+
+fn main() {
+    let (tx, rx) = channel::new(4);
+    let total = task::scope(fn(s) {
+        for w in 0..12 {
+            s.spawn(fn() {
+                for round in 0..10 { tx.send(churn(w * 100 + round, SIZE)); }
+            });
+        }
+        var sum = 0;
+        for i in 0..120 { sum = sum + rx.recv().unwrap_or(0); }
+        sum
+    });
+    println(total);
+}
+"#;
+
+#[test]
+fn compiled_tasks_allocate_and_collect_on_several_workers() {
+    // Big enough for many collections; small enough to collect at every
+    // allocation in a stressed run.
+    for (size, runs) in [
+        ("2000", &[(4, false), (8, false)][..]),
+        ("60", &[(4, true), (8, true)][..]),
+    ] {
+        let dir = Dir::new(&format!("busy-{size}"));
+        let file = dir.program(&BUSY.replace("SIZE", size));
+        let exe = build(&file, &dir);
+        let vm = run(aja().arg(&file), "");
+        assert_eq!(vm.status.code(), Some(0));
+        for &(threads, stress) in runs {
+            let out = run(&mut workers(&exe, threads, stress), "");
+            assert_eq!(
+                outcome(&out),
+                outcome(&vm),
+                "size {size} on {threads} workers, stressed: {stress}"
+            );
+        }
+    }
+}
+
+const CHANNELS: &str = r#"import std::task;
+import std::channel;
+
+// A pipeline with a producer, four workers, and a consumer, over buffered
+// and unbuffered channels that are closed when done.
+fn pipeline(n: int, cap: int) -> int {
+    let (atx, arx) = channel::new(cap);
+    let (btx, brx) = channel::new(cap);
+    task::scope(fn(s) {
+        s.spawn(fn() { for i in 0..n { atx.send(i); } atx.close(); });
+        for _ in 0..4 {
+            s.spawn(fn() {
+                var going = true;
+                while going {
+                    match arx.recv() { Some(v) => { btx.send(v * 2); }, None => { going = false; } }
+                }
+            });
+        }
+        var sum = 0;
+        for _ in 0..n { match brx.recv() { Some(v) => { sum = sum + v; }, None => {} } }
+        sum
+    })
+}
+
+// Scopes cancelled while their tasks send and receive, or are about to:
+// every wait must end.
+fn cancelled(n: int) -> int {
+    var ended = 0;
+    for _ in 0..n {
+        let (tx, rx) = channel::new(0);
+        task::scope(fn(c) {
+            c.spawn(fn() { rx.recv(); });
+            c.spawn(fn() { tx.send(1); tx.send(2); });
+            c.spawn(fn() { rx.recv(); });
+            c.cancel();
+        });
+        ended = ended + 1;
+    }
+    ended
+}
+
+fn main() {
+    var total = 0;
+    for round in 0..ROUNDS { total = total + pipeline(ITEMS, round % 3); }
+    println("pipeline {total}");
+    println("cancelled {cancelled(CANCELS)}");
+}
+"#;
+
+/// Channels used by tasks on several workers, which send and receive
+/// without the scheduler's lock: every value arrives once, and a task
+/// cancelled as it starts to wait stops waiting. Each run is repeated, as
+/// what goes wrong depends on how the workers' steps interleave.
+#[test]
+fn compiled_channels_work_across_several_workers() {
+    for (sizes, runs) in [
+        (
+            ("2000", "20", "3000"),
+            &[(2, false), (4, false), (8, false)][..],
+        ),
+        (("50", "3", "30"), &[(4, true)][..]),
+    ] {
+        let (items, rounds, cancels) = sizes;
+        let dir = Dir::new(&format!("channels-{items}"));
+        let program = CHANNELS
+            .replace("ITEMS", items)
+            .replace("ROUNDS", rounds)
+            .replace("CANCELS", cancels);
+        let file = dir.program(&program);
+        let exe = build(&file, &dir);
+        let vm = run(aja().arg(&file), "");
+        assert_eq!(vm.status.code(), Some(0), "{}", outcome(&vm).1);
+        for &(threads, stress) in runs {
+            for _ in 0..3 {
+                let out = run(&mut workers(&exe, threads, stress), "");
+                assert_eq!(
+                    outcome(&out),
+                    outcome(&vm),
+                    "{items} items on {threads} workers, stressed: {stress}"
+                );
+            }
+        }
+    }
+}
+
+/// A task waiting for input doesn't keep the others from collecting: the
+/// worker it is on counts as stopped while it waits.
+#[test]
+fn a_compiled_task_waiting_for_input_lets_the_others_collect() {
+    use std::io::{BufRead, BufReader};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = Dir::new("blocked");
+    let file = dir.program(
+        r#"import std::task;
+import std::io;
+
+fn churn(n: int) -> int {
+    var total = 0;
+    for i in 0..n { total = total + "{i}".len(); }
+    total
+}
+
+fn main() {
+    task::scope(fn(s) {
+        let reader = s.spawn(fn() { io::stdin().read_line() });
+        let busy = s.spawn(fn() { churn(2_000_000) });
+        println("churned {busy.join()}");
+        match reader.join() {
+            Ok(Some(line)) => println("read {line}"),
+            Ok(None) => println("no input"),
+            Err(e) => println("failed: {e.message}"),
+        }
+    });
+}
+"#,
+    );
+    let exe = build(&file, &dir);
+    let mut child = workers(&exe, 2, false)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("the program starts");
+    // The busy task finishes, collecting many times, while the reader
+    // still waits: only then is there any input.
+    let (tx, rx) = mpsc::channel();
+    let stdout = child.stdout.take().unwrap();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            let _ = tx.send(line.unwrap());
+        }
+    });
+    let first = rx.recv_timeout(Duration::from_secs(60));
+    if first.is_err() {
+        child.kill().unwrap();
+        panic!("the busy task didn't finish while another waited for input");
+    }
+    assert_eq!(first.unwrap(), "churned 12888890");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(
+            b"hello
+",
+        )
+        .unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(60)).unwrap(),
+        "read hello"
+    );
+    assert!(child.wait().unwrap().success());
 }
 
 #[test]
@@ -415,8 +710,8 @@ fn compiled_examples_run_the_same_under_stress() {
             &Path::new("../../examples").join(format!("{name}.aja")),
             &dir,
         );
-        let usual = run(&mut Command::new(&exe), "");
-        let stressed = run(Command::new(&exe).env("AJA_STRESS", "1"), "");
+        let usual = run(&mut one_worker(&exe), "");
+        let stressed = run(one_worker(&exe).env("AJA_STRESS", "1"), "");
         assert_eq!(outcome(&stressed), outcome(&usual), "{name}");
     }
 }

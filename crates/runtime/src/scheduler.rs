@@ -43,6 +43,23 @@
 //! priority would never get to do, so a task that keeps others waiting
 //! for a thousand steps drops below the tasks with random priorities
 //! (though above those whose priority a chosen step dropped).
+//!
+//! A native program runs tasks on several threads, its workers, which
+//! share one scheduler under a lock. Each one [`pick`](Scheduler::pick)s a
+//! task, runs it for a turn, and puts it back: in the queue
+//! ([`requeue`](Scheduler::requeue)), waiting
+//! ([`park`](Scheduler::park)), or finished
+//! ([`retire`](Scheduler::retire)). The running task, which the
+//! scheduler's functions act on, is that of the worker holding the lock,
+//! which sets it when it takes the lock.
+//!
+//! With several workers, a task that a running task wakes or spawns goes
+//! in that worker's next slot, as in Go: the worker runs it as soon as
+//! its own task waits or its turn ends, so two tasks that hand values back
+//! and forth stay on one thread rather than waking another for each. A
+//! task the slot held before goes in the queue, for any worker; and an
+//! idle worker takes a task from another's slot once it has waited there
+//! for [`STEAL_AFTER`].
 
 use std::{
     cmp::Reverse,
@@ -54,6 +71,8 @@ use std::{
 mod explore;
 pub use explore::Schedule;
 use explore::{Explore, RunQueue};
+mod table;
+pub use table::{Cancel, Slot, Table};
 
 use crate::ast::Span;
 
@@ -75,6 +94,10 @@ pub trait TaskStack: Default {
 
 /// How many safepoints a task's turn lasts.
 pub const SLICE: u32 = 2000;
+
+/// How long a task waits in a worker's next slot before an idle worker
+/// may take it.
+pub const STEAL_AFTER: Duration = Duration::from_micros(20);
 
 /// A task's place in [`Scheduler::tasks`].
 pub type TaskId = usize;
@@ -151,6 +174,14 @@ pub enum Outcome {
     Error(String),
 }
 
+/// Where the tasks that become runnable go when a native program's
+/// workers run them, rather than in the scheduler's queue.
+pub trait Ready: Send + Sync {
+    /// Give task `id`, just woken or spawned, to worker `worker`, which
+    /// holds the scheduler's lock: in its next slot if `next`.
+    fn ready(&self, worker: usize, id: TaskId, next: bool);
+}
+
 /// Whether there is a task to run after the running one stopped.
 pub enum Next {
     /// The next task is running now.
@@ -192,34 +223,14 @@ impl Wait {
     }
 }
 
-/// Where a task is in being cancelled.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Cancel {
-    No,
-    /// Its scope was cancelled; it stops at its next safepoint or wait.
-    Requested,
-    /// It is running its deferred code on the way out of its frames.
-    Unwinding,
-}
-
-struct Task<S> {
-    /// Its call stack, while it isn't running.
-    stack: S,
+/// What the scheduler keeps of a task under its lock; the rest is in its
+/// [`Slot`].
+struct Task {
     state: State,
-    /// How its last intrinsic that can fail went (see
-    /// `std::native::status`), while it isn't running.
-    status: (i64, String),
     /// The `Task` that a spawned task's result goes in, and the scope it
     /// was spawned in. `None` for the tasks a run starts with.
     handle: Option<Gc>,
     scope: Option<Gc>,
-    /// Set when what the task waited for has happened on its behalf (its
-    /// sleep ended, or a receiver took the value it was sending), so its
-    /// call, which runs again, returns.
-    done: bool,
-    /// What it is waiting for, while it waits.
-    waiting_on: Option<Wait>,
-    cancel: Cancel,
     /// Where it and the tasks it was spawned from were spawned, outermost
     /// first; empty for the tasks a run starts with.
     origin: Arc<[Span]>,
@@ -229,10 +240,9 @@ struct Task<S> {
 }
 
 enum State {
-    /// Running, or in the run queue for its turn.
-    Runnable,
-    /// Waiting to be woken.
-    Waiting,
+    /// Running, waiting, or in the run queue for its turn: its slot's
+    /// wait word says which.
+    Live,
     /// Finished, with the value its function returned. A spawned task's
     /// value goes in its `Task` instead, and its slot is freed.
     Done(Value),
@@ -241,8 +251,9 @@ enum State {
 }
 
 pub struct Scheduler<S> {
-    /// Every task of the current run, by id.
-    tasks: Vec<Task<S>>,
+    /// Every task of the current run, by id, and their slots.
+    tasks: Vec<Task>,
+    table: Arc<Table<S>>,
     /// The running task.
     current: TaskId,
     /// The tasks waiting for a turn, in the order they get one.
@@ -256,9 +267,6 @@ pub struct Scheduler<S> {
     timers_set: u64,
     /// The sockets, and the tasks waiting on them.
     pub net: net::Net,
-    /// How many tasks have been asked to stop but haven't started to, so
-    /// that checking for one costs nothing while there are none.
-    requested: usize,
     /// End every turn at its first safepoint, to flush out code that
     /// depends on when switches happen. Used by tests.
     pub stress: bool,
@@ -266,6 +274,14 @@ pub struct Scheduler<S> {
     explore: Option<Explore>,
     /// How many tasks have been spawned in this run.
     spawned: usize,
+    /// Whether a worker is waiting on the network.
+    polling: bool,
+    /// Where the tasks that become runnable go, if workers run them, and
+    /// the worker holding the lock, whose running task, if it has one,
+    /// gets the tasks it wakes next (see the module's documentation).
+    ready_to: Option<Arc<dyn Ready>>,
+    worker: usize,
+    next: bool,
     /// Each task given a turn, in order.
     #[cfg(any(test, feature = "testing"))]
     pub switches: Vec<TaskId>,
@@ -275,16 +291,20 @@ impl<S: TaskStack> Scheduler<S> {
     pub fn new() -> Self {
         Scheduler {
             tasks: Vec::new(),
+            table: Arc::new(Table::new()),
             current: 0,
             run_queue: RunQueue::Fifo(VecDeque::new()),
             free: Vec::new(),
             timers: BinaryHeap::new(),
             timers_set: 0,
             net: net::Net::new(),
-            requested: 0,
             stress: false,
             explore: None,
             spawned: 0,
+            polling: false,
+            ready_to: None,
+            worker: 0,
+            next: false,
             #[cfg(any(test, feature = "testing"))]
             switches: Vec::new(),
         }
@@ -292,12 +312,13 @@ impl<S: TaskStack> Scheduler<S> {
 
     /// Forget every task, to start a new run.
     pub fn clear(&mut self) {
+        self.polling = false;
         self.tasks.clear();
+        self.table = Arc::new(Table::new());
         self.run_queue.clear();
         self.free.clear();
         self.timers.clear();
         self.net = net::Net::new();
-        self.requested = 0;
         self.spawned = 0;
         if let Some(explore) = &mut self.explore {
             explore.restart();
@@ -332,6 +353,32 @@ impl<S: TaskStack> Scheduler<S> {
         }
     }
 
+    /// The tasks' slots, which workers reach without the lock.
+    pub fn table(&self) -> &Arc<Table<S>> {
+        &self.table
+    }
+
+    fn slot(&self, id: TaskId) -> &Slot<S> {
+        self.table.slot(id)
+    }
+
+    /// What task `id` waits for, if it waits.
+    fn waiting_on(&self, id: TaskId) -> Option<Wait> {
+        let slot = self.slot(id);
+        // SAFETY: written before its word says it waits, and only by the
+        // task, which doesn't run while it waits.
+        slot.is_waiting()
+            .then(|| unsafe { *slot.waiting_on.get() })
+            .flatten()
+    }
+
+    /// Task `id`'s stack, which isn't running.
+    fn stack(&self, id: TaskId) -> &S {
+        // SAFETY: the scheduler has the tasks that aren't running, and
+        // changes their stacks only through `&mut self`.
+        unsafe { &*self.slot(id).stack.get() }
+    }
+
     /// Count a step of an explored schedule, which is a chance to switch,
     /// and drop the running task's priority if this is one of the steps
     /// chosen to.
@@ -358,55 +405,52 @@ impl<S: TaskStack> Scheduler<S> {
         self.waiting_for(Wait::Sleep(self.timers_set));
     }
 
-    /// Record what the running task is about to wait for.
-    pub fn waiting_for(&mut self, what: Wait) {
-        self.tasks[self.current].waiting_on = Some(what);
+    /// The running task starts to wait for `what`. Returns the number of
+    /// this wait, by which a channel names it (see [`table`]).
+    pub fn waiting_for(&mut self, what: Wait) -> u64 {
+        self.table.set_last_waiter(self.current);
+        // SAFETY: the running task's worker holds the lock.
+        unsafe { self.slot(self.current).start_wait(what) }
     }
 
     /// Wake task `id` if it is waiting for `what`. A cancelled task stops
     /// waiting early, so a timer or join it was waiting for may come later,
     /// when it is waiting for something else or its slot is another task's.
     pub fn wake_for(&mut self, id: TaskId, what: Wait) -> bool {
-        let task = &self.tasks[id];
-        let waiting = matches!(task.state, State::Waiting) && task.waiting_on == Some(what);
-        if waiting {
-            self.wake(id);
+        if self.waiting_on(id) != Some(what) {
+            return false;
         }
-        waiting
+        let n = self.slot(id).number();
+        self.wake(id, n, false)
     }
 
-    /// Whether what the running task waited for has just been done for it
-    /// (see [`Task::done`]), which then counts as over.
-    pub fn take_done(&mut self) -> bool {
-        std::mem::take(&mut self.tasks[self.current].done)
-    }
-
-    /// Wake task `id`, which is sending on channel `ch`, a receiver having
-    /// taken its value.
-    pub fn delivered(&mut self, id: TaskId, ch: Gc) {
-        debug_assert_eq!(self.tasks[id].waiting_on, Some(Wait::Send(ch)));
-        self.tasks[id].done = true;
-        self.wake(id);
-    }
-
-    /// Wake the first of `receivers` still waiting to receive from `ch`.
-    pub fn wake_receiver(&mut self, receivers: &mut std::collections::VecDeque<TaskId>, ch: Gc) {
-        while let Some(id) = receivers.pop_front() {
-            if self.wake_for(id, Wait::Recv(ch)) {
-                break;
+    /// End task `id`'s wait number `n`, if it is still waiting for it, with
+    /// what it waited for done for it if `done`; the task, if its stack is
+    /// down, goes in the queue. Returns whether it was waiting.
+    pub fn wake(&mut self, id: TaskId, n: u64, done: bool) -> bool {
+        match self.slot(id).wake(n, done) {
+            None => false,
+            Some(down) => {
+                if down {
+                    self.ready(id);
+                }
+                true
             }
         }
     }
 
+    /// Whether what the running task waited for has just been done for it,
+    /// which then counts as over.
+    pub fn take_done(&mut self) -> bool {
+        self.slot(self.current).take_done()
+    }
+
     /// Stop task `id`, which has been cancelled, waiting for what it waits
-    /// for, dropping its place in any queue: a value it was sending isn't
-    /// sent.
-    fn forget(&mut self, id: TaskId, heap: &mut Heap) {
-        match self.tasks[id].waiting_on {
-            Some(Wait::Net) => self.net.forget(id),
-            Some(Wait::Send(ch)) => heap.channel(ch).senders.retain(|(t, _)| *t != id),
-            Some(Wait::Recv(ch)) => heap.channel(ch).receivers.retain(|t| *t != id),
-            _ => {}
+    /// for. A channel's record of it is stale once it stops waiting, so a
+    /// value it was sending isn't sent.
+    fn forget(&mut self, id: TaskId) {
+        if self.waiting_on(id) == Some(Wait::Net) {
+            self.net.forget(id);
         }
     }
 
@@ -421,10 +465,9 @@ impl<S: TaskStack> Scheduler<S> {
                 break;
             }
             let Reverse((_, n, _)) = self.timers.pop().unwrap();
-            let task = &self.tasks[id];
-            if matches!(task.state, State::Waiting) && task.waiting_on == Some(Wait::Sleep(n)) {
-                self.tasks[id].done = true;
-                self.wake(id);
+            if self.waiting_on(id) == Some(Wait::Sleep(n)) {
+                let number = self.slot(id).number();
+                self.wake(id, number, true);
             }
         }
     }
@@ -444,6 +487,17 @@ impl<S: TaskStack> Scheduler<S> {
         }
     }
 
+    /// Drop the timers at the front that would wake no one: a cancelled
+    /// task's timer isn't worth waiting for.
+    fn drop_dead_timers(&mut self) {
+        while let Some(&Reverse((_, n, id))) = self.timers.peek() {
+            if self.waiting_on(id) == Some(Wait::Sleep(n)) {
+                break;
+            }
+            self.timers.pop();
+        }
+    }
+
     /// The next task to run, waiting for a sleeping one to wake, or a
     /// socket to be ready, if none can run now. `None` if no task can ever
     /// run.
@@ -453,15 +507,7 @@ impl<S: TaskStack> Scheduler<S> {
             if let Some(next) = self.run_queue.pop() {
                 return Some(next);
             }
-            // A cancelled task's timer wakes no one, so isn't worth
-            // waiting for.
-            while let Some(&Reverse((_, n, id))) = self.timers.peek() {
-                let task = &self.tasks[id];
-                if matches!(task.state, State::Waiting) && task.waiting_on == Some(Wait::Sleep(n)) {
-                    break;
-                }
-                self.timers.pop();
-            }
+            self.drop_dead_timers();
             let now = self.now();
             let until = self
                 .timers
@@ -492,6 +538,136 @@ impl<S: TaskStack> Scheduler<S> {
         self.current
     }
 
+    /// Make `id` the running task, as the worker running it takes the lock.
+    pub fn set_current(&mut self, id: TaskId) {
+        self.current = id;
+    }
+
+    /// From now on, give the tasks that become runnable to workers, by
+    /// `ready_to`, rather than queueing them here.
+    pub fn set_ready(&mut self, ready_to: Arc<dyn Ready>) {
+        self.ready_to = Some(ready_to);
+    }
+
+    /// Worker `worker` holds the lock: the tasks that become runnable go
+    /// to it, and in its next slot if `next`.
+    pub fn set_worker(&mut self, worker: usize, next: bool) {
+        self.worker = worker;
+        self.next = next;
+    }
+
+    /// Put task `id`, just woken or spawned, in the queue, or give it to
+    /// the worker holding the lock.
+    fn ready(&mut self, id: TaskId) {
+        match &self.ready_to {
+            Some(ready_to) => ready_to.ready(self.worker, id, self.next),
+            None => self.queue(id),
+        }
+    }
+
+    /// Wake the sleepers whose time has come, and the tasks whose sockets
+    /// are ready, unless a worker waits on the network and so wakes its
+    /// tasks itself. They go to the worker holding the lock, but not in
+    /// its next slot.
+    pub fn wake_due(&mut self) {
+        let next = std::mem::take(&mut self.next);
+        self.wake_sleepers();
+        if self.net.is_waiting() && !self.polling {
+            self.wake_net(Some(Duration::ZERO));
+        }
+        self.next = next;
+    }
+
+    /// How long until the next sleeper wakes, if one sleeps.
+    pub fn next_timer(&mut self) -> Option<Duration> {
+        self.drop_dead_timers();
+        let now = self.now();
+        self.timers
+            .peek()
+            .map(|&Reverse((at, _, _))| at.saturating_duration_since(now))
+    }
+
+    /// Whether a task waits on the network.
+    pub fn net_waiting(&self) -> bool {
+        self.net.is_waiting()
+    }
+
+    /// The task that last started to wait, until another finished, for a
+    /// deadlock's report.
+    pub fn last_waiter(&self) -> Option<TaskId> {
+        self.table.last_waiter()
+    }
+
+    /// Whether any task waits, so that, with none able to run, none ever
+    /// will.
+    pub fn deadlocked(&self) -> bool {
+        self.any_waiting()
+    }
+
+    /// A worker with nothing to run waits on the network, after this,
+    /// without the lock; `None` if there is nothing to wait on after all.
+    pub fn start_poll(&mut self, timeout: Option<Duration>) -> Option<net::Poll> {
+        let poll = self.net.start_poll(timeout)?;
+        self.polling = true;
+        Some(poll)
+    }
+
+    /// Queue the tasks whose sockets are ready, after a worker has waited
+    /// on `poll`.
+    pub fn end_poll(&mut self, poll: net::Poll) {
+        self.polling = false;
+        for id in self.net.end_poll(poll) {
+            self.wake_for(id, Wait::Net);
+        }
+    }
+
+    /// Whether a worker is waiting on the network.
+    pub fn is_polling(&self) -> bool {
+        self.polling
+    }
+
+    /// The running task has returned `value` (or stopped, if `None`) from
+    /// its outermost frame, so it is done (see [`finish`](Self::finish)).
+    pub fn retire(&mut self, value: Option<Value>, heap: &mut Heap, stack: &mut S) {
+        self.done(value, heap, stack);
+    }
+
+    /// Task `id`, cancelled, has just been put down to wait: wake it, as
+    /// [`cancel_scope`](Self::cancel_scope) would have had it been down,
+    /// if it still waits for wait `n`.
+    pub fn wake_cancelled(&mut self, id: TaskId, n: u64) {
+        if self.slot(id).number() == n && self.should_stop_waiting(id) {
+            self.forget(id);
+            self.wake(id, n, false);
+        }
+    }
+
+    /// Whether task `id`, cancelled and waiting with its stack down,
+    /// stops waiting: unless it waits for the tasks of a scope it opened,
+    /// which are stopping too and wake it when they have, or in deferred
+    /// code, which runs to its end first.
+    fn should_stop_waiting(&self, id: TaskId) -> bool {
+        let waiting = self.waiting_on(id);
+        self.slot(id).is_parked()
+            && waiting.is_some()
+            && !matches!(waiting, Some(Wait::Close(_)))
+            && !self.stack(id).waits_in_deferred()
+    }
+
+    /// The task waiting longest to be told how its wait went, for a
+    /// deadlock's report: what it waits for, where it and those it came
+    /// from were spawned, and its stack.
+    pub fn describe(&self, id: TaskId) -> (&'static str, &[Span], &S) {
+        let what = self.waiting_on(id).map_or("waiting", Wait::describe);
+        (what, &self.tasks[id].origin[..], self.stack(id))
+    }
+
+    /// Whether any task is waiting.
+    fn any_waiting(&self) -> bool {
+        (0..self.tasks.len())
+            .any(|id| matches!(self.tasks[id].state, State::Live) && self.slot(id).is_waiting())
+    }
+
     /// A new task whose call stack is `stack`, set up to call a function
     /// that takes no arguments, in the queue to run. A spawned task has a
     /// `handle` for its result and the `scope` it belongs to.
@@ -503,14 +679,9 @@ impl<S: TaskStack> Scheduler<S> {
         origin: Arc<[Span]>,
     ) -> TaskId {
         let task = Task {
-            stack,
-            state: State::Runnable,
-            status: (0, String::new()),
+            state: State::Live,
             handle,
             scope,
-            done: false,
-            waiting_on: None,
-            cancel: Cancel::No,
             origin,
             priority: self.explore.as_mut().map_or(0, Explore::priority),
         };
@@ -527,7 +698,14 @@ impl<S: TaskStack> Scheduler<S> {
                 self.tasks.len() - 1
             }
         };
-        self.queue(id);
+        self.table.make(id);
+        let slot = self.table.slot(id);
+        // SAFETY: the slot is free, so the scheduler has it.
+        unsafe {
+            slot.reset();
+            *slot.stack.get() = stack;
+        }
+        self.ready(id);
         id
     }
 
@@ -580,22 +758,11 @@ impl<S: TaskStack> Scheduler<S> {
         // Wake the sleepers whose time has come, and the tasks whose
         // sockets are ready, so they get a turn soon even while other tasks
         // compute without waiting.
-        self.wake_sleepers();
-        if self.net.is_waiting() {
-            self.wake_net(Some(Duration::ZERO));
-        }
+        self.wake_due();
         !self.run_queue.is_empty()
     }
 
     /// Put waiting task `id` back in the run queue.
-    fn wake(&mut self, id: TaskId) {
-        debug_assert!(matches!(self.tasks[id].state, State::Waiting));
-        let task = &mut self.tasks[id];
-        task.state = State::Runnable;
-        task.waiting_on = None;
-        self.queue(id);
-    }
-
     /// Where the running task and those it was spawned from were spawned.
     pub fn origin(&self) -> Arc<[Span]> {
         self.tasks[self.current].origin.clone()
@@ -604,20 +771,13 @@ impl<S: TaskStack> Scheduler<S> {
     /// Whether the running task has been asked to stop and hasn't started
     /// to. Cheap while no task has been.
     pub fn cancel_requested(&self) -> bool {
-        self.requested > 0 && self.tasks[self.current].cancel == Cancel::Requested
+        self.table.cancel_requested(self.current)
     }
 
     /// The running task starts to stop: from now on it runs only its
     /// deferred code, which nothing cancels.
     pub fn start_unwinding(&mut self) {
-        let task = &mut self.tasks[self.current];
-        debug_assert_eq!(task.cancel, Cancel::Requested);
-        task.cancel = Cancel::Unwinding;
-        // It may have been woken, then cancelled before its turn: the call
-        // it was woken from never ran again, so what that call left to be
-        // picked up must not reach the next call the deferred code makes.
-        task.done = false;
-        self.requested -= 1;
+        self.table.start_unwinding(self.current);
         self.net.forget(self.current);
     }
 
@@ -635,15 +795,14 @@ impl<S: TaskStack> Scheduler<S> {
             }
             state.cancelled = true;
             for id in 0..self.tasks.len() {
-                let task = &mut self.tasks[id];
+                let task = &self.tasks[id];
                 if task.scope != Some(s)
-                    || task.cancel != Cancel::No
+                    || self.slot(id).cancel() != Cancel::No
                     || matches!(task.state, State::Free | State::Done(_))
                 {
                     continue;
                 }
-                task.cancel = Cancel::Requested;
-                self.requested += 1;
+                self.table.request_cancel(id);
                 // The scopes it opened that still have tasks.
                 for other in &self.tasks {
                     if let Some(inner) = other.scope {
@@ -652,13 +811,11 @@ impl<S: TaskStack> Scheduler<S> {
                         }
                     }
                 }
-                let task = &self.tasks[id];
-                if matches!(task.state, State::Waiting)
-                    && !matches!(task.waiting_on, Some(Wait::Close(_)))
-                    && !task.stack.waits_in_deferred()
-                {
-                    self.forget(id, heap);
-                    self.wake(id);
+                // One still parking is woken by its worker once it is down.
+                if self.should_stop_waiting(id) {
+                    self.forget(id);
+                    let n = self.slot(id).number();
+                    self.wake(id, n, false);
                 }
             }
         }
@@ -668,7 +825,11 @@ impl<S: TaskStack> Scheduler<S> {
     /// task. In the VM, every frame's `ip` must be up to date.
     pub fn wait(&mut self, stack: &mut S) -> Next {
         self.step();
-        self.tasks[self.current].state = State::Waiting;
+        let parked = self.slot(self.current).parked();
+        debug_assert!(
+            parked,
+            "nothing wakes a task while it switches away in the VM"
+        );
         match self.next_task() {
             Some(next) => {
                 self.switch(next, stack);
@@ -683,7 +844,22 @@ impl<S: TaskStack> Scheduler<S> {
     /// the tasks joining it, and the last task of a scope wakes the task
     /// waiting to end it. Then the next task runs.
     pub fn finish(&mut self, value: Option<Value>, heap: &mut Heap, stack: &mut S) -> Next {
+        self.done(value, heap, stack);
+        match self.next_task() {
+            Some(next) => {
+                self.switch(next, stack);
+                Next::Switched
+            }
+            None if self.any_waiting() => Next::Deadlock,
+            None => Next::Finished,
+        }
+    }
+
+    /// The running task is done, as [`finish`](Self::finish) says, and its
+    /// stack, in `stack`, is dropped.
+    fn done(&mut self, value: Option<Value>, heap: &mut Heap, stack: &mut S) {
         self.step();
+        self.table.clear_last_waiter();
         *stack = S::default();
         let task = &mut self.tasks[self.current];
         match task.handle.take() {
@@ -693,7 +869,6 @@ impl<S: TaskStack> Scheduler<S> {
             }
             Some(handle) => {
                 task.state = State::Free;
-                task.cancel = Cancel::No;
                 let scope = task.scope.take().expect("a spawned task has a scope");
                 self.free.push(self.current);
                 let state = heap.task(handle);
@@ -711,14 +886,6 @@ impl<S: TaskStack> Scheduler<S> {
                 }
             }
         }
-        match self.next_task() {
-            Some(next) => {
-                self.switch(next, stack);
-                Next::Switched
-            }
-            None if self.tasks.iter().any(|t| matches!(t.state, State::Waiting)) => Next::Deadlock,
-            None => Next::Finished,
-        }
     }
 
     /// What each task the run started with returned, once every task has
@@ -731,7 +898,7 @@ impl<S: TaskStack> Scheduler<S> {
             .filter_map(|t| match t.state {
                 State::Done(v) => Some(v),
                 State::Free => None,
-                State::Runnable | State::Waiting => unreachable!("every task has finished"),
+                State::Live => unreachable!("every task has finished"),
             })
             .collect()
     }
@@ -739,26 +906,32 @@ impl<S: TaskStack> Scheduler<S> {
     /// Each waiting task but the running one: what it waits for, where it
     /// was spawned, and its stack, for a deadlock's report.
     pub fn waiting(&self) -> impl Iterator<Item = (&'static str, &[Span], &S)> {
-        self.tasks
-            .iter()
-            .enumerate()
-            .filter(move |(id, t)| *id != self.current && matches!(t.state, State::Waiting))
-            .map(|(_, t)| {
-                let what = t.waiting_on.map_or("waiting", Wait::describe);
-                (what, &t.origin[..], &t.stack)
+        self.waiting_but(Some(self.current))
+    }
+
+    /// Each waiting task but `but`, as [`waiting`](Self::waiting) gives them.
+    pub fn waiting_but(
+        &self,
+        but: Option<TaskId>,
+    ) -> impl Iterator<Item = (&'static str, &[Span], &S)> {
+        (0..self.tasks.len())
+            .filter(move |&id| {
+                Some(id) != but
+                    && matches!(self.tasks[id].state, State::Live)
+                    && self.slot(id).is_waiting()
             })
+            .map(|id| self.describe(id))
     }
 
     /// What the running task is waiting for, for a deadlock's report.
     pub fn current_wait(&self) -> &'static str {
-        self.tasks[self.current]
-            .waiting_on
+        self.waiting_on(self.current)
             .map_or("waiting", Wait::describe)
     }
 
     /// The stack of every task but the running one, for the collector.
     pub fn stacks(&self) -> impl Iterator<Item = &S> {
-        self.tasks.iter().map(|t| &t.stack)
+        (0..self.tasks.len()).map(|id| self.stack(id))
     }
 
     /// The results of the finished tasks, which the collector keeps.
@@ -783,19 +956,31 @@ impl<S: TaskStack> Scheduler<S> {
         if let Some(explore) = &mut self.explore {
             explore.switched();
         }
-        let task = &mut self.tasks[self.current];
-        std::mem::swap(&mut task.stack, stack);
-        task.status = native::take_status();
+        self.put_down(stack);
         self.current = next;
         self.resume(next, stack);
+    }
+
+    /// Move the running task's stack (from `stack`) and status into its
+    /// [`Task`].
+    fn put_down(&mut self, stack: &mut S) {
+        let slot = self.table.slot(self.current);
+        // SAFETY: the running task's worker holds the lock.
+        unsafe {
+            std::ptr::swap(slot.stack.get(), stack);
+            *slot.status.get() = native::take_status();
+        }
     }
 
     /// Move task `id`'s stack into `stack`, and its status back in place,
     /// to run it.
     fn resume(&mut self, id: TaskId, stack: &mut S) {
-        let task = &mut self.tasks[id];
-        std::mem::swap(&mut task.stack, stack);
-        native::restore_status(std::mem::take(&mut task.status));
+        let slot = self.table.slot(id);
+        // SAFETY: the task was in the queue, so the scheduler had it.
+        unsafe {
+            std::ptr::swap(slot.stack.get(), stack);
+            native::restore_status(std::mem::take(&mut *slot.status.get()));
+        }
         #[cfg(any(test, feature = "testing"))]
         self.switches.push(id);
     }

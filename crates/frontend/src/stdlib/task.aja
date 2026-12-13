@@ -21,9 +21,12 @@
 // finished. So a task never outlives the code that started it, and a value
 // a task returns is never lost.
 //
-// For now every task runs on one OS thread, so tasks take turns rather than
-// running in parallel. Waiting overlaps all the same: while one task waits
-// (in `join`, or in the built-in `sleep(ms)`), the others run.
+// A compiled program (`aja build`, `aja run`) runs its tasks on one OS
+// thread per core, or as many as `AJA_THREADS` says, so tasks run in
+// parallel. The VM (`aja FILE`, `aja test`) runs every task on one
+// thread, taking turns. Either
+// way, while one task waits (in `join`, or in the built-in `sleep(ms)`),
+// the others run.
 //
 // A scope can be cancelled, which stops its tasks: a server stopping its
 // connections, say.

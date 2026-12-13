@@ -296,19 +296,16 @@ struct ModuleCx {
     /// Each function's number.
     by_proto: HashMap<*const Proto, u32>,
     /// The layouts `NewData` instructions use, by number.
-    layouts: Vec<Arc<Layout>>,
+    layouts: Vec<&'static Layout>,
     layout_numbers: HashMap<*const Layout, u32>,
 }
 
 impl ModuleCx {
-    fn layout(&mut self, layout: &Arc<Layout>) -> u32 {
-        *self
-            .layout_numbers
-            .entry(Arc::as_ptr(layout))
-            .or_insert_with(|| {
-                self.layouts.push(layout.clone());
-                self.layouts.len() as u32 - 1
-            })
+    fn layout(&mut self, layout: &'static Layout) -> u32 {
+        *self.layout_numbers.entry(layout).or_insert_with(|| {
+            self.layouts.push(layout);
+            self.layouts.len() as u32 - 1
+        })
     }
 
     /// Define the metadata, the table of the functions' addresses, the
@@ -979,7 +976,7 @@ impl<'a, 'b> FnCx<'a, 'b> {
                 start,
                 count,
             } => {
-                let number = self.cx.layout(&self.proto.layouts[layout as usize]);
+                let number = self.cx.layout(self.proto.layouts[layout as usize]);
                 let (d, s, top) = (self.addr(dst), self.addr(start), self.top());
                 let n = self.b.ins().iconst(I64, count as i64);
                 let l = self.b.ins().iconst(I32, number as i64);

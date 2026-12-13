@@ -35,7 +35,13 @@ use std::{
     ffi::{c_char, CStr},
     io::Write,
     mem::size_of,
-    sync::Arc,
+    sync::{
+        atomic::{
+            AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize,
+            Ordering::{Relaxed, SeqCst},
+        },
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+    },
 };
 
 use corosensei::{
@@ -48,11 +54,12 @@ use crate::{
     builtins,
     bytecode::{Capture, Layout, Proto},
     diagnostic::{self, Files},
-    heap::{Closure, Gc, Heap, MAX_STR_LEN},
+    heap::{self, Closure, Garbage, Gc, Heap, Table, MAX_STR_LEN},
     internal_error, intrinsics, layout,
     meta::Meta,
     native,
-    scheduler::{Intrinsic, Next, Outcome, Scheduler, TaskStack},
+    queues::Queues,
+    scheduler::{self, Intrinsic, Outcome, Scheduler, TaskId, TaskStack},
     value::Value,
     Note, RuntimeError, TraceEntry, DEFAULT_STACK_LIMIT,
 };
@@ -372,6 +379,14 @@ impl Reserved {
 #[derive(Default)]
 pub struct Stack(Option<Box<Fiber>>);
 
+// SAFETY: a task's fiber moves to another thread only while the task isn't
+// running, switched away inside a runtime function, whose frames on the
+// task's machine stack hold nothing tied to a thread: they reach the
+// worker running the task through its context, which the next worker
+// points at itself before resuming it (see `Context`), and touch nothing
+// thread-local once the task has switched (see `call_intrinsic`).
+unsafe impl Send for Stack {}
+
 impl TaskStack for Stack {
     fn waits_in_deferred(&self) -> bool {
         self.0.as_ref().is_some_and(|f| f.waits_in_deferred)
@@ -385,9 +400,8 @@ impl TaskStack for Stack {
 ///
 /// It is the task's, not the thread's, because compiled code keeps the
 /// pointer in the frames on the task's machine stack, which go wherever
-/// the task goes. Once tasks run on several threads, a task that moves to
-/// another keeps its context, and the context is pointed at that thread's
-/// [`Worker`] when its turn starts.
+/// the task goes. A task can run on any worker, and its context is
+/// pointed at the worker running it when each of its turns starts.
 #[repr(C)]
 pub struct Context {
     /// The end of the task's registers: a window may not reach past it.
@@ -449,13 +463,65 @@ impl Context {
     }
 }
 
-/// What one OS thread needs to run tasks: the one it is running, and the
-/// error that is stopping the program, if one is.
+/// A worker that may be using the heap: running its task's code.
+const RUNNING: u8 = 0;
+/// A worker that uses no object: it has no task, waits for one or for a
+/// collection, or is in a call that may block (see [`Blocker`]). Its
+/// task's registers, if it has one, are noted in its fiber.
+const STOPPED: u8 = 1;
+
+/// What the other workers can see of a worker: on cache lines of its own
+/// (128 bytes on Apple's chips), since the worker changes it at every
+/// switch, and others look at it only now and then.
+#[repr(align(128))]
+struct Seat {
+    /// [`RUNNING`] or [`STOPPED`].
+    state: AtomicU8,
+    /// Counts each time the worker starts to take a task from a queue,
+    /// and each time it is done with one (puts it back, or it waits or
+    /// ends): odd while it has one, so that a task that can run is always
+    /// in a queue or with a worker whose count is odd. The worker looking
+    /// for a deadlock reads every count before and after it looks in the
+    /// queues, as they change one at a time (see [`idle`]).
+    busy: AtomicU64,
+    /// The task that last started to wait on this worker, until one
+    /// ended on it, plus one; 0 for none. For a deadlock's report.
+    last_waiter: AtomicUsize,
+    /// The fiber of the task it runs; null while it runs none. Changed
+    /// only under the lock, and read by a collection while it is stopped.
+    fiber: AtomicPtr<Fiber>,
+}
+
+/// What the workers share under the lock.
+struct Shared {
+    scheduler: Scheduler<Stack>,
+    /// How many workers wait for a task to be queued.
+    /// Whether a worker is collecting, or waiting for the others to stop
+    /// so that it can.
+    collecting: bool,
+    /// How the program ended, until the main thread takes it.
+    outcome: Option<Result<Value, RuntimeError>>,
+    /// Whether the program has ended, which stops every worker for good.
+    over: bool,
+}
+
+/// What one OS thread needs to run tasks: its view of the heap, the task
+/// it is running, the lock while it holds it, and the error that is
+/// stopping the program, if one is.
 pub struct Worker {
     /// What every worker shares.
-    runtime: *mut Runtime,
-    /// The running task's stack.
+    runtime: &'static Runtime,
+    /// Its place in [`Runtime::seats`].
+    seat: usize,
+    heap: Heap,
+    /// The running task's stack, and the task.
     stack: Stack,
+    task: TaskId,
+    /// The lock, while the worker holds it.
+    locked: Option<MutexGuard<'static, Shared>>,
+    /// What its last collection freed, to drop once it lets go of the
+    /// lock and the others go on.
+    garbage: Option<Garbage>,
     /// The error that is stopping the program, while compiled code returns
     /// to where it was entered.
     error: Option<RuntimeError>,
@@ -468,22 +534,53 @@ pub struct Worker {
     call_top: *const Value,
 }
 
-/// What the workers share: the program's code, globals, and literals, its
-/// heap, and its tasks.
+/// What the workers share: the program's code, globals, and literals,
+/// which don't change once it starts, and under the lock its tasks and
+/// the state of its scopes, tasks, and channels.
 pub struct Runtime {
-    heap: Heap,
-    scheduler: Scheduler<Stack>,
+    shared: Mutex<Shared>,
+    /// Signalled when a task is queued, for idle workers, and when the
+    /// program ends.
+    work: Condvar,
+    /// Signalled when a worker stops for a collection, when a collection
+    /// ends, and when the program does.
+    changed: Condvar,
+    /// Notified once the program is over, for the thread that waits for
+    /// its outcome: apart from `changed`, so that every collection and
+    /// stop doesn't wake it.
+    finished: Condvar,
+    /// Set while every worker must stop: for a collection, or for good
+    /// once the program has ended. A worker looks at it at each safepoint
+    /// that ends a turn, each allocation, and each time it takes the lock.
+    stop: AtomicBool,
+    seats: Box<[Seat]>,
+    /// The workers' queues, and the tasks' slots, which a worker reaches
+    /// without the lock.
+    queues: Queues,
+    tasks: Arc<scheduler::Table<Stack>>,
+    /// How many workers wait on `work` for a task.
+    idle: AtomicUsize,
+    /// How many safepoints a turn lasts.
+    slice: u32,
+    /// The heap's objects, to read.
+    table: Table,
     globals: Vec<Value>,
     literals: Vec<Value>,
     /// The program's functions, in the order of the code table.
     protos: Vec<Arc<Proto>>,
-    layouts: Vec<Arc<Layout>>,
+    layouts: Vec<&'static Layout>,
     /// Each function's fallible instructions and call names.
     sites: Vec<FnSites>,
     /// The source files of the standard library.
     library: Vec<Source>,
     enter: Enter,
 }
+
+// SAFETY: what isn't behind the lock or atomic doesn't change once the
+// program starts, but for the globals, which compiled code sets before it
+// starts a second task.
+unsafe impl Sync for Runtime {}
+unsafe impl Send for Runtime {}
 
 #[derive(Default)]
 struct FnSites {
@@ -502,43 +599,175 @@ unsafe fn worker<'a>(cx: *mut Context) -> &'a mut Worker {
 }
 
 impl Worker {
-    /// What every worker shares. Only one reference to it may be live at a
-    /// time, which borrowing the worker for it ensures.
-    fn rt(&mut self) -> &mut Runtime {
-        // SAFETY: the runtime outlives its workers, and while there is one
-        // worker nothing else refers to it.
-        unsafe { &mut *self.runtime }
+    fn seat(&self) -> &Seat {
+        &self.runtime.seats[self.seat]
+    }
+
+    /// Note that the running task's live registers end at `top`, for a
+    /// collection that runs while this worker is stopped.
+    fn note_top(&mut self, top: *const Value) {
+        if let Some(fiber) = self.stack.0.as_mut() {
+            fiber.top = top;
+        }
+    }
+
+    /// What the workers share, taking the lock if this one doesn't hold
+    /// it, once any collection is over. A running task's registers must be
+    /// noted (see [`note_top`](Worker::note_top)), since it may stop here.
+    /// The scheduler's running task is this worker's.
+    fn shared(&mut self) -> &mut Shared {
+        if self.locked.is_none() {
+            let mut shared = self.runtime.lock();
+            if shared.collecting || shared.over {
+                shared = self.runtime.wait_out(self.seat, shared);
+            }
+            shared.scheduler.set_current(self.task);
+            self.locked = Some(shared);
+            self.hand_out();
+        }
+        self.locked.as_mut().expect("just locked")
+    }
+
+    /// Have the tasks the running task wakes go in this worker's next slot,
+    /// if it is running one and there are other workers to take them.
+    fn hand_out(&mut self) {
+        let next = self.stack.0.is_some() && self.runtime.seats.len() > 1;
+        let shared = self.locked.as_mut().expect("the lock is held");
+        shared.scheduler.set_worker(self.seat, next);
+    }
+
+    /// Let go of the lock, if this worker holds it.
+    fn unlock(&mut self) {
+        if self.locked.take().is_none() {
+            return;
+        }
+        self.garbage = None;
+    }
+
+    /// Put the running task's stack and status back in its slot, as it
+    /// switches away.
+    fn put_down(&mut self) {
+        self.seat().fiber.store(std::ptr::null_mut(), Relaxed);
+        let slot = self.runtime.tasks.slot(self.task);
+        // SAFETY: the worker has the task until it queues it or it waits.
+        unsafe {
+            std::ptr::swap(slot.stack.get(), &mut self.stack);
+            *slot.status.get() = native::take_status();
+        }
+    }
+
+    /// Take task `id`, from a queue, to run: its stack and status.
+    fn take_up(&mut self, id: TaskId) {
+        self.task = id;
+        let slot = self.runtime.tasks.slot(id);
+        // SAFETY: taken from a queue, the task is this worker's.
+        unsafe {
+            std::ptr::swap(slot.stack.get(), &mut self.stack);
+            native::restore_status(std::mem::take(&mut *slot.status.get()));
+        }
     }
 
     /// Collect garbage if the heap has grown enough to want it, counting
-    /// `extra` bytes about to be allocated. Every live value must be in a
-    /// register below `top` or of another task, a global, or a literal.
+    /// `extra` bytes about to be allocated, or stop while another worker
+    /// collects. Every live value must be in a register below `top` or of
+    /// another task, a global, or a literal.
     fn collect_if_wanted(&mut self, extra: usize, top: *const Value) {
-        // SAFETY: as in `rt`; the runtime isn't the worker, which is
-        // borrowed below only for its running task's registers.
-        let rt = unsafe { &mut *self.runtime };
-        if !rt.heap.wants_collection(extra) {
+        if !self.heap.wants_collection(extra) && !self.runtime.stop.load(Relaxed) {
             return;
         }
-        let running = self.stack.0.as_ref().expect("a task is running");
-        let live = (top as usize - running.regs as usize) / size_of::<Value>();
-        // SAFETY: `top` is the end of a function's window, which the
-        // function checked is inside the registers when it started.
-        let running = unsafe { std::slice::from_raw_parts(running.regs, live) };
+        self.note_top(top);
+        let held = self.locked.is_some();
+        let rt = self.runtime;
+        let mut shared = self.locked.take().unwrap_or_else(|| rt.lock());
+        if shared.collecting || shared.over {
+            shared = rt.wait_out(self.seat, shared);
+        }
+        // Another worker may have collected meanwhile.
+        if self.heap.wants_collection(extra) {
+            shared = self.collect(shared, top);
+        }
+        shared.scheduler.set_current(self.task);
+        self.locked = Some(shared);
+        self.hand_out();
+        if !held {
+            self.unlock();
+        }
+    }
+
+    /// Stop every other worker, and collect. Every live value of this
+    /// worker's task must be in a register below `top`.
+    fn collect(
+        &mut self,
+        mut shared: MutexGuard<'static, Shared>,
+        top: *const Value,
+    ) -> MutexGuard<'static, Shared> {
+        let rt = self.runtime;
+        shared.collecting = true;
+        rt.stop.store(true, SeqCst);
+        while !rt.others_stopped(self.seat) {
+            shared = rt
+                .changed
+                .wait(shared)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        let running: &[Value] = match &self.stack.0 {
+            Some(fiber) => {
+                let live = (top as usize - fiber.regs as usize) / size_of::<Value>();
+                // SAFETY: `top` is the end of a function's window, which
+                // the function checked is inside the registers when it
+                // started.
+                unsafe { std::slice::from_raw_parts(fiber.regs, live) }
+            }
+            None => &[],
+        };
+        // SAFETY: the other workers are stopped, with their tasks'
+        // registers noted, and their fibers stay while they are.
         let others = rt
-            .scheduler
+            .seats
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != self.seat)
+            .filter_map(|(_, seat)| unsafe { seat.fiber.load(SeqCst).as_ref() })
+            .flat_map(Fiber::live);
+        let scheduler = &shared.scheduler;
+        let waiting = scheduler
             .stacks()
             .filter_map(|s| s.0.as_ref())
             .flat_map(|f| f.live());
-        rt.heap.collect(
-            running
-                .iter()
-                .chain(others)
-                .chain(rt.scheduler.results())
-                .chain(&rt.globals)
-                .chain(&rt.literals),
-            rt.scheduler.held(),
+        self.garbage = Some(
+            self.heap.collect(
+                running
+                    .iter()
+                    .chain(others)
+                    .chain(waiting)
+                    .chain(scheduler.results())
+                    .chain(&rt.globals)
+                    .chain(&rt.literals),
+                scheduler.held(),
+            ),
         );
+        shared.collecting = false;
+        rt.stop.store(shared.over, SeqCst);
+        rt.changed.notify_all();
+        shared
+    }
+
+    /// End the program with `outcome`, unless another worker has already
+    /// ended it, and stop every worker for good.
+    fn end_program(&mut self, outcome: Result<Value, RuntimeError>) {
+        let rt = self.runtime;
+        let mut shared = self.locked.take().unwrap_or_else(|| rt.lock());
+        if !shared.over {
+            shared.over = true;
+            shared.outcome = Some(outcome);
+        }
+        rt.stop.store(true, SeqCst);
+        self.seat().fiber.store(std::ptr::null_mut(), SeqCst);
+        self.seat().state.store(STOPPED, SeqCst);
+        drop(shared);
+        rt.changed.notify_all();
+        rt.finished.notify_all();
+        rt.work.notify_all();
     }
 
     fn fail(&mut self, message: String) {
@@ -567,7 +796,7 @@ impl Worker {
         let Some((function, ip)) = layout::site_of(note).or(call) else {
             return;
         };
-        let rt = self.rt();
+        let rt = self.runtime;
         let Some(site) = rt.span(function, ip) else {
             return;
         };
@@ -591,22 +820,24 @@ impl Worker {
         self.last_call = Some((function, ip));
     }
 
-    /// Give the running task a new turn on this worker: point its context
-    /// here, and start its budget.
+    /// Give the running task a new turn on this worker, which holds the
+    /// lock: point its context here, and start its budget.
     fn begin_turn(&mut self) {
         let this: *mut Worker = self;
-        // SAFETY: as in `rt`; the runtime isn't the running task's fiber.
-        let scheduler = unsafe { &mut (*self.runtime).scheduler };
+        let (slice, cancel) = (
+            self.runtime.slice,
+            self.runtime.tasks.cancel_requested(self.task),
+        );
         let fiber = self.stack.0.as_mut().expect("a task is running");
         // The safepoint at the start of a task's function isn't one of
         // its turn's, since no call led there.
         let starting = !fiber.coroutine.as_ref().is_some_and(|c| c.started());
         let cx = &mut fiber.context;
         cx.worker = this;
-        cx.budget = scheduler.slice() as i64 + starting as i64;
+        cx.budget = slice as i64 + starting as i64;
         cx.turn_left = None;
         cx.at_start = false;
-        if scheduler.cancel_requested() {
+        if cancel {
             cx.ask_at_every_safepoint();
             cx.at_start = starting;
         }
@@ -614,12 +845,82 @@ impl Worker {
 }
 
 impl Runtime {
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The worker in `seat`, stopped, starts to use the heap and the
+    /// tasks, once any collection is over. Either a collection that
+    /// started before sees this worker running and waits for it, or this
+    /// sees it starting, and waits.
+    fn enter(&self, seat: usize) {
+        self.seats[seat].state.store(RUNNING, SeqCst);
+        if self.stop.load(SeqCst) {
+            let shared = self.lock();
+            if shared.collecting || shared.over {
+                drop(self.wait_out(seat, shared));
+            }
+        }
+    }
+
+    /// Queue task `id`, just woken by the task worker `seat` runs: in the
+    /// worker's next slot if there are others to take the one there.
+    fn ready(&self, seat: usize, id: TaskId) {
+        let queued = if self.seats.len() > 1 {
+            self.queues.put_next(seat, id)
+        } else {
+            Some(id)
+        };
+        // A task in a next slot runs there next, and isn't worth waking a
+        // worker for, as in Go: the worker would find it too new to take.
+        if let Some(id) = queued {
+            self.queues.push(seat, id);
+            self.wake_idle();
+        }
+    }
+
+    /// Wake an idle worker, if one waits, for a task just queued.
+    fn wake_idle(&self) {
+        if self.idle.load(SeqCst) > 0 {
+            let _shared = self.lock();
+            self.work.notify_one();
+        }
+    }
+
+    /// Whether every worker but the one in `seat` is stopped.
+    fn others_stopped(&self, seat: usize) -> bool {
+        self.seats
+            .iter()
+            .enumerate()
+            .all(|(i, s)| i == seat || s.state.load(SeqCst) == STOPPED)
+    }
+
+    /// Stop the worker in `seat`, which holds the lock, until the
+    /// collection that is running is over: forever, if the program is.
+    fn wait_out<'a>(
+        &'a self,
+        seat: usize,
+        mut shared: MutexGuard<'a, Shared>,
+    ) -> MutexGuard<'a, Shared> {
+        let state = &self.seats[seat].state;
+        let was = state.swap(STOPPED, SeqCst);
+        self.changed.notify_all();
+        while shared.collecting || shared.over {
+            shared = self
+                .changed
+                .wait(shared)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        state.store(was, SeqCst);
+        shared
+    }
+
     fn span(&self, function: u32, ip: u32) -> Option<Span> {
         self.sites[function as usize].spans.get(&ip).copied()
     }
 
     /// A stack for a new task that will call `closure`.
-    fn fiber(&mut self, closure: Gc) -> Stack {
+    fn fiber(&self, closure: Gc) -> Stack {
         let (stack, uses) = Reserved::take();
         let regs = stack.regs();
         let stack_limit = stack.limit().get() + MACHINE_STACK_MARGIN;
@@ -646,8 +947,10 @@ impl Runtime {
             context: Context {
                 regs_limit,
                 stack_limit,
-                globals_ptr: self.globals.as_mut_ptr(),
-                literals_ptr: self.literals.as_mut_ptr(),
+                // Compiled code only writes globals before any task is
+                // spawned.
+                globals_ptr: self.globals.as_ptr().cast_mut(),
+                literals_ptr: self.literals.as_ptr().cast_mut(),
                 budget: 0,
                 deferred_calls: 0,
                 worker: std::ptr::null_mut(),
@@ -660,7 +963,7 @@ impl Runtime {
             waits_in_deferred: false,
         });
         let enter = self.enter;
-        let code = self.heap.closure(closure).proto.native;
+        let code = self.table.closure(closure).proto.native;
         let this: *mut Fiber = &mut *fiber;
         // SAFETY: the fiber is boxed, so its context stays where it is.
         let cx: *mut Context = unsafe { &mut (*this).context };
@@ -711,10 +1014,9 @@ impl Runtime {
         spans.iter().find(mine).or(spans.first()).copied()
     }
 
-    /// The error when every task is waiting for another, found while the
-    /// running task, whose stack is `running`, waits (or finishes, if
-    /// `finished`), as the VM reports it.
-    fn deadlock(&self, running: &Stack, finished: bool) -> RuntimeError {
+    /// The error when every task is waiting for another, as the VM reports
+    /// it: found when task `last` started to wait, or when one finished.
+    fn deadlock(&self, scheduler: &Scheduler<Stack>, last: Option<TaskId>) -> RuntimeError {
         let mut notes = Vec::new();
         let mut describe = |what: &str, origin: &[Span], stack: &Stack| {
             let (who, mut places) = match origin.last() {
@@ -735,23 +1037,104 @@ impl Runtime {
                 }),
             }
         };
-        if !finished {
-            describe(
-                self.scheduler.current_wait(),
-                &self.scheduler.origin(),
-                running,
-            );
+        let mut span = None;
+        if let Some(id) = last {
+            let (what, origin, stack) = scheduler.describe(id);
+            describe(what, origin, stack);
+            span = stack.0.as_ref().and_then(|f| self.waiting_at(f));
         }
-        for (what, origin, stack) in self.scheduler.waiting() {
+        for (what, origin, stack) in scheduler.waiting_but(last) {
             describe(what, origin, stack);
         }
         RuntimeError {
             message: "deadlock: every task is waiting for another task, so none can go on"
                 .to_string(),
-            span: None,
+            span,
             trace: Vec::new(),
             notes,
         }
+    }
+}
+
+/// What a worker's thread does around a call that may block, such as one
+/// that reads a file: it counts as stopped meanwhile, so another worker
+/// can collect without waiting for the call to return, and waits for that
+/// collection to end before it goes on.
+struct Blocker {
+    runtime: &'static Runtime,
+    seat: usize,
+}
+
+/// What a channel's operations need of the tasks, for a worker that runs
+/// them without the scheduler's lock.
+struct Free {
+    rt: &'static Runtime,
+    seat: usize,
+    task: TaskId,
+}
+
+impl intrinsics::Tasks for Free {
+    fn current(&self) -> TaskId {
+        self.task
+    }
+
+    fn take_done(&mut self) -> bool {
+        self.rt.tasks.slot(self.task).take_done()
+    }
+
+    fn waiting_for(&mut self, what: scheduler::Wait) -> u64 {
+        // SAFETY: this is the running task, on this worker.
+        unsafe { self.rt.tasks.slot(self.task).start_wait(what) }
+    }
+
+    fn wake(&mut self, id: TaskId, n: u64, done: bool) -> bool {
+        match self.rt.tasks.slot(id).wake(n, done) {
+            None => false,
+            Some(down) => {
+                // One still switching away is queued by its worker.
+                if down {
+                    self.rt.ready(self.seat, id);
+                }
+                true
+            }
+        }
+    }
+}
+
+/// Gives the tasks that become runnable under the lock to the workers.
+struct Readier(&'static Runtime);
+
+impl scheduler::Ready for Readier {
+    fn ready(&self, worker: usize, id: TaskId, next: bool) {
+        let rt = self.0;
+        let queued = if next {
+            rt.queues.put_next(worker, id)
+        } else {
+            Some(id)
+        };
+        if let Some(id) = queued {
+            rt.queues.push(worker, id);
+            // The lock is held, so an idle worker is waiting on `work`.
+            if rt.idle.load(SeqCst) > 0 {
+                rt.work.notify_one();
+            }
+        }
+    }
+}
+
+impl heap::Blocking for Blocker {
+    fn start(&self) {
+        let rt = self.runtime;
+        rt.seats[self.seat].state.store(STOPPED, SeqCst);
+        // A worker waiting for the others to stop looks again.
+        if rt.stop.load(SeqCst) {
+            let _shared = rt.lock();
+            rt.changed.notify_all();
+        }
+    }
+
+    fn end(&self) {
+        self.runtime.enter(self.seat);
     }
 }
 
@@ -759,8 +1142,8 @@ impl intrinsics::Host for Worker {
     type Stack = Stack;
 
     fn parts(&mut self) -> (&mut Heap, &mut Scheduler<Stack>) {
-        let rt = self.rt();
-        (&mut rt.heap, &mut rt.scheduler)
+        let shared = self.locked.as_mut().expect("intrinsics run under the lock");
+        (&mut self.heap, &mut shared.scheduler)
     }
 
     fn collect_if_wanted(&mut self) {
@@ -768,22 +1151,16 @@ impl intrinsics::Host for Worker {
     }
 
     fn call_site(&self) -> Span {
-        // SAFETY: the intrinsic's call is in progress, and the runtime is
-        // only read.
-        let (calls, rt) = unsafe {
-            (
-                Runtime::calls(self.call_note, self.call_base),
-                &*self.runtime,
-            )
-        };
+        // SAFETY: the intrinsic's call is in progress.
+        let calls = unsafe { Runtime::calls(self.call_note, self.call_base) };
         calls
             .first()
-            .and_then(|&(function, ip)| rt.span(function, ip))
+            .and_then(|&(function, ip)| self.runtime.span(function, ip))
             .expect("compiled code notes every call")
     }
 
     fn new_stack(&mut self, closure: Gc) -> Stack {
-        self.rt().fiber(closure)
+        self.runtime.fiber(closure)
     }
 }
 
@@ -801,7 +1178,10 @@ impl intrinsics::Host for Worker {
 // The context is in the task's fiber, which the worker holds, so no
 // reference to the context is held while the worker's running task is
 // used. The two that can switch tasks borrow the worker only between
-// switches: while a task is switched away, the others use it.
+// switches: while a task is switched away, the others use it, and once it
+// is switched back, the worker may be another. Each lets go of the lock
+// before it returns, unless it switches away, which it does holding the
+// lock, so that the worker puts the task back before any other can wake it.
 
 /// Start stopping the program for the reason `code`, found at instruction
 /// `ip` of `function` (`u32::MAX` for none: the call that led here is
@@ -816,7 +1196,7 @@ pub unsafe extern "C" fn aja_rt_error(cx: *mut Context, code: i64, function: u32
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_at(cx: *mut Context, function: u32, ip: u32) {
     let w = worker(cx);
-    let span = w.rt().span(function, ip);
+    let span = w.runtime.span(function, ip);
     if let Some(error) = &mut w.error {
         error.span = error.span.or(span);
     }
@@ -836,16 +1216,16 @@ pub unsafe extern "C" fn aja_rt_trace(
     let w = worker(cx);
     // An error with no place yet came from starting the call itself.
     if w.error.as_ref().is_some_and(|e| e.span.is_none()) {
-        let span = w.rt().span(function, ip);
+        let span = w.runtime.span(function, ip);
         w.error.as_mut().expect("checked above").span = span;
         return;
     }
     w.trace(slot, Some((function, ip)));
 }
 
-/// Switch from the running task back to [`run`], which runs the others
-/// until this one's next turn. `top` is the end of the window the task is
-/// in.
+/// Switch from the running task back to its worker, which runs others
+/// until this one's next turn, on whichever worker that is. `top` is the
+/// end of the window the task is in. The worker doesn't hold the lock.
 unsafe fn switch_away(cx: *mut Context, why: Yield, top: *const Value) {
     let fiber: *mut Fiber = &mut **worker(cx).stack.0.as_mut().expect("a task is running");
     (*fiber).top = top;
@@ -856,17 +1236,24 @@ unsafe fn switch_away(cx: *mut Context, why: Yield, top: *const Value) {
 /// been cancelled, or else end its turn if another task wants one.
 unsafe fn safepoint(cx: *mut Context, top: *const Value, in_deferred: bool) -> i64 {
     {
-        let scheduler = &mut worker(cx).rt().scheduler;
         let cx = &mut *cx;
         if std::mem::take(&mut cx.at_start) {
             cx.turn_left = cx.turn_left.map(|left| left - 1);
             cx.budget = 1;
             return layout::STATUS_OK;
         }
+    }
+    {
+        let w = worker(cx);
+        w.note_top(top);
+        let shared: *mut Shared = w.shared();
+        let scheduler = &mut (*shared).scheduler;
+        let cx = &mut *cx;
         // The count ran out for real, or was kept at 1 to get here.
         let before = cx.turn_left.unwrap_or(1);
         if cx.stopped(scheduler, in_deferred) {
             cx.budget = cx.budget.max(1);
+            w.unlock();
             return layout::STATUS_STOPPED;
         }
         let asked = cx.turn_left.take().is_some();
@@ -875,13 +1262,22 @@ unsafe fn safepoint(cx: *mut Context, top: *const Value, in_deferred: bool) -> i
             if asked {
                 cx.ask_at_every_safepoint();
             }
+            w.unlock();
             return layout::STATUS_OK;
         }
-        if !scheduler.turn_is_wanted() {
-            cx.budget = scheduler.slice() as i64;
+        // Wake the sleepers whose time has come, and the tasks whose
+        // sockets are ready, so they get a turn soon even while tasks
+        // compute without waiting.
+        scheduler.wake_due();
+        let wanted = w.runtime.queues.has_own(w.seat);
+        if !wanted {
+            cx.budget = w.runtime.slice as i64;
             if asked {
                 cx.ask_at_every_safepoint();
             }
+        }
+        w.unlock();
+        if !wanted {
             return layout::STATUS_OK;
         }
     }
@@ -921,7 +1317,7 @@ pub unsafe extern "C" fn aja_rt_call(
     let argc = (argc & 0xff) as usize;
     let f = match &*slot {
         Value::Fn(f) => {
-            let code = worker(cx).rt().heap.closure(*f).proto.native;
+            let code = worker(cx).heap.closure(*f).proto.native;
             let words = slot.cast::<u8>();
             let word = |offset: i32| words.add(offset as usize).cast::<i64>();
             word(layout::CALL_NOTE_OFFSET).write(note);
@@ -932,8 +1328,10 @@ pub unsafe extern "C" fn aja_rt_call(
         Value::Native(_, f) => {
             {
                 let w = worker(cx);
+                // A native may block, and other workers collect meanwhile.
+                w.note_top(top);
                 let args = std::slice::from_raw_parts(slot.add(1), argc);
-                match f(&mut w.rt().heap, args) {
+                match f(&mut w.heap, args) {
                     Ok(v) => slot.write(v),
                     Err(message) => {
                         w.fail(message);
@@ -959,42 +1357,98 @@ pub unsafe extern "C" fn aja_rt_call(
     // An intrinsic that makes the task wait runs again once the task is
     // woken, and then finds what it waited for.
     loop {
-        {
-            let w = worker(cx);
-            // A cancelled task stops before an intrinsic, which may be one
-            // it was woken from, except before ending a scope, which waits
-            // for the scope's tasks to stop first.
-            if f != Intrinsic::CloseScope && (*cx).stopped(&mut w.rt().scheduler, in_deferred) {
-                return layout::STATUS_STOPPED as usize;
-            }
-            w.call_note = note;
-            w.call_base = base;
-            w.call_top = top;
-            let args = std::slice::from_raw_parts(slot.add(1), argc).to_vec();
-            match intrinsics::call(w, f, &args) {
-                Outcome::Value(v) => {
-                    slot.write(v);
-                    w.collect_if_wanted(0, top);
-                    return if (*cx).stopped(&mut w.rt().scheduler, in_deferred) {
-                        layout::STATUS_STOPPED
-                    } else {
-                        layout::STATUS_OK
-                    } as usize;
-                }
-                Outcome::Error(message) => {
-                    w.fail(message);
-                    return layout::STATUS_ERROR as usize;
-                }
-                Outcome::Wait => {
-                    let in_deferred = in_deferred || (*cx).deferred_calls > 0;
-                    let fiber = w.stack.0.as_mut().expect("a task is running");
-                    fiber.wait_note = note;
-                    fiber.wait_base = base;
-                    fiber.waits_in_deferred = in_deferred;
-                }
-            }
+        if let Some(status) = call_intrinsic(cx, f, slot, argc, top, note, base, in_deferred) {
+            return status;
         }
         switch_away(cx, Yield::Wait, top);
+    }
+}
+
+/// Call intrinsic `f` for [`aja_rt_call`], under the lock: returns its
+/// status, or `None` if the task must wait.
+///
+/// It isn't inlined, so that what it reads of its thread (the status of
+/// the last call, say) it reads afresh each time it is called: the call
+/// that runs again once the task is woken may be on another thread.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn call_intrinsic(
+    cx: *mut Context,
+    f: Intrinsic,
+    slot: *mut Value,
+    argc: usize,
+    top: *const Value,
+    note: i64,
+    base: *const Value,
+    in_deferred: bool,
+) -> Option<usize> {
+    let w = worker(cx);
+    w.note_top(top);
+    w.call_note = note;
+    w.call_base = base;
+    w.call_top = top;
+    let rt = w.runtime;
+    // The arguments are read where they are: nothing writes the task's
+    // registers while it is in the call, and nothing moves them.
+    let args = std::slice::from_raw_parts(slot.add(1), argc);
+    // A channel's operations take only its lock, unless the task has been
+    // asked to stop.
+    let free = matches!(
+        f,
+        Intrinsic::Send | Intrinsic::Receive | Intrinsic::CloseChannel
+    ) && !rt.tasks.cancel_requested(w.task);
+    let outcome = if free {
+        let mut tasks = Free {
+            rt,
+            seat: w.seat,
+            task: w.task,
+        };
+        intrinsics::channel_op(&rt.table, &mut tasks, f, args)
+    } else {
+        let shared: *mut Shared = w.shared();
+        // A cancelled task stops before an intrinsic, which may be one it
+        // was woken from, except before ending a scope, which waits for
+        // the scope's tasks to stop first.
+        if f != Intrinsic::CloseScope && (*cx).stopped(&mut (*shared).scheduler, in_deferred) {
+            w.unlock();
+            return Some(layout::STATUS_STOPPED as usize);
+        }
+        intrinsics::call(w, f, args)
+    };
+    match outcome {
+        Outcome::Value(v) => {
+            slot.write(v);
+            // Asked to stop meanwhile, it stops now.
+            if free && !rt.tasks.cancel_requested(w.task) {
+                return Some(layout::STATUS_OK as usize);
+            }
+            w.collect_if_wanted(0, top);
+            let shared: *mut Shared = w.shared();
+            let stopped = (*cx).stopped(&mut (*shared).scheduler, in_deferred);
+            w.unlock();
+            Some(if stopped {
+                layout::STATUS_STOPPED
+            } else {
+                layout::STATUS_OK
+            } as usize)
+        }
+        Outcome::Error(message) => {
+            w.unlock();
+            w.fail(message);
+            Some(layout::STATUS_ERROR as usize)
+        }
+        Outcome::Wait => {
+            let in_deferred = in_deferred || (*cx).deferred_calls > 0;
+            let fiber = w.stack.0.as_mut().expect("a task is running");
+            fiber.wait_note = note;
+            fiber.wait_base = base;
+            fiber.waits_in_deferred = in_deferred;
+            w.seat().last_waiter.store(w.task + 1, Relaxed);
+            // Its worker puts it down once it has switched away, and a
+            // waker that comes first leaves it to be queued then.
+            w.unlock();
+            None
+        }
     }
 }
 
@@ -1007,7 +1461,7 @@ pub unsafe extern "C" fn aja_rt_new_cell(
 ) {
     let w = worker(cx);
     w.collect_if_wanted(0, top);
-    let cell = w.rt().heap.alloc_cell((*src).clone());
+    let cell = w.heap.alloc_cell((*src).clone());
     dst.write(Value::Cell(cell));
 }
 
@@ -1016,7 +1470,7 @@ pub unsafe extern "C" fn aja_rt_get_cell(cx: *mut Context, dst: *mut Value, cell
     let Value::Cell(cell) = &*cell else {
         internal_error("Cell", &*cell);
     };
-    dst.write(worker(cx).rt().heap.cell(*cell).clone());
+    dst.write(worker(cx).heap.cell(*cell).clone());
 }
 
 #[no_mangle]
@@ -1024,15 +1478,15 @@ pub unsafe extern "C" fn aja_rt_set_cell(cx: *mut Context, cell: *const Value, s
     let Value::Cell(cell) = &*cell else {
         internal_error("Cell", &*cell);
     };
-    worker(cx).rt().heap.set_cell(*cell, (*src).clone());
+    worker(cx).heap.set_cell(*cell, (*src).clone());
 }
 
 /// The value the closure in `closure` captured as number `index`.
-unsafe fn upvalue(rt: &Runtime, closure: *const Value, index: u64) -> Value {
+unsafe fn upvalue(heap: &Heap, closure: *const Value, index: u64) -> Value {
     let Value::Fn(f) = &*closure else {
         internal_error("Fn", &*closure);
     };
-    rt.heap.closure(*f).upvalues[index as usize].clone()
+    heap.closure(*f).upvalues[index as usize].clone()
 }
 
 #[no_mangle]
@@ -1042,7 +1496,7 @@ pub unsafe extern "C" fn aja_rt_get_upvalue(
     closure: *const Value,
     index: u64,
 ) {
-    dst.write(upvalue(worker(cx).rt(), closure, index));
+    dst.write(upvalue(&worker(cx).heap, closure, index));
 }
 
 #[no_mangle]
@@ -1052,11 +1506,11 @@ pub unsafe extern "C" fn aja_rt_get_upvalue_cell(
     closure: *const Value,
     index: u64,
 ) {
-    let rt = worker(cx).rt();
-    let Value::Cell(cell) = upvalue(rt, closure, index) else {
+    let heap = &worker(cx).heap;
+    let Value::Cell(cell) = upvalue(heap, closure, index) else {
         unreachable!("upvalue {index} is not a cell")
     };
-    dst.write(rt.heap.cell(cell).clone());
+    dst.write(heap.cell(cell).clone());
 }
 
 #[no_mangle]
@@ -1066,11 +1520,11 @@ pub unsafe extern "C" fn aja_rt_set_upvalue_cell(
     index: u64,
     src: *const Value,
 ) {
-    let rt = worker(cx).rt();
-    let Value::Cell(cell) = upvalue(rt, closure, index) else {
+    let heap = &mut worker(cx).heap;
+    let Value::Cell(cell) = upvalue(heap, closure, index) else {
         unreachable!("upvalue {index} is not a cell")
     };
-    rt.heap.set_cell(cell, (*src).clone());
+    heap.set_cell(cell, (*src).clone());
 }
 
 /// Make a closure of `function`, capturing from the registers at `base`
@@ -1084,14 +1538,13 @@ pub unsafe extern "C" fn aja_rt_closure(
     top: *const Value,
 ) {
     let w = worker(cx);
-    let rt = w.rt();
-    let proto = rt.protos[function as usize].clone();
+    let proto = w.runtime.protos[function as usize].clone();
     let upvalues: Box<[Value]> = proto
         .captures
         .iter()
         .map(|c| match c {
             Capture::Local(r) => (*base.add(*r as usize)).clone(),
-            Capture::Upvalue(i) => upvalue(rt, base.sub(1), *i as u64),
+            Capture::Upvalue(i) => upvalue(&w.heap, base.sub(1), *i as u64),
             // Filled in below, once the closure exists.
             Capture::Itself => Value::Void,
         })
@@ -1099,7 +1552,7 @@ pub unsafe extern "C" fn aja_rt_closure(
     let itself = proto.captures.iter().position(|c| *c == Capture::Itself);
     // What is captured is still in a register, or in the running closure.
     w.collect_if_wanted(upvalues.len() * size_of::<Value>(), top);
-    let heap = &mut w.rt().heap;
+    let heap = &mut w.heap;
     let f = heap.alloc_closure(Closure { proto, upvalues });
     if let Some(i) = itself {
         heap.set_upvalue(f, i, Value::Fn(f));
@@ -1119,9 +1572,8 @@ pub unsafe extern "C" fn aja_rt_new_data(
     let w = worker(cx);
     let fields: Box<[Value]> = std::slice::from_raw_parts(start, count as usize).into();
     w.collect_if_wanted(fields.len() * size_of::<Value>(), top);
-    let rt = w.rt();
-    let layout = rt.layouts[layout as usize].clone();
-    dst.write(Value::Data(rt.heap.alloc_data(layout, fields)));
+    let layout = w.runtime.layouts[layout as usize];
+    dst.write(Value::Data(w.heap.alloc_data(layout, fields)));
 }
 
 #[no_mangle]
@@ -1136,7 +1588,7 @@ pub unsafe extern "C" fn aja_rt_new_list(
     let items = std::slice::from_raw_parts(start, count as usize);
     w.collect_if_wanted(std::mem::size_of_val(items), top);
     let list = items.iter().cloned().collect();
-    dst.write(Value::List(w.rt().heap.alloc_list(list)));
+    dst.write(Value::List(w.heap.alloc_list(list)));
 }
 
 #[no_mangle]
@@ -1150,7 +1602,7 @@ pub unsafe extern "C" fn aja_rt_index(
         internal_error("List and Int", &*index);
     };
     let w = worker(cx);
-    let items = w.rt().heap.list(*list);
+    let items = w.heap.list(*list);
     match native::in_range(*i, items.len()) {
         Ok(i) => {
             dst.write(items.get(i).unwrap().clone());
@@ -1173,7 +1625,7 @@ pub unsafe extern "C" fn aja_rt_get_field(
     let Value::Data(data) = &*obj else {
         internal_error("Data", &*obj);
     };
-    dst.write(worker(cx).rt().heap.data(*data).1[index as usize].clone());
+    dst.write(worker(cx).heap.data(*data).1[index as usize].clone());
 }
 
 /// Whether the enum value in `obj` is the variant numbered `tag`: 1 or 0.
@@ -1182,7 +1634,7 @@ pub unsafe extern "C" fn aja_rt_test_tag(cx: *mut Context, obj: *const Value, ta
     let Value::Data(data) = &*obj else {
         internal_error("Data", &*obj);
     };
-    (worker(cx).rt().heap.data(*data).0.tag == tag) as i64
+    (worker(cx).heap.data(*data).0.tag == tag) as i64
 }
 
 #[no_mangle]
@@ -1197,7 +1649,7 @@ pub unsafe extern "C" fn aja_rt_add_str(
         internal_error("Str", &*a);
     };
     let w = worker(cx);
-    let heap = &w.rt().heap;
+    let heap = &w.heap;
     let (a, b) = (heap.str(*a), heap.str(*b));
     if a.len() + b.len() > MAX_STR_LEN {
         let message = format!(
@@ -1210,20 +1662,20 @@ pub unsafe extern "C" fn aja_rt_add_str(
     let s = [a, b].concat().into_boxed_str();
     // The operands are still in their registers.
     w.collect_if_wanted(s.len(), top);
-    dst.write(Value::Str(w.rt().heap.alloc_str(s)));
+    dst.write(Value::Str(w.heap.alloc_str(s)));
     0
 }
 
 /// Whether `a` and `b` are equal: 1 or 0.
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_equal(cx: *mut Context, a: *const Value, b: *const Value) -> i64 {
-    worker(cx).rt().heap.equal(&*a, &*b) as i64
+    worker(cx).heap.equal(&*a, &*b) as i64
 }
 
 /// Whether `a` comes before `b`: 1 or 0.
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_less(cx: *mut Context, a: *const Value, b: *const Value) -> i64 {
-    worker(cx).rt().heap.compare(&*a, &*b).is_lt() as i64
+    worker(cx).heap.compare(&*a, &*b).is_lt() as i64
 }
 
 /// Whether `a` comes before `b` or is equal to it: 1 or 0.
@@ -1233,7 +1685,7 @@ pub unsafe extern "C" fn aja_rt_less_or_equal(
     a: *const Value,
     b: *const Value,
 ) -> i64 {
-    worker(cx).rt().heap.compare(&*a, &*b).is_le() as i64
+    worker(cx).heap.compare(&*a, &*b).is_le() as i64
 }
 
 /// `a % b` for floats.
@@ -1275,35 +1727,38 @@ pub unsafe extern "C" fn aja_rt_main(
     }
     let main_result = meta.main_result;
     let main = meta.main as usize;
-    // The runtime and its worker are never freed: when the program ends
-    // with tasks still waiting, their stacks can't be unwound, and the
-    // process is about to exit anyway.
-    let rt = Box::into_raw(load(meta, code, enter));
+    let threads = threads();
+    let (mut rt, mut heap) = load(meta, code, enter, threads);
+    // Each collection stops every worker, so with several it is worth
+    // letting more pile up first, as Go does.
+    if threads > 1 {
+        heap.set_min_threshold(MIN_SHARED_THRESHOLD);
+    }
     // For `aja`'s own tests: collect at every allocation and end every
     // turn at its first safepoint, to flush out code that depends on when
     // either happens.
-    if std::env::var_os("AJA_STRESS").is_some() {
-        (*rt).heap.stress = true;
-        (*rt).scheduler.stress = true;
+    if std::env::var_os("AJA_STRESS").is_some_and(|v| !v.is_empty()) {
+        heap.stress = true;
+        rt.slice = 1;
+        rt.shared
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .scheduler
+            .stress = true;
     }
-    let worker = Box::into_raw(Box::new(Worker {
-        runtime: rt,
-        stack: Stack::default(),
-        error: None,
-        last_call: None,
-        call_note: 0,
-        call_base: std::ptr::null(),
-        call_top: std::ptr::null(),
-    }));
+    // The runtime is never freed: the workers' threads use it until the
+    // process exits.
+    let rt: &'static Runtime = Box::leak(Box::new(rt));
 
-    let result = run(worker, main).and_then(|value| {
-        let rt = &*rt;
+    let result = run(rt, heap, main, threads).and_then(|value| {
+        // Every worker has stopped for good, so nothing changes objects.
+        let heap = &rt.table;
         match (main_result, &value) {
             // `Result::Err` is the second variant.
-            (Some(span), Value::Data(gc)) if rt.heap.data(*gc).0.tag == 1 => {
-                let (_, fields) = rt.heap.data(*gc);
+            (Some(span), Value::Data(gc)) if heap.data(*gc).0.tag == 1 => {
+                let (_, fields) = heap.data(*gc);
                 Err(RuntimeError {
-                    message: format!("main returned an error: {}", rt.heap.repr(&fields[0])),
+                    message: format!("main returned an error: {}", heap.repr(&fields[0])),
                     span: Some(span),
                     trace: Vec::new(),
                     notes: Vec::new(),
@@ -1327,88 +1782,288 @@ pub unsafe extern "C" fn aja_rt_main(
     }
 }
 
+/// The least the heap grows to between collections, with several workers.
+const MIN_SHARED_THRESHOLD: usize = 4 << 20;
+
+/// How many workers run tasks: `AJA_THREADS`, or one for each of the
+/// machine's cores.
+fn threads() -> usize {
+    std::env::var("AJA_THREADS")
+        .ok()
+        .and_then(|n| n.trim().parse().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
 /// Run the function in global `main` as the first task, and every task it
-/// starts, until all have finished: returns what it returned, or the error
-/// that stopped the program.
+/// starts, on `threads` workers, until all have finished: returns what it
+/// returned, or the error that stopped the program.
 ///
-/// The running task's fiber runs until the task waits, ends its turn, or
-/// finishes; then the scheduler puts the next task's stack in the worker's
-/// [`Worker::stack`], and that one runs.
-unsafe fn run(worker: *mut Worker, main: usize) -> Result<Value, RuntimeError> {
-    let rt = (*worker).runtime;
+/// `heap` is the view of the heap the program was loaded with. Once the
+/// program is over, every worker is stopped for good: when it ends with
+/// tasks still waiting, their stacks can't be unwound, and the process is
+/// about to exit anyway.
+unsafe fn run(
+    rt: &'static Runtime,
+    heap: Heap,
+    main: usize,
+    threads: usize,
+) -> Result<Value, RuntimeError> {
     {
-        let rt = &mut *rt;
         let Value::Fn(f) = rt.globals[main] else {
             unreachable!("'main' is a function");
         };
         let stack = rt.fiber(f);
-        rt.scheduler.spawn(stack, None, None, Arc::from(Vec::new()));
-        rt.scheduler.start(&mut (*worker).stack);
+        let mut shared = rt.lock();
+        shared.scheduler.set_ready(Arc::new(Readier(rt)));
+        shared.scheduler.set_worker(0, false);
+        shared
+            .scheduler
+            .spawn(stack, None, None, Arc::from(Vec::new()));
     }
+    for seat in 0..threads {
+        let mut view = heap.share();
+        view.set_blocking(Arc::new(Blocker { runtime: rt, seat }));
+        std::thread::Builder::new()
+            .name(format!("aja worker {seat}"))
+            .spawn(move || {
+                let worker = Box::into_raw(Box::new(Worker {
+                    runtime: rt,
+                    seat,
+                    heap: view,
+                    stack: Stack::default(),
+                    task: 0,
+                    locked: None,
+                    garbage: None,
+                    error: None,
+                    last_call: None,
+                    call_note: 0,
+                    call_base: std::ptr::null(),
+                    call_top: std::ptr::null(),
+                }));
+                // SAFETY: the worker is this thread's alone, and never
+                // freed, since the tasks it ran may refer to it.
+                unsafe { work(worker) }
+            })
+            .unwrap_or_else(|e| panic!("could not start a worker thread: {e}"));
+    }
+    drop(heap);
+    let mut shared = rt.lock();
     loop {
-        (*worker).begin_turn();
-        // No reference to the worker or the runtime is held while the task
-        // runs.
-        let fiber: *mut Fiber = &mut **(*worker).stack.0.as_mut().expect("a task is running");
-        let coroutine: *mut Coroutine<(), Yield, i64, Memory> =
-            (*fiber).coroutine.as_mut().expect("a fiber has its code");
-        let outcome = (*coroutine).resume(());
+        if let Some(outcome) = shared.outcome.take() {
+            return outcome;
+        }
+        shared = rt
+            .finished
+            .wait(shared)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+}
 
-        let (w, rt) = (&mut *worker, &mut *rt);
-        let next = match outcome {
-            CoroutineResult::Yield(Yield::EndTurn) => {
-                rt.scheduler.end_turn(&mut w.stack);
-                continue;
-            }
-            CoroutineResult::Yield(Yield::Wait) => match rt.scheduler.wait(&mut w.stack) {
-                Next::Switched => continue,
-                Next::Finished | Next::Deadlock => {
-                    let mut error = rt.deadlock(&w.stack, false);
-                    error.span = w.stack.0.as_ref().and_then(|f| rt.waiting_at(f));
-                    return Err(error);
+/// What a worker's thread does: take a task from its queue, or another's,
+/// run it for a turn, put it back, and again, until the program is over.
+unsafe fn work(worker: *mut Worker) {
+    let mut picks = 0u32;
+    loop {
+        let w = &mut *worker;
+        let rt = w.runtime;
+        rt.enter(w.seat);
+        // Now and then, as Go does, wake the sleepers whose time has come
+        // and the tasks whose sockets are ready, for a worker that never
+        // runs out of tasks or ends a turn.
+        picks = picks.wrapping_add(1);
+        if picks.is_multiple_of(61) {
+            w.shared().scheduler.wake_due();
+            w.unlock();
+        }
+        w.seat().busy.fetch_add(1, SeqCst);
+        let found = rt.queues.pop(w.seat).or_else(|| rt.queues.steal(w.seat));
+        match found {
+            Some(id) => {
+                w.take_up(id);
+                let fiber: *mut Fiber = &mut **w.stack.0.as_mut().expect("a task has a stack");
+                w.seat().fiber.store(fiber, Relaxed);
+                w.begin_turn();
+                if !run_turn(worker, fiber) {
+                    return;
                 }
-            },
-            CoroutineResult::Return(layout::STATUS_OK) => {
-                let value = (*(*fiber).regs).clone();
-                rt.scheduler.finish(Some(value), &mut rt.heap, &mut w.stack)
             }
-            // A cancelled task has left its last frame.
-            CoroutineResult::Return(layout::STATUS_STOPPED) => {
-                rt.scheduler.finish(None, &mut rt.heap, &mut w.stack)
+            None => {
+                w.seat().busy.fetch_add(1, SeqCst);
+                w.seat().state.store(STOPPED, SeqCst);
+                if !idle(worker) {
+                    return;
+                }
             }
-            CoroutineResult::Return(_) => {
-                // No call led to the task's function, but a tail call may
-                // have replaced it.
-                w.trace((*fiber).regs, None);
-                let mut error = w.error.take().expect("a failed task left its error");
-                // Where the task was spawned, and the tasks it came from,
-                // lead back to `main`.
-                error.notes = rt
-                    .scheduler
-                    .origin()
-                    .iter()
-                    .rev()
-                    .map(|&at| Note {
-                        text: "in a task spawned at {}".to_string(),
-                        places: vec![at],
-                    })
-                    .collect();
-                return Err(error);
-            }
-        };
-        match next {
-            Next::Switched => {}
-            Next::Finished => break,
-            Next::Deadlock => return Err(rt.deadlock(&w.stack, true)),
         }
     }
-    Ok((*rt).scheduler.take_results().swap_remove(0))
+}
+
+/// What a worker that found no task does: wake the sleepers whose time
+/// has come, and wait for a task, or for the network, or end the program
+/// if no task will ever run again. Returns whether it goes on.
+unsafe fn idle(worker: *mut Worker) -> bool {
+    let w = &mut *worker;
+    let rt = w.runtime;
+    w.shared().scheduler.wake_due();
+    // A task that can run is always in a queue or with a busy worker, and
+    // none is queued without the lock but by a busy worker: so with no
+    // worker busy, none in any queue, and no worker having become busy
+    // meanwhile, none ever will be. The workers' counts are read one at a
+    // time, so a worker could become busy just after its count is read,
+    // and another just after taking a task, idle by the time its count is;
+    // reading them all again shows the first.
+    if rt.queues.any() {
+        w.unlock();
+        return true;
+    }
+    let shared = w.locked.as_mut().expect("the lock is held");
+    let until = shared.scheduler.next_timer();
+    // A task in another's next slot, too new to take, runs there next:
+    // waiting for it to be old enough would only spin.
+    if let Some(id) = rt.queues.steal(w.seat) {
+        // Taken: in its own queue, for the loop to run.
+        rt.queues.push(w.seat, id);
+        w.unlock();
+        return true;
+    }
+    let net = shared.scheduler.net_waiting();
+    let counts = || rt.seats.iter().map(|seat| seat.busy.load(SeqCst));
+    let before: Vec<u64> = counts().collect();
+    let idle = before.iter().all(|count| count % 2 == 0)
+        && !rt.queues.any()
+        && counts().eq(before.iter().copied());
+    if idle && until.is_none() && !net {
+        let outcome = if shared.scheduler.deadlocked() {
+            // The task that last started to wait, if it still does.
+            let last = rt.seats.iter().find_map(|seat| {
+                let id = seat.last_waiter.load(Relaxed).checked_sub(1)?;
+                rt.tasks.slot(id).is_waiting().then_some(id)
+            });
+            Err(rt.deadlock(&shared.scheduler, last))
+        } else {
+            Ok(shared.scheduler.take_results().swap_remove(0))
+        };
+        w.end_program(outcome);
+        return false;
+    }
+    if net && !shared.scheduler.is_polling() {
+        let poll = shared.scheduler.start_poll(until);
+        w.unlock();
+        if let Some(mut poll) = poll {
+            poll.wait();
+            w.shared().scheduler.end_poll(poll);
+            w.unlock();
+        }
+        return true;
+    }
+    // Counted as idle before looking again, so that a worker queueing a
+    // task after this looks sees it, and wakes this one.
+    rt.idle.fetch_add(1, SeqCst);
+    if rt.queues.any() {
+        rt.idle.fetch_sub(1, SeqCst);
+        w.unlock();
+        return true;
+    }
+    let shared = w.locked.take().expect("the lock is held");
+    let shared = match until {
+        Some(d) => {
+            rt.work
+                .wait_timeout(shared, d)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0
+        }
+        None => rt.work.wait(shared).unwrap_or_else(PoisonError::into_inner),
+    };
+    rt.idle.fetch_sub(1, SeqCst);
+    // A collection may have started while it waited.
+    if shared.collecting || shared.over {
+        drop(rt.wait_out(w.seat, shared));
+    }
+    true
+}
+
+/// Run the task whose fiber is `fiber`, the worker's, for a turn, and put
+/// it back when it waits, ends its turn, or finishes. Returns whether the
+/// program goes on.
+unsafe fn run_turn(worker: *mut Worker, fiber: *mut Fiber) -> bool {
+    // No reference to the worker is held while the task runs.
+    let coroutine: *mut Coroutine<(), Yield, i64, Memory> =
+        (*fiber).coroutine.as_mut().expect("a fiber has its code");
+    let outcome = (*coroutine).resume(());
+
+    let w = &mut *worker;
+    let rt = w.runtime;
+    let id = w.task;
+    match outcome {
+        CoroutineResult::Yield(Yield::EndTurn) => {
+            w.put_down();
+            rt.queues.push(w.seat, id);
+            w.seat().busy.fetch_add(1, SeqCst);
+            rt.wake_idle();
+        }
+        CoroutineResult::Yield(Yield::Wait) => {
+            let slot = rt.tasks.slot(id);
+            let n = slot.number();
+            w.put_down();
+            if !slot.parked() {
+                // Woken as it switched away.
+                rt.queues.push(w.seat, id);
+                w.seat().busy.fetch_add(1, SeqCst);
+                rt.wake_idle();
+            } else {
+                // Cancelled as it switched away: what cancelling it would
+                // have done had it been down. Still busy
+                // meanwhile, so that no worker finds every task waiting.
+                if slot.cancel() == scheduler::Cancel::Requested {
+                    w.shared().scheduler.wake_cancelled(id, n);
+                    w.unlock();
+                }
+                w.seat().busy.fetch_add(1, SeqCst);
+            }
+        }
+        CoroutineResult::Return(status @ (layout::STATUS_OK | layout::STATUS_STOPPED)) => {
+            // The task's result is still in its first register meanwhile.
+            let shared: *mut Shared = w.shared();
+            // A cancelled task has left its last frame.
+            let value = (status == layout::STATUS_OK).then(|| (*(*fiber).regs).clone());
+            w.seat().fiber.store(std::ptr::null_mut(), Relaxed);
+            (*shared).scheduler.retire(value, &mut w.heap, &mut w.stack);
+            w.seat().last_waiter.store(0, Relaxed);
+            w.seat().busy.fetch_add(1, SeqCst);
+            w.unlock();
+        }
+        CoroutineResult::Return(_) => {
+            let shared: *mut Shared = w.shared();
+            let scheduler = &mut (*shared).scheduler;
+            // No call led to the task's function, but a tail call may
+            // have replaced it.
+            w.trace((*fiber).regs, None);
+            let mut error = w.error.take().expect("a failed task left its error");
+            // Where the task was spawned, and the tasks it came from, lead
+            // back to `main`.
+            error.notes = scheduler
+                .origin()
+                .iter()
+                .rev()
+                .map(|&at| Note {
+                    text: "in a task spawned at {}".to_string(),
+                    places: vec![at],
+                })
+                .collect();
+            w.end_program(Err(error));
+            return false;
+        }
+    }
+    w.seat().fiber.store(std::ptr::null_mut(), Relaxed);
+    w.seat().state.store(STOPPED, SeqCst);
+    true
 }
 
 /// Set up the runtime for the program `meta` describes: its globals (the
 /// built-ins, native functions, and top-level functions) and string
 /// literals.
-fn load(meta: Meta, code: &[usize], enter: Enter) -> Box<Runtime> {
+fn load(meta: Meta, code: &[usize], enter: Enter, threads: usize) -> (Runtime, Heap) {
     let mut heap = Heap::new();
     let native = |name: &str| {
         if let Some(f) = Intrinsic::named(name) {
@@ -1475,19 +2130,42 @@ fn load(meta: Meta, code: &[usize], enter: Enter) -> Box<Runtime> {
         .layouts
         .into_iter()
         .map(|l| {
-            Arc::new(Layout {
+            Layout::pin(&Arc::new(Layout {
                 name: l.name,
                 tag: l.tag,
                 fields: l
                     .fields
                     .map(|fields| fields.into_iter().map(Id::from).collect()),
-            })
+            }))
         })
         .collect();
 
-    Box::new(Runtime {
-        heap,
-        scheduler: Scheduler::new(),
+    let scheduler = Scheduler::new();
+    let tasks = scheduler.table().clone();
+    let runtime = Runtime {
+        shared: Mutex::new(Shared {
+            scheduler,
+            collecting: false,
+            outcome: None,
+            over: false,
+        }),
+        work: Condvar::new(),
+        changed: Condvar::new(),
+        finished: Condvar::new(),
+        stop: AtomicBool::new(false),
+        seats: (0..threads)
+            .map(|_| Seat {
+                state: AtomicU8::new(STOPPED),
+                busy: AtomicU64::new(0),
+                last_waiter: AtomicUsize::new(0),
+                fiber: AtomicPtr::new(std::ptr::null_mut()),
+            })
+            .collect(),
+        queues: Queues::new(threads),
+        tasks,
+        idle: AtomicUsize::new(0),
+        slice: scheduler::SLICE,
+        table: *heap,
         globals,
         literals,
         protos,
@@ -1499,7 +2177,8 @@ fn load(meta: Meta, code: &[usize], enter: Enter) -> Box<Runtime> {
             .map(|id| Source::File(id as u16))
             .collect(),
         enter,
-    })
+    };
+    (runtime, heap)
 }
 
 #[cfg(test)]

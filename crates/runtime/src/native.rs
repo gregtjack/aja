@@ -428,11 +428,13 @@ pub fn str_value(heap: &mut Heap, s: String) -> Result<Value, String> {
 /// name they are compiled under (`List::len`, `std::native::write`).
 static NATIVES: &[(&str, NativeFn)] = &[
     ("print", |heap, args| {
-        print_out(join(heap, args))?;
+        let text = join(heap, args);
+        heap.blocking(|| print_out(text))?;
         Ok(Value::Void)
     }),
     ("println", |heap, args| {
-        print_out(join(heap, args) + "\n")?;
+        let text = join(heap, args) + "\n";
+        heap.blocking(|| print_out(text))?;
         Ok(Value::Void)
     }),
     ("clock", |_, _| {
@@ -494,7 +496,7 @@ static NATIVES: &[(&str, NativeFn)] = &[
         let [Value::Int(fd)] = args else {
             return Err(bad_args("read_line", args));
         };
-        let line = match read_line(*fd) {
+        let line = match heap.blocking(|| read_line(*fd)) {
             Ok(None) => {
                 set_status(END_OF_INPUT, "end of input".to_string());
                 String::new()
@@ -507,21 +509,21 @@ static NATIVES: &[(&str, NativeFn)] = &[
         let [Value::Int(fd)] = args else {
             return Err(bad_args("read_all", args));
         };
-        let text = record(read_all(*fd));
+        let text = record(heap.blocking(|| read_all(*fd)));
         str_value(heap, text)
     }),
     ("std::native::write", |heap, args| {
         let [Value::Int(fd), Value::Str(text)] = args else {
             return Err(bad_args("write", args));
         };
-        record(write(*fd, heap.str(*text)));
+        record(heap.blocking(|| write(*fd, heap.str(*text))));
         Ok(Value::Void)
     }),
-    ("std::native::flush", |_, args| {
+    ("std::native::flush", |heap, args| {
         let [Value::Int(fd)] = args else {
             return Err(bad_args("flush", args));
         };
-        record(flush(*fd));
+        record(heap.blocking(|| flush(*fd)));
         Ok(Value::Void)
     }),
     // ---- Channels (`std::channel`) -------------------------------------------
@@ -537,12 +539,12 @@ static NATIVES: &[(&str, NativeFn)] = &[
     // ---- The file system (`std::fs`) --------------------------------------
     ("std::native::path_kind", |heap, args| {
         let path = path_arg(heap, "path_kind", args)?;
-        Ok(Value::Int(path_kind(path)))
+        Ok(Value::Int(heap.blocking(|| path_kind(path))))
     }),
     ("std::native::file_size", |heap, args| {
         let path = path_arg(heap, "file_size", args)?;
         let size = record_fs(
-            fs::metadata(path).map(|m| m.len()),
+            heap.blocking(|| fs::metadata(path).map(|m| m.len())),
             "read the size of",
             path,
         );
@@ -550,12 +552,12 @@ static NATIVES: &[(&str, NativeFn)] = &[
     }),
     ("std::native::read_file", |heap, args| {
         let path = path_arg(heap, "read_file", args)?;
-        let text = record_fs(fs::read_to_string(path), "read", path);
+        let text = record_fs(heap.blocking(|| fs::read_to_string(path)), "read", path);
         str_value(heap, text)
     }),
     ("std::native::read_file_lines", |heap, args| {
         let path = path_arg(heap, "read_file_lines", args)?;
-        let text = record_fs(fs::read_to_string(path), "read", path);
+        let text = record_fs(heap.blocking(|| fs::read_to_string(path)), "read", path);
         str_list(heap, lines(&text))
     }),
     ("std::native::write_file", |heap, args| {
@@ -563,12 +565,13 @@ static NATIVES: &[(&str, NativeFn)] = &[
             return Err(bad_args("write_file", args));
         };
         let path = heap.str(*path);
-        record_fs(write_file(path, heap.str(*text), *append), "write to", path);
+        let written = heap.blocking(|| write_file(path, heap.str(*text), *append));
+        record_fs(written, "write to", path);
         Ok(Value::Void)
     }),
     ("std::native::read_dir", |heap, args| {
         let path = path_arg(heap, "read_dir", args)?;
-        let names = record_fs(read_dir(path), "read the directory", path);
+        let names = record_fs(heap.blocking(|| read_dir(path)), "read the directory", path);
         str_list(heap, names)
     }),
     ("std::native::create_dir", |heap, args| {
@@ -576,17 +579,19 @@ static NATIVES: &[(&str, NativeFn)] = &[
             return Err(bad_args("create_dir", args));
         };
         let path = heap.str(*path);
-        let result = if *all {
-            fs::create_dir_all(path)
-        } else {
-            fs::create_dir(path)
-        };
+        let result = heap.blocking(|| {
+            if *all {
+                fs::create_dir_all(path)
+            } else {
+                fs::create_dir(path)
+            }
+        });
         record_fs(result, "create the directory", path);
         Ok(Value::Void)
     }),
     ("std::native::remove_file", |heap, args| {
         let path = path_arg(heap, "remove_file", args)?;
-        record_fs(fs::remove_file(path), "remove", path);
+        record_fs(heap.blocking(|| fs::remove_file(path)), "remove", path);
         Ok(Value::Void)
     }),
     ("std::native::remove_dir", |heap, args| {
@@ -594,22 +599,26 @@ static NATIVES: &[(&str, NativeFn)] = &[
             return Err(bad_args("remove_dir", args));
         };
         let path = heap.str(*path);
-        let result = if *all {
-            fs::remove_dir_all(path)
-        } else {
-            fs::remove_dir(path)
-        };
+        let result = heap.blocking(|| {
+            if *all {
+                fs::remove_dir_all(path)
+            } else {
+                fs::remove_dir(path)
+            }
+        });
         record_fs(result, "remove the directory", path);
         Ok(Value::Void)
     }),
     ("std::native::rename", |heap, args| {
         let (from, to) = two_paths(heap, "rename", args)?;
-        record_fs(fs::rename(from, to), &format!("rename '{from}' to"), to);
+        let renamed = heap.blocking(|| fs::rename(from, to));
+        record_fs(renamed, &format!("rename '{from}' to"), to);
         Ok(Value::Void)
     }),
     ("std::native::copy_file", |heap, args| {
         let (from, to) = two_paths(heap, "copy_file", args)?;
-        record_fs(fs::copy(from, to), &format!("copy '{from}' to"), to);
+        let copied = heap.blocking(|| fs::copy(from, to));
+        record_fs(copied, &format!("copy '{from}' to"), to);
         Ok(Value::Void)
     }),
     // ---- Strings (`impl str` in the prelude) ------------------------------

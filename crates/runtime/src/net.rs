@@ -148,6 +148,25 @@ enum Pending {
     },
 }
 
+/// A wait for sockets to be ready, which [`Net::start_poll`] starts.
+pub struct Poll {
+    poller: Arc<Poller>,
+    events: Events,
+    timeout: Option<Duration>,
+}
+
+impl Poll {
+    /// Wait for a socket to be ready, a connect to finish, the time to be
+    /// up, or [`Net::interrupt`].
+    pub fn wait(&mut self) {
+        if let Err(e) = self.poller.wait(&mut self.events, self.timeout) {
+            if e.kind() != io::ErrorKind::Interrupted {
+                panic!("could not wait for sockets: {e}");
+            }
+        }
+    }
+}
+
 pub struct Net {
     /// Made with the first socket, so a program without any has none. In
     /// an `Arc` so a connect's thread can wake it.
@@ -272,22 +291,51 @@ impl Net {
     /// Wait up to `timeout` (forever if `None`) for sockets to be ready, or
     /// connects to finish, and give the tasks that can now run.
     pub fn poll(&mut self, timeout: Option<Duration>) -> Vec<TaskId> {
-        let mut woken = Vec::new();
-        let Some(poller) = self.poller.clone() else {
-            return woken;
-        };
-        self.events.clear();
+        match self.start_poll(timeout) {
+            Some(mut poll) => {
+                poll.wait();
+                self.end_poll(poll)
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// What [`poll`](Net::poll) waits with, to wait without `self`, as a
+    /// thread does that leaves the scheduler to the others while it waits.
+    /// `None` if there is nothing to wait for. Give it back to
+    /// [`end_poll`](Net::end_poll) once it has waited.
+    pub fn start_poll(&mut self, timeout: Option<Duration>) -> Option<Poll> {
+        let poller = self.poller.clone()?;
+        let mut events = std::mem::replace(
+            &mut self.events,
+            Events::with_capacity(std::num::NonZeroUsize::MIN),
+        );
+        events.clear();
         // Wait no longer than the first deadline.
         let first = self.deadlines.values().map(|&(_, at)| at).min();
         let timeout = match first.map(|at| at.saturating_duration_since(Instant::now())) {
             Some(d) => Some(timeout.map_or(d, |t| t.min(d))),
             None => timeout,
         };
-        if let Err(e) = poller.wait(&mut self.events, timeout) {
-            if e.kind() != io::ErrorKind::Interrupted {
-                panic!("could not wait for sockets: {e}");
-            }
+        Some(Poll {
+            poller,
+            events,
+            timeout,
+        })
+    }
+
+    /// Wake a thread waiting in [`Poll::wait`], so it looks for work again.
+    pub fn interrupt(&self) {
+        if let Some(poller) = &self.poller {
+            let _ = poller.notify();
         }
+    }
+
+    /// The tasks that can run after `poll` has waited.
+    pub fn end_poll(&mut self, poll: Poll) -> Vec<TaskId> {
+        let Poll { poller, events, .. } = poll;
+        self.events = events;
+        let mut woken = Vec::new();
         for event in self.events.iter() {
             let id = event.key as i64;
             let Some(socket) = self.sockets.get_mut(&id) else {

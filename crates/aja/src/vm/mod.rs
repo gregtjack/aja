@@ -341,7 +341,7 @@ impl Vm {
         self.heap.alloc_closure(Closure { proto, upvalues })
     }
 
-    fn alloc_data(&mut self, layout: Arc<Layout>, fields: Box<[Value]>) -> Gc {
+    fn alloc_data(&mut self, layout: &'static Layout, fields: Box<[Value]>) -> Gc {
         if self
             .heap
             .wants_collection(fields.len() * size_of::<Value>())
@@ -718,7 +718,7 @@ impl Vm {
                 } => {
                     let from = base + start as usize;
                     let fields: Box<[Value]> = self.stack.regs[from..from + count as usize].into();
-                    let layout = proto.layouts[layout as usize].clone();
+                    let layout = proto.layouts[layout as usize];
                     let data = self.alloc_data(layout, fields);
                     reg!(dst) = Value::Data(data);
                 }
