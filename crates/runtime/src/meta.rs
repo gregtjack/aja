@@ -21,6 +21,8 @@ pub struct Meta {
     pub literals: Vec<(u32, String)>,
     /// The native functions, with their global slots.
     pub natives: Vec<(u32, String)>,
+    /// Global slot and struct result description for each bridge in code-table order.
+    pub foreign: Vec<(u32, Vec<ResultPart>)>,
     pub layouts: Vec<LayoutMeta>,
     /// The functions, in the order of the table of their code.
     pub functions: Vec<FnMeta>,
@@ -34,6 +36,14 @@ pub struct Meta {
     pub library: Vec<u32>,
     /// The prelude's source.
     pub prelude: String,
+}
+
+/// A struct result in preorder. Leaves correspond to consecutive C output
+/// words; each struct consumes one child per field in declaration order.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResultPart {
+    Scalar(u8),
+    Struct { name: String, fields: Vec<String> },
 }
 
 /// A [`crate::bytecode::Layout`].
@@ -76,6 +86,17 @@ impl Meta {
         w.list(&self.natives, |w, (slot, name)| {
             w.u32(*slot);
             w.str(name);
+        });
+        w.list(&self.foreign, |w, (slot, result)| {
+            w.u32(*slot);
+            w.list(result, |w, part| match part {
+                ResultPart::Scalar(tag) => w.u32(*tag as u32),
+                ResultPart::Struct { name, fields } => {
+                    w.u32(0);
+                    w.str(name);
+                    w.list(fields, |w, f| w.str(f));
+                }
+            });
         });
         w.list(&self.layouts, |w, l| {
             w.str(&l.name);
@@ -125,6 +146,18 @@ impl Meta {
             files: r.list(|r| (r.str(), r.str())),
             literals: r.list(|r| (r.u32(), r.str())),
             natives: r.list(|r| (r.u32(), r.str())),
+            foreign: r.list(|r| {
+                (
+                    r.u32(),
+                    r.list(|r| match r.u32() {
+                        0 => ResultPart::Struct {
+                            name: r.str(),
+                            fields: r.list(|r| r.str()),
+                        },
+                        tag => ResultPart::Scalar(tag as u8),
+                    }),
+                )
+            }),
             layouts: r.list(|r| LayoutMeta {
                 name: r.str(),
                 tag: r.u32(),
@@ -265,6 +298,16 @@ mod tests {
             files: vec![("main.aja".into(), "fn main() {}\n".into())],
             literals: vec![(0, "héllo".into()), (3, String::new())],
             natives: vec![(9, "std::native::status".into())],
+            foreign: vec![(
+                10,
+                vec![
+                    ResultPart::Struct {
+                        name: "Point".into(),
+                        fields: vec!["x".into()],
+                    },
+                    ResultPart::Scalar(b'f'),
+                ],
+            )],
             layouts: vec![
                 LayoutMeta {
                     name: "Point".into(),

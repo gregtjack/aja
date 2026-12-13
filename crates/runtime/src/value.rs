@@ -56,6 +56,11 @@ pub enum Value {
     /// all of them; only a `u64` can be too large for one. It is last so
     /// that the tags compiled code knows (see `layout`) stay as they were.
     UInt(u64),
+    /// A C bridge generated for an `extern` declaration.
+    Foreign(
+        crate::foreign::Bridge,
+        Option<&'static crate::foreign::Plan>,
+    ),
 }
 
 impl Value {
@@ -96,6 +101,7 @@ impl fmt::Debug for Value {
             Value::SortedMap(gc) => write!(f, "SortedMap({gc})"),
             Value::SortedSet(gc) => write!(f, "SortedSet({gc})"),
             Value::Native(name, _) => write!(f, "Native({name})"),
+            Value::Foreign(..) => write!(f, "Foreign"),
             Value::Runtime(i) => write!(f, "Runtime({})", i.name()),
             Value::Scope(gc) => write!(f, "Scope({gc})"),
             Value::Task(gc) => write!(f, "Task({gc})"),

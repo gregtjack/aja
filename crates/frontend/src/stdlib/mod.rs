@@ -2,9 +2,9 @@
 //! works with nothing to install.
 //!
 //! Its modules are imported like any other, by paths that start with
-//! `std`: `import std::io;` is `stdlib/io.aja`. They are written on the
+//! `std`: `import std::io;` is `stdlib/io.aja`. Most are written on the
 //! intrinsics in `std::native` (`native.aja`), which only the standard
-//! library can import.
+//! library can import. `std::raylib` uses external C bindings instead.
 
 /// Each module's path after `std::`, and its source.
 pub const MODULES: &[(&str, &str)] = &[
@@ -16,6 +16,7 @@ pub const MODULES: &[(&str, &str)] = &[
     ("io", include_str!("io.aja")),
     (NATIVE, include_str!("native.aja")),
     ("net", include_str!("net.aja")),
+    ("raylib", include_str!("raylib.aja")),
     ("task", include_str!("task.aja")),
     ("testing", include_str!("testing.aja")),
     ("time", include_str!("time.aja")),
@@ -23,6 +24,15 @@ pub const MODULES: &[(&str, &str)] = &[
 
 /// The path of the module of intrinsics, after `std::`.
 pub const NATIVE: &str = "native";
+
+/// C adapters shipped with the standard library. Like the Aja sources,
+/// these are embedded so programs need only the external library installed.
+pub fn c_header(name: &str) -> Option<&'static str> {
+    match name {
+        "aja_raylib.h" => Some(include_str!("aja_raylib.h")),
+        _ => None,
+    }
+}
 
 /// The source of the module `std::<name>`.
 pub fn source(name: &str) -> Option<&'static str> {

@@ -1171,6 +1171,7 @@ where
                 self,
                 Token::Fn | Token::Struct | Token::Enum | Token::Impl | Token::Pub | Token::Const
             ) || self.at_native()
+                || self.at_extern()
                 || self.at_trait()
             {
                 ds.push(self.parse_defn()?);
@@ -1275,6 +1276,10 @@ where
         tok_matches!(self, Token::Ident(ref n) if n == "native")
     }
 
+    fn at_extern(&mut self) -> bool {
+        tok_matches!(self, Token::Ident(ref n) if n == "extern")
+    }
+
     /// Whether the next token is `trait`, which starts a trait. Like
     /// `native`, it is a keyword only where a definition starts.
     fn at_trait(&mut self) -> bool {
@@ -1345,6 +1350,7 @@ where
         Ok(Definition::Function {
             public: false,
             native: false,
+            header: None,
             name: crate::ast::test_fn_name(&name),
             name_span: Span::new(start, end),
             type_params: Vec::new(),
@@ -1388,9 +1394,29 @@ where
             self.next();
             return self.parse_trait(public);
         }
+        if self.at_extern() {
+            self.next();
+            let header = match self.next() {
+                Some((_, Token::String(h), _))
+                    if !h.is_empty()
+                        && h.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"_./-+".contains(&b)) =>
+                {
+                    h.to_string()
+                }
+                tok => {
+                    return Err(self.error(
+                        tok,
+                        "expected a C header name like \"math.h\" after 'extern'".into(),
+                    ))
+                }
+            };
+            self.consume(Token::Fn)?;
+            return self.parse_fn_defn(public, false, Some(header));
+        }
         let native = self.parse_native();
         match self.next() {
-            Some((_, Token::Fn, _)) => self.parse_fn_defn(public, native),
+            Some((_, Token::Fn, _)) => self.parse_fn_defn(public, native, None),
             Some((_, Token::Const, _)) if !native => self.parse_const_defn(public),
             Some((_, Token::Struct, _)) if native => self.parse_native_struct(public),
             Some(tok) if native => Err(self
@@ -1453,11 +1479,17 @@ where
         Ok((Variable::new(name, t, span), value))
     }
 
-    fn parse_fn_defn(&mut self, public: bool, native: bool) -> ParseResult<Definition> {
-        let m = self.parse_fn(false, public, native)?;
+    fn parse_fn_defn(
+        &mut self,
+        public: bool,
+        native: bool,
+        header: Option<String>,
+    ) -> ParseResult<Definition> {
+        let m = self.parse_fn(false, public, native || header.is_some())?;
         Ok(Definition::Function {
             public,
             native,
+            header,
             name: m.name,
             name_span: m.name_span,
             type_params: m.type_params,

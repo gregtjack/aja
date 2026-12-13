@@ -117,6 +117,12 @@ pub enum Type {
     Error,
 }
 
+impl Type {
+    pub fn is_c_scalar(&self) -> bool {
+        matches!(self, Type::Int(_) | Type::Float | Type::Bool)
+    }
+}
+
 impl Display for Type {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

@@ -93,6 +93,7 @@ pub struct Compiled {
     pub literals: Literals,
     /// The native functions, with the global slot each belongs in.
     pub natives: Vec<(u32, Id)>,
+    pub(crate) foreign: Vec<crate::aot::foreign::Binding>,
     /// The files of the standard library, which messages about where the
     /// program is look past, to the program's own code.
     pub library: Vec<crate::ast::Source>,
@@ -315,6 +316,7 @@ impl Compiler {
         // Give every function a slot first, so bodies can refer to functions
         // defined later in the file.
         let mut fns = Vec::new();
+        let mut foreign = Vec::new();
         for def in &program.definitions {
             match def {
                 Definition::Function {
@@ -328,9 +330,19 @@ impl Compiler {
                     type_params: _,
                     public: _,
                     native,
+                    header,
                 } => {
                     let slot = self.define_global(name.clone());
-                    if *native {
+                    if let Some(header) = header {
+                        foreign.push(crate::aot::foreign::Binding::new(
+                            slot,
+                            header,
+                            name,
+                            params,
+                            rtype.as_ref(),
+                            program,
+                        ));
+                    } else if *native {
                         self.new_natives.push((slot, name.clone()));
                     } else {
                         fns.push((slot, name, name_span, params, body, rtype));
@@ -388,6 +400,7 @@ impl Compiler {
         }
         Ok(Compiled {
             functions,
+            foreign,
             main,
             main_result,
             literals: std::mem::take(&mut self.new_literals),

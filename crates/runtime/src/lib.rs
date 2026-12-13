@@ -14,6 +14,7 @@ pub mod builtins;
 pub mod bytecode;
 pub use aja_diagnostic as diagnostic;
 mod error;
+pub mod foreign;
 pub mod hamt;
 pub mod heap;
 pub mod intrinsics;

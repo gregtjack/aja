@@ -37,6 +37,280 @@ fn aja() -> Command {
     command
 }
 
+#[test]
+#[ignore = "requires Raylib and a graphical session"]
+fn raylib_resources() {
+    let dir = Dir::new("raylib");
+    let file = dir.program(r##"
+import std::raylib;
+import std::raylib::{Vertex, vec2, vec3};
+
+fn main() {
+    raylib::SetConfigFlags(raylib::FLAG_WINDOW_HIDDEN);
+    raylib::InitWindow(128, 128, "Resource test");
+    defer raylib::CloseWindow();
+    let v = Vertex { position: vec3(0.0, 0.0, 0.0), normal: vec3(0.0, 0.0, 1.0),
+        uv: vec2(0.0, 0.0), color: raylib::WHITE };
+    assert(!raylib::IsMeshValid(raylib::MeshFromTriangles([v, v])));
+    let mesh = raylib::MeshFromTriangles([v, Vertex { position: vec3(2.0, 0.0, 0.0), ..v },
+        Vertex { position: vec3(0.0, 1.0, 0.0), ..v }]);
+    assert(raylib::GetMeshBoundingBox(mesh).max.x == 2.0);
+    let model = raylib::LoadModelFromMesh(mesh);
+    assert(!raylib::IsMeshValid(mesh));
+    raylib::UnloadMesh(mesh);
+    assert(raylib::IsModelValid(model) && raylib::GetModelBoundingBox(model).max.y == 1.0);
+    let alias = model;
+    raylib::UnloadModel(model);
+    let cube = raylib::LoadModelFromMesh(raylib::GenMeshCube(1.0, 1.0, 1.0));
+    raylib::UnloadModel(alias);
+    assert(!raylib::IsModelValid(alias) && raylib::IsModelValid(cube));
+    defer raylib::UnloadModel(cube);
+
+    let path = "examples/raylib/butterfly.gltf";
+    let butterfly = raylib::LoadModel(path);
+    defer raylib::UnloadModel(butterfly);
+    let clips = raylib::LoadModelAnimations(path);
+    assert(raylib::GetAnimationCount(clips) == 1);
+    let frames = raylib::GetAnimationFrameCount(clips, 0);
+    assert(frames > 1 && raylib::GetAnimationFrameCount(clips, -1) == 0);
+    assert(!raylib::IsModelAnimationValid(cube, clips, 0));
+    assert(!raylib::UpdateModelAnimation(butterfly, clips, 1, 0));
+    assert(!raylib::UpdateModelAnimation(butterfly, clips, 0, frames));
+    assert(raylib::UpdateModelAnimation(butterfly, clips, 0, frames / 2));
+    raylib::UnloadModelAnimations(clips);
+    assert(!raylib::UpdateModelAnimation(butterfly, clips, 0, 0));
+
+    let shader = raylib::LoadShaderFromMemory("", "#version 330\nuniform float k; out vec4 c; void main() \{ c = vec4(k); }");
+    let loc = raylib::GetShaderLocation(shader, "k");
+    assert(loc >= 0 && raylib::SetModelShader(cube, shader));
+    raylib::SetShaderFloat(shader, loc, 0.5);
+    raylib::UnloadShader(shader);
+    assert(!raylib::IsShaderValid(shader));
+    raylib::BeginDrawing();
+    raylib::BeginMode3D(raylib::camera3d(vec3(0.0, 0.0, 3.0), v.position, 45.0));
+    raylib::DrawModel(cube, v.position, 1.0, raylib::WHITE);
+    raylib::EndMode3D();
+    raylib::EndDrawing();
+}
+"##);
+    let out = aja()
+        .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args(["run", "-lraylib"])
+        .arg(file)
+        .env("AJA_STRESS", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", outcome(&out));
+}
+
+#[test]
+fn c_bindings_use_the_header_abi_and_work_through_modules() {
+    let dir = Dir::new("foreign");
+    std::fs::write(
+        dir.0.join("sample.h"),
+        r#"
+#include <string.h>
+typedef struct { unsigned char r, g, b, a; } Color;
+static Color saved;
+static void save(Color c) { saved = c; }
+static _Bool matches(const char *s, int x, float y, _Bool z) {
+    return strcmp(s, "café") == 0 && x == -7 && y == 1.5f && z &&
+        saved.r == 255 && saved.g == 2 && saved.b == 3 && saved.a == 128;
+}
+static uint64_t high(void) { return UINT64_MAX; }
+static int32_t low(uint64_t x) { return x == UINT64_MAX ? -42 : 0; }
+static _Bool wide(const char *first, Color a, Color b, const char *middle,
+                  Color c, Color d, const char *last) {
+    return strcmp(first, "one") == 0 && strcmp(middle, "two") == 0 &&
+        strcmp(last, "three") == 0 && a.r == 255 && b.g == 2 && c.b == 3 && d.a == 128;
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("sample.aja"),
+        r#"
+struct Color { a: u8, r: u8, g: u8, b: u8 }
+extern "sample.h" fn save(c: Color);
+pub extern "sample.h" fn matches(s: str, x: i32, y: float, z: bool) -> bool;
+pub extern "sample.h" fn high() -> u64;
+pub extern "sample.h" fn low(x: u64) -> i32;
+extern "sample.h" fn wide(first: str, a: Color, b: Color, middle: str, c: Color, d: Color, last: str) -> bool;
+pub fn init() {
+    let color = Color { r: 255, g: 2, b: 3, a: 128 };
+    save(color);
+    // Exercise stack-passed ABI arguments, then the word-array fallback.
+    assert(wide("one", color, color, "two", color, color, "three"));
+    let indirect = wide;
+    assert(indirect("one", color, color, "two", color, color, "three"));
+}
+"#,
+    )
+    .unwrap();
+    let file = dir.program(
+        r#"
+import sample;
+extern "math.h" fn sqrt(x: float) -> float;
+fn main() {
+    sample::init();
+    let f = sample::matches;
+    println(f("café", -7, 1.5, true));
+    println(sample::low(sample::high()));
+    println(sqrt(2.25));
+}
+"#,
+    );
+    let out = aja()
+        .args(["run", "-lm", "-I"])
+        .arg(&dir.0)
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert_eq!(
+        outcome(&out),
+        ("true\n-42\n1.5\n".into(), String::new(), Some(0))
+    );
+    let out = aja().arg(file).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("requires `aja run`"));
+}
+
+#[test]
+fn c_calls_agree_across_direct_tail_indirect_and_large_signatures() {
+    let dir = Dir::new("foreign-signatures");
+    std::fs::write(
+        dir.0.join("types.h"),
+        r#"
+typedef struct { double x; int32_t y; _Bool valid; uint64_t z; } Row;
+typedef struct { Row a, b, c; } Block;
+typedef struct { Block a, b, c; } Table;
+static Row row(double x, int32_t y, _Bool ok, uint64_t z) { return (Row){x,y,ok,z}; }
+static Table table(Row r) { return (Table){ .c.b = r }; }
+static Row lookup(Table t) { return t.c.b; }
+static double sum(Row r) { return r.valid ? r.x + r.y : 0; }
+static double twice(Row r) { return 2*sum(r); }
+"#,
+    )
+    .unwrap();
+    let file = dir.program(
+        r#"
+struct Row { x: float, y: i32, valid: bool, z: u64 }
+struct Block { a: Row, b: Row, c: Row }
+struct Table { a: Block, b: Block, c: Block }
+extern "types.h" fn row(x: float, y: i32, ok: bool, z: u64) -> Row;
+extern "types.h" fn table(r: Row) -> Table;
+extern "types.h" fn lookup(t: Table) -> Row;
+extern "types.h" fn sum(r: Row) -> float;
+extern "types.h" fn twice(r: Row) -> float;
+fn tail() -> Row { row(5.25, -3, true, 18446744073709551615) }
+fn apply(f: (Row) -> float, r: Row) -> float { f(r) }
+fn main() {
+    let r = tail();
+    let other = lookup(table(r));
+    assert(other.valid && other.z == 18446744073709551615);
+    assert(sum(other) == 2.25 && apply(sum, r) == sum(r));
+    assert(apply(twice, other) == 4.5);
+    let direct = row(1.0, 1, false, 0);
+    assert(sum(direct) == 0.0);
+}
+"#,
+    );
+    let out = aja()
+        .arg("run")
+        .arg("-I")
+        .arg(&dir.0)
+        .arg(file)
+        .env("AJA_STRESS", "1")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{:?}", outcome(&out));
+}
+
+#[test]
+fn c_struct_results_round_trip_by_name_even_under_gc() {
+    let dir = Dir::new("foreign-results");
+    std::fs::write(
+        dir.0.join("sample.h"),
+        r#"
+typedef struct { double x; _Bool active; uint64_t id; int8_t y; } Point;
+typedef struct { Point first, last; uint32_t serial; } Pair;
+typedef struct { Pair a, b; } Group;
+static int calls;
+static Group make(void) {
+    ++calls;
+    Point p = {1.25, 1, UINT64_MAX, -42}, q = {0.5, 0, 123, 7};
+    return (Group){ {p, q, calls}, {q, p, UINT32_MAX} };
+}
+static Point select_point(Group g) {
+    return g.a.serial == 1 && g.b.serial == UINT32_MAX && g.a.last.id == 123
+        && !g.b.first.active && g.b.last.id == UINT64_MAX ? g.a.first : g.a.last;
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.0.join("sample.aja"),
+        r#"
+pub struct Point { pub id: u64, pub y: i8, pub active: bool, pub x: float }
+pub struct Pair { pub serial: u32, pub last: Point, pub first: Point }
+pub struct Group { pub b: Pair, pub a: Pair }
+pub extern "sample.h" fn make() -> Group;
+pub extern "sample.h" fn select_point(g: Group) -> Point;
+"#,
+    )
+    .unwrap();
+    let file = dir.program(
+        r#"
+import sample;
+fn main() {
+    let f = sample::make;
+    let group = f();
+    let p = sample::select_point(group);
+    assert(p.active && p.y == -42 && p.x == 1.25);
+    assert(p.id == 18446744073709551615);
+    assert(group.b.first.x == 0.5);
+    println(sample::make().a.serial);
+}
+"#,
+    );
+    let out = aja()
+        .arg("run")
+        .arg("-I")
+        .arg(&dir.0)
+        .arg(file)
+        .env("AJA_STRESS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(outcome(&out), ("2\n".into(), String::new(), Some(0)));
+}
+
+#[test]
+fn c_bindings_reject_invalid_signatures_and_nul_strings() {
+    let dir = Dir::new("foreign-errors");
+    for declaration in [
+        "fn bad(x);",
+        "fn bad(x: List<int>);",
+        "fn bad() -> str;",
+        "fn bad<T>(x: T);",
+        "fn bad() -> Outer; struct Outer { inner: Inner } struct Inner { text: str }",
+        "fn bad(x: A); struct A { b: B } struct B { a: A }",
+        "fn bad() -> Box<int>; struct Box<T> { item: T }",
+    ] {
+        let file = dir.program(&format!(
+            "extern \"sample.h\" {declaration}\nfn main() {{}}"
+        ));
+        let out = aja().arg("check").arg(file).output().unwrap();
+        assert!(!out.status.success(), "{declaration}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("extern"));
+    }
+    let file = dir.program(
+        "extern \"string.h\" fn strlen(s: str) -> u64;\nfn main() { println(strlen(\"a\0b\")); }",
+    );
+    let out = Command::new(build(&file, &dir)).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("NUL byte"));
+}
+
 /// Compile `file` to an executable in `dir`.
 fn build(file: &Path, dir: &Dir) -> PathBuf {
     let exe = dir.0.join(file.file_stem().unwrap());

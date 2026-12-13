@@ -73,6 +73,48 @@ pub struct Program {
 }
 
 impl Program {
+    /// The fields a C bridge can copy into a struct initializer, in Aja
+    /// layout order. Generic and opaque structs aren't supported.
+    pub fn c_fields(&self, id: &Id) -> Option<&[FieldDef]> {
+        self.definitions.iter().find_map(|def| match def {
+            Definition::Struct {
+                name,
+                fields,
+                native: false,
+                type_params,
+                ..
+            } if name == id && type_params.is_empty() && !fields.is_empty() => {
+                Some(fields.as_slice())
+            }
+            _ => None,
+        })
+    }
+
+    /// C passes the entire value inline. Bound both nesting and the total
+    /// expansion (a small graph of shared types can grow exponentially).
+    pub fn c_value(&self, t: &Type) -> bool {
+        fn visit(program: &Program, t: &Type, path: &mut Vec<Id>, budget: &mut usize) -> bool {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            let Type::Named(name, args, _) = t else {
+                return t.is_c_scalar();
+            };
+            if !args.is_empty() || path.len() >= 64 || path.contains(name) {
+                return false;
+            }
+            let Some(fields) = program.c_fields(name) else {
+                return false;
+            };
+            path.push(name.clone());
+            let ok = fields.iter().all(|f| visit(program, &f.t, path, budget));
+            path.pop();
+            ok
+        }
+        visit(self, t, &mut Vec::new(), &mut 4096)
+    }
+
     /// A program with no imports.
     pub fn new(definitions: Vec<Definition>) -> Self {
         Program {
@@ -135,6 +177,8 @@ pub enum Definition {
     Function {
         public: bool,
         native: bool,
+        /// A bodyless C binding, declared with `extern "header.h" fn`.
+        header: Option<String>,
         name: Id,
         /// Where the function's name appears.
         name_span: Span,

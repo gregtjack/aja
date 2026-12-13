@@ -1,0 +1,37 @@
+// aja run -lraylib examples/raylib/texture.aja
+// Render a tile once, then move it under the mouse in a zoomed camera.
+import std::raylib;
+
+fn main() {
+    raylib::InitWindow(640, 360, "Aja: render textures");
+    defer raylib::CloseWindow();
+    raylib::SetTargetFPS(120);
+
+    let tile = raylib::LoadRenderTexture(64, 64);
+    assert(raylib::IsRenderTextureValid(tile));
+    defer raylib::UnloadRenderTexture(tile);
+    raylib::BeginTextureMode(tile);
+    raylib::ClearBackground(raylib::BLANK);
+    raylib::DrawCircle(32, 32, 30.0, raylib::GOLD);
+    raylib::DrawCircle(32, 20, 8.0, raylib::MAROON);
+    raylib::EndTextureMode();
+
+    let camera = raylib::Camera2D {
+        offset: raylib::vec2(320.0, 180.0), target: raylib::vec2(0.0, 0.0),
+        rotation: 0.0, zoom: 1.5,
+    };
+    // Render textures have an inverted Y axis. Flip it with a negative height.
+    let source = raylib::rect(0.0, 0.0, tile.texture.width.to_float(), -tile.texture.height.to_float());
+    while !raylib::WindowShouldClose() {
+        let p = raylib::GetScreenToWorld2D(raylib::GetMousePosition(), camera);
+        let dest = raylib::rect(p.x, p.y, 64.0, 64.0);
+        raylib::BeginDrawing();
+        raylib::ClearBackground(raylib::DARKBLUE);
+        raylib::BeginMode2D(camera);
+        raylib::DrawTexturePro(tile.texture, source, dest, raylib::vec2(32.0, 32.0),
+            raylib::GetTime() * 90.0, raylib::WHITE);
+        raylib::EndMode2D();
+        raylib::DrawFPS(raylib::GetScreenWidth() - 110, 24);
+        raylib::EndDrawing();
+    }
+}

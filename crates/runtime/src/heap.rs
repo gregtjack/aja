@@ -732,6 +732,7 @@ impl Table {
                     }
                     Value::Fn(gc) => format!("<fn {}>", self.closure(*gc).proto.signature),
                     Value::Native(name, _) => format!("<native fn: {name}>"),
+                    Value::Foreign(..) => "<extern fn>".into(),
                     Value::Runtime(f) => format!("<native fn: {}>", f.name()),
                     Value::Scope(_) => "<scope>".to_string(),
                     Value::Task(_) => "<task>".to_string(),

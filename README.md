@@ -65,7 +65,8 @@ cargo run -- repl
 ```
 
 [`examples/`](examples) has programs that show off the language, plus
-some that fail on purpose to show the error messages.
+some that fail on purpose to show the error messages. See [Calling C](#calling-c)
+for a [Raylib example](examples/raylib/main.aja).
 
 The REPL accepts single-line statements or expressions; `help` lists
 commands and `exit` / `quit` leaves. `aja` with no arguments starts it too.
@@ -654,6 +655,71 @@ fn main() {
 
 [examples/modules](examples/modules) is a program in several files.
 
+### Calling C
+
+Declare the C function by its name in the header, ending the signature
+with `;`. Use `pub extern` to export a binding from an Aja module.
+
+```rust
+extern "math.h" fn sqrt(x: float) -> float;
+extern "string.h" fn strlen(s: str) -> u64;
+
+fn main() {
+    println(sqrt(2.25));     // 1.5
+    println(strlen("café")); // 5 UTF-8 bytes
+}
+```
+
+`aja check` checks Aja types without needing the library. `aja run` and
+`aja build` compile a small C bridge against the actual headers with `cc -O2`.
+The C compiler handles calling conventions and conversions such as passing
+an Aja `float` (double precision) to a C `float` parameter. Match the
+header's types and ranges: C can silently narrow numbers.
+
+When the compiler knows the target, Cranelift calls a typed bridge directly,
+passing numbers and struct fields as native arguments. Calls through unknown
+function values and signatures with more than 32 flattened input or output
+values use the general bridge. Both paths use the same C declarations.
+
+The bundled [`std::raylib`](#stdraylib) module supplies the declarations for
+2D and 3D graphics and input. Install Raylib's headers and shared library
+(`brew install raylib` on macOS), then try the examples:
+
+```sh
+aja run -lraylib examples/raylib/main.aja
+aja run -lraylib examples/raylib/scene3d.aja
+aja run -lraylib examples/raylib/models.aja
+aja build -lraylib examples/raylib/main.aja -o bounce
+```
+
+Use `-I` for header directories, `-L` for library directories and `-l`
+for library names. Each can be repeated. Put them before the source file
+so `aja run` doesn't pass them to the program. On macOS, Aja searches the
+Homebrew prefix automatically. To select a specific installation instead:
+
+```sh
+rl=$(brew --prefix raylib)
+aja run -I "$rl/include" -L "$rl/lib" -lraylib examples/raylib/main.aja
+```
+
+- Arguments and results can be numbers or `bool`. Use `i32` for a typical
+  C `int`; Aja `int` is signed 64-bit. Omit the result for C `void`.
+- A `str` argument is copied to a NUL-terminated `const char *`, valid only
+  during the call. Embedded NUL bytes are a runtime error.
+- Structs can be passed and returned by value. Match the C typedef and
+  field names. The bridge copies fields by name in both directions, so
+  order and padding don't matter. Fields can be numbers, `bool`, or other
+  such structs. Recursive, generic and opaque structs aren't supported.
+  A value can be up to 64 structs deep and contain up to 4096 nodes
+  (structs and scalar fields counted after expanding nested types).
+- Raw pointers, callbacks, variadic bindings and string results
+  aren't supported. Use a fixed-signature C wrapper for these APIs. C code
+  is trusted and runs in the same process.
+- To support window systems that require the main thread, native programs
+  declaring C functions run tasks on that thread alone, even if `AJA_THREADS`
+  is set. A blocking C call pauses all Aja tasks. The bytecode interpreter
+  (including `aja test` and `aja profile`) reports an error if it reaches a C call.
+
 ### Tests
 
 A test is a block at the top level of a file, named by a string, beside
@@ -902,7 +968,7 @@ implementation fails the tests and stops the VM at startup. Built-ins named
 
 The standard library is written in Aja (`crates/frontend/src/stdlib/`), built into the
 binary, and imported like any module, by paths starting with `std`. So far
-it has `std::channel`, `std::collections`, `std::env`, `std::io`, `std::fs`, `std::http`, `std::net`, `std::task`, `std::testing`, and `std::time`.
+it has `std::channel`, `std::collections`, `std::env`, `std::io`, `std::fs`, `std::http`, `std::net`, `std::raylib`, `std::task`, `std::testing`, and `std::time`.
 
 #### `std::channel`
 
@@ -1271,6 +1337,146 @@ fn main() -> Result<void, io::Error> {
 - Sockets stay open until closed, or until the program ends. See
   [plans/net.md](plans/net.md) for what comes next.
 
+#### `std::raylib`
+
+Import the [Raylib bindings](crates/frontend/src/stdlib/raylib.aja) and link
+with `aja run -lraylib main.aja` or `aja build -lraylib main.aja`. Only programs
+that import the module need Raylib. See [Calling C](#calling-c) for setup.
+
+```rust
+import std::raylib;
+
+fn main() {
+    raylib::InitWindow(640, 360, "Follow the mouse");
+    defer raylib::CloseWindow();
+    raylib::SetTargetFPS(60);
+    while !raylib::WindowShouldClose() {
+        let point = raylib::GetMousePosition();
+        let down = raylib::IsMouseButtonDown(raylib::MOUSE_BUTTON_LEFT);
+        raylib::BeginDrawing();
+        raylib::ClearBackground(raylib::RAYWHITE);
+        raylib::DrawCircleV(point, 24.0, if down { raylib::RED } else { raylib::BLUE });
+        raylib::EndDrawing();
+    }
+}
+```
+
+Functions and constants keep their Raylib names, so you can also write
+`import std::raylib::{DrawText, GOLD};`. Coordinates for `DrawCircle` and
+other integer APIs are `i32`. Use `vec2(x, y)` and `rect(x, y, width, height)`
+for floating-point `Vector2` and `Rectangle` arguments. `GetMousePosition()`
+returns a `Vector2` directly. `rgb` and `rgba`
+make a `Color` from `u8` channels.
+
+The module covers window management, frame timing, 2D shapes, curves,
+text, blending, clipping, collision tests, random numbers, keyboard,
+mouse, touch and gamepad input, 2D and 3D cameras, textures and offscreen
+drawing. A [bundled C adapter](crates/frontend/src/stdlib/aja_raylib.h)
+keeps the pointers in meshes, models, shaders and animation clips on the C
+side. It uses `raylib.h` and `rlgl.h` from the same installation. The bindings
+have been tested with Raylib 5.5 and 6.2.
+
+The [render texture example](examples/raylib/texture.aja) uses a `Camera2D`
+containing two `Vector2` values and a returned `RenderTexture2D` with nested
+texture handles. Load textures after `InitWindow`. Pair `LoadTexture` with
+`defer raylib::UnloadTexture(texture);` and `LoadRenderTexture` with
+`defer raylib::UnloadRenderTexture(target);` before closing the window.
+Copies refer to the same GPU resource. Unload it once, and don't unload
+the render target's `texture` or `depth` attachments separately.
+
+**3D scenes.** `camera3d(position, target, fovy)` makes a perspective camera
+with Y up and a vertical field of view in degrees. For orthographic projection,
+set `projection: raylib::CAMERA_ORTHOGRAPHIC` in a `Camera3D` and use `fovy`
+for the view height in world units. Draw 3D primitives and billboards between
+`BeginMode3D` and `EndMode3D`, then draw screen-space labels and controls.
+
+```rust
+import std::raylib;
+import std::raylib::vec3;
+
+fn main() {
+    raylib::InitWindow(800, 600, "Aja 3D");
+    defer raylib::CloseWindow();
+    raylib::SetTargetFPS(60);
+    let center = vec3(0.0, 1.0, 0.0);
+    let camera = raylib::camera3d(vec3(5.0, 4.0, 5.0), center, 45.0);
+    while !raylib::WindowShouldClose() {
+        raylib::BeginDrawing();
+        raylib::ClearBackground(raylib::RAYWHITE);
+        raylib::BeginMode3D(camera);
+        raylib::DrawGrid(10, 1.0);
+        raylib::DrawCube(center, 2.0, 2.0, 2.0, raylib::SKYBLUE);
+        raylib::DrawCubeWires(center, 2.0, 2.0, 2.0, raylib::DARKBLUE);
+        raylib::EndMode3D();
+        raylib::EndDrawing();
+    }
+}
+```
+
+The [interactive ripple field](examples/raylib/scene3d.aja) uses
+`GetScreenToWorldRay` and `GetRayCollisionBox` to highlight the nearest
+column under the pointer. Drag to orbit, scroll to zoom, and press Space
+to pause. Use `GetWorldToScreen` for the opposite direction, for example
+to position a text label above a 3D object.
+
+**Models, meshes, shaders and animation.** Run the [Flutter example](examples/raylib/models.aja)
+from the repository root so Raylib can find the [skinned glTF model](examples/raylib/butterfly.gltf)
+and [fragment shader](examples/raylib/glow.fs). Press Space to pause the wings.
+
+```sh
+aja run -lraylib examples/raylib/models.aja
+```
+
+Load resources after `InitWindow` and `defer CloseWindow()` so their `defer`s
+run first. Copies of a `Model`, `Mesh`, `Shader` or `ModelAnimations` share
+one handle. Unloading invalidates all copies. Repeated unloads are harmless;
+`CloseWindow` releases any remaining handles. Use `IsModelValid`, `IsMeshValid`,
+`IsShaderValid` and `GetAnimationCount` to check for load failures.
+
+```rust
+// Inside main, after opening the window:
+let path = "examples/raylib/butterfly.gltf";
+let model = raylib::LoadModel(path);
+defer raylib::UnloadModel(model);
+let clips = raylib::LoadModelAnimations(path);
+defer raylib::UnloadModelAnimations(clips);
+assert(raylib::IsModelAnimationValid(model, clips, 0));
+let frames = raylib::GetAnimationFrameCount(clips, 0);
+
+// In the drawing loop, between BeginMode3D and EndMode3D:
+let t = raylib::GetTime();
+let frame = ((t - t.floor()) * frames.to_float()).to_int().to_i32();
+assert(raylib::UpdateModelAnimation(model, clips, 0, frame));
+raylib::DrawModel(model, raylib::vec3(0.0, 0.0, 0.0), 1.0, raylib::WHITE);
+```
+
+- **Models:** `LoadModel(path)` uses the formats enabled in your Raylib build.
+  `DrawModelEx` adds a rotation axis, angle in degrees and per-axis scale.
+  `DrawModelWires` and `DrawModelWiresEx` draw wireframes. Use
+  `GetModelBoundingBox` for the bounds in model space.
+- **Meshes:** use `GenMeshCube`, `GenMeshPlane`, `GenMeshSphere`, or pass a
+  `List<Vertex>` to `MeshFromTriangles`. Each vertex has `position`, `normal`,
+  `uv` and `color`. Supply three vertices per triangle, counterclockwise as
+  seen from the front. Empty or incomplete triangle lists give an invalid mesh.
+  `LoadModelFromMesh(mesh)` **transfers ownership**: unload the returned model,
+  or use `UnloadMesh` if you never transfer the mesh.
+- **Shaders:** `LoadShader(vs, fs)` reads files; `LoadShaderFromMemory(vs, fs)`
+  accepts GLSL strings. Pass `""` for one stage to use Raylib's default.
+  Use `BeginShaderMode`/`EndShaderMode` for drawing or `SetModelShader` to
+  assign a shader to all of a model's materials. Unloading the shader restores
+  those materials to the default shader. Look up a uniform once with
+  `GetShaderLocation` (`-1` if missing), then use `SetShaderFloat`, `SetShaderInt`,
+  `SetShaderVec2`, `SetShaderVec3`, `SetShaderVec4`, `SetShaderValueMatrix` or
+  `SetShaderValueTexture` with its GLSL type.
+- **Skeletal animation:** a `ModelAnimations` handle owns all clips loaded
+  from a file. Clip and frame indices are zero-based `i32` values. Query the
+  frame count at runtime: Raylib versions can sample the same clip at different
+  rates. `UpdateModelAnimation` returns `false` for incompatible skeletons,
+  invalid handles or out-of-range indices. The example loops its one-second clip.
+
+With Raylib installed and a graphical session available, run the native resource
+test with `cargo test -p aja --test aot raylib_resources -- --ignored`.
+
 #### `std::task`
 
 ```rust
@@ -1499,14 +1705,12 @@ with `Eq`, `Hash`, and `Ord` bounds; ordering with `<` and `compare` on any `Ord
 `Result`, and `Ordering` in the prelude, and `?`; methods and associated functions in `impl` blocks;
 sorting and searching lists;
 modules, with `import` and `pub`; `test` blocks, run by `aja test`; a language server (`aja lsp`); the start of the standard library
-(`std::channel`, `std::collections`, `std::env`, `std::io`, `std::fs`, `std::http`, `std::net`, `std::task`, `std::testing`, `std::time`); template strings, and methods on strings and
+(`std::channel`, `std::collections`, `std::env`, `std::io`, `std::fs`, `std::http`, `std::net`, `std::raylib`, `std::task`, `std::testing`, `std::time`); template strings, and methods on strings and
 numbers; static type checking with inference inside function bodies; built-ins (`print`, `clock`, `sleep`,
 `assert`); a REPL; parser, type checker, and VM unit tests.
 
 **Reserved or partially present, not yet usable:**
 - `<-` is lexed but has no grammar.
-- There is no native code backend yet; one using Cranelift is planned (see
-  [DESIGN.md](DESIGN.md)).
 
 **Errors:** errors are reported in a rustc-like format and exit with a
 non-zero status. Syntax and parse errors point at the offending source:

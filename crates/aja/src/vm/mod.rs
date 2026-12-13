@@ -231,6 +231,14 @@ impl Vm {
         self.load_literals(&program.literals);
         self.load_functions(&program.functions);
         self.load_natives(&program.natives);
+        for binding in &program.foreign {
+            self.set_global(
+                binding.slot,
+                Value::Native("extern", |_, _| {
+                    Err("calling C functions requires `aja run` or `aja build`".into())
+                }),
+            );
+        }
     }
 
     /// Run the function in global slot `slot`, which takes no arguments.
@@ -269,9 +277,7 @@ impl Vm {
         program: &Compiled,
         names: &[&str],
     ) -> Result<Vec<Value>, RuntimeError> {
-        self.load_literals(&program.literals);
-        self.load_functions(&program.functions);
-        self.load_natives(&program.natives);
+        self.load_program(program);
         let closures: Vec<Gc> = names
             .iter()
             .map(|name| {

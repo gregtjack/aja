@@ -89,6 +89,10 @@
         {
           "match": "\\b(native)(?=\\s+(fn|struct)\\b)",
           "captures": { "1": { "name": "storage.modifier.native.aja" } }
+        },
+        {
+          "match": "\\bextern(?=\\s+\")",
+          "name": "storage.modifier.extern.aja"
         }
       ]
     },

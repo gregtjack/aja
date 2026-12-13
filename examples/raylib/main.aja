@@ -1,0 +1,33 @@
+// With Raylib installed: aja run -lraylib examples/raylib/main.aja
+import std::raylib;
+
+fn main() {
+    raylib::InitWindow(640, 360, "Aja + Raylib");
+    defer raylib::CloseWindow();
+    raylib::SetTargetFPS(60);
+
+    let night = raylib::rgb(24, 27, 45);
+    let sun = raylib::GOLD;
+    var x = 32.0;
+    var speed = 180.0;
+    var paused = false;
+    while !raylib::WindowShouldClose() {
+        if raylib::IsKeyPressed(raylib::KEY_SPACE) { paused = !paused; }
+        if !paused {
+            x = x + speed * raylib::GetFrameTime();
+            if x >= 608.0 { x = 608.0; speed = -180.0; }
+            if x <= 32.0 { x = 32.0; speed = 180.0; }
+        }
+
+        let center = raylib::vec2(x, 200.0);
+        let hover = raylib::CheckCollisionPointCircle(raylib::GetMousePosition(), center, 30.0);
+        let hint = if paused { "Space to resume" } else { "Space to pause" };
+        raylib::BeginDrawing();
+        raylib::ClearBackground(night);
+        raylib::DrawText("Hello from Aja!", 32, 32, 32, sun);
+        raylib::DrawText(hint, 32, 80, 20, raylib::LIGHTGRAY);
+        raylib::DrawCircleV(center, 30.0, if hover { raylib::SKYBLUE } else { sun });
+        raylib::DrawFPS(raylib::GetScreenWidth() - 110, 24);
+        raylib::EndDrawing();
+    }
+}

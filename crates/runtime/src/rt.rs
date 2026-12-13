@@ -514,6 +514,9 @@ pub struct Worker {
     /// Its place in [`Runtime::seats`].
     seat: usize,
     heap: Heap,
+    // Direct C calls cannot yield between preparing the first string and
+    // releasing the last one. The allocated bytes stay put as owners move.
+    c_strings: smallvec::SmallVec<[std::ffi::CString; 2]>,
     /// The running task's stack, and the task.
     stack: Stack,
     task: TaskId,
@@ -1295,6 +1298,65 @@ pub unsafe extern "C" fn aja_rt_safepoint(cx: *mut Context, top: *const Value, f
     safepoint(cx, top, flags as i64 & layout::IN_DEFERRED != 0)
 }
 
+/// A direct C call can borrow the field array until the next safepoint.
+#[no_mangle]
+pub unsafe extern "C" fn aja_rt_c_fields(cx: *mut Context, obj: *const Value) -> *const Value {
+    let Value::Data(gc) = &*obj else {
+        internal_error("Data", &*obj)
+    };
+    worker(cx).heap.data(*gc).1.as_ptr()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn aja_rt_c_string(cx: *mut Context, obj: *const Value) -> *const c_char {
+    let Value::Str(gc) = &*obj else {
+        internal_error("Str", &*obj)
+    };
+    let w = worker(cx);
+    match crate::foreign::c_string(&w.heap, *gc) {
+        Ok(s) => {
+            let ptr = s.as_ptr();
+            w.c_strings.push(s);
+            ptr
+        }
+        Err(message) => {
+            w.c_strings.clear();
+            w.fail(message);
+            std::ptr::null()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn aja_rt_c_strings_done(cx: *mut Context) {
+    worker(cx).c_strings.clear();
+}
+
+/// Reconstruct a direct C call's struct result and root it before collecting.
+#[no_mangle]
+pub unsafe extern "C" fn aja_rt_c_result(
+    cx: *mut Context,
+    slot: *mut Value,
+    words: *const crate::foreign::Word,
+    top: *const Value,
+) -> i64 {
+    let Value::Foreign(_, Some(plan)) = &*slot else {
+        internal_error("Foreign", &*slot)
+    };
+    let w = worker(cx);
+    match plan.finish(&mut w.heap, words) {
+        Ok(value) => {
+            slot.write(value);
+            w.collect_if_wanted(0, top);
+            0
+        }
+        Err(message) => {
+            w.fail(message);
+            1
+        }
+    }
+}
+
 /// Start a call of the value in `slot`, whose arguments are in the
 /// registers after it; `argc` is how many, with [`layout::IN_DEFERRED`]
 /// set if the call is in deferred code and [`layout::IS_TAIL_CALL`] if it
@@ -1325,13 +1387,18 @@ pub unsafe extern "C" fn aja_rt_call(
             word(layout::TAIL_NOTE_OFFSET).write(0);
             return code;
         }
-        Value::Native(_, f) => {
+        callee @ (Value::Native(..) | Value::Foreign(..)) => {
             {
                 let w = worker(cx);
                 // A native may block, and other workers collect meanwhile.
                 w.note_top(top);
                 let args = std::slice::from_raw_parts(slot.add(1), argc);
-                match f(&mut w.heap, args) {
+                let result = match callee {
+                    Value::Native(_, f) => f(&mut w.heap, args),
+                    Value::Foreign(f, plan) => crate::foreign::call(*f, *plan, &mut w.heap, args),
+                    _ => unreachable!(),
+                };
+                match result {
                     Ok(v) => slot.write(v),
                     Err(message) => {
                         w.fail(message);
@@ -1720,14 +1787,20 @@ pub unsafe extern "C" fn aja_rt_main(
     let meta = Meta::decode(std::slice::from_raw_parts(meta, meta_len));
     // Error messages can point into the prelude.
     diagnostic::set_prelude(String::leak(meta.prelude.clone()));
-    let code = std::slice::from_raw_parts(code, meta.functions.len());
+    let code = std::slice::from_raw_parts(code, meta.functions.len() + meta.foreign.len());
     let mut files = Files::default();
     for (path, text) in &meta.files {
         files.add(path.as_str(), text.as_str());
     }
     let main_result = meta.main_result;
     let main = meta.main as usize;
-    let threads = threads();
+    // Window systems such as Cocoa require calls on the process main thread.
+    // Keep programs with C bindings on that thread across task switches.
+    let threads = if meta.foreign.is_empty() {
+        threads()
+    } else {
+        1
+    };
     let (mut rt, mut heap) = load(meta, code, enter, threads);
     // Each collection stops every worker, so with several it is worth
     // letting more pile up first, as Go does.
@@ -1824,28 +1897,34 @@ unsafe fn run(
     for seat in 0..threads {
         let mut view = heap.share();
         view.set_blocking(Arc::new(Blocker { runtime: rt, seat }));
-        std::thread::Builder::new()
-            .name(format!("aja worker {seat}"))
-            .spawn(move || {
-                let worker = Box::into_raw(Box::new(Worker {
-                    runtime: rt,
-                    seat,
-                    heap: view,
-                    stack: Stack::default(),
-                    task: 0,
-                    locked: None,
-                    garbage: None,
-                    error: None,
-                    last_call: None,
-                    call_note: 0,
-                    call_base: std::ptr::null(),
-                    call_top: std::ptr::null(),
-                }));
-                // SAFETY: the worker is this thread's alone, and never
-                // freed, since the tasks it ran may refer to it.
-                unsafe { work(worker) }
-            })
-            .unwrap_or_else(|e| panic!("could not start a worker thread: {e}"));
+        let start = move || {
+            let worker = Box::into_raw(Box::new(Worker {
+                runtime: rt,
+                seat,
+                heap: view,
+                c_strings: Default::default(),
+                stack: Stack::default(),
+                task: 0,
+                locked: None,
+                garbage: None,
+                error: None,
+                last_call: None,
+                call_note: 0,
+                call_base: std::ptr::null(),
+                call_top: std::ptr::null(),
+            }));
+            // SAFETY: the worker is this thread's alone, and never
+            // freed, since the tasks it ran may refer to it.
+            unsafe { work(worker) }
+        };
+        if threads == 1 {
+            start();
+        } else {
+            std::thread::Builder::new()
+                .name(format!("aja worker {seat}"))
+                .spawn(start)
+                .unwrap_or_else(|e| panic!("could not start a worker thread: {e}"));
+        }
     }
     drop(heap);
     let mut shared = rt.lock();
@@ -2079,6 +2158,12 @@ fn load(meta: Meta, code: &[usize], enter: Enter, threads: usize) -> (Runtime, H
     }
     for (slot, name) in &meta.natives {
         globals[*slot as usize] = native(name);
+    }
+    let (code, bridges) = code.split_at(meta.functions.len());
+    for ((slot, result), &address) in meta.foreign.into_iter().zip(bridges) {
+        // SAFETY: codegen appends the generated C bridges in metadata order.
+        let bridge = unsafe { std::mem::transmute::<usize, crate::foreign::Bridge>(address) };
+        globals[slot as usize] = Value::Foreign(bridge, crate::foreign::Plan::load(result));
     }
 
     let mut protos = Vec::new();

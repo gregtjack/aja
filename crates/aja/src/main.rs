@@ -33,6 +33,8 @@ struct Cli {
 enum Command {
     /// Compile a program to a native executable
     Build {
+        #[command(flatten)]
+        link: aot::LinkOptions,
         /// Source file
         file: PathBuf,
         /// Where to write the executable (default: the file's name without
@@ -42,6 +44,8 @@ enum Command {
     },
     /// Compile a program and run it, leaving nothing behind
     Run {
+        #[command(flatten)]
+        link: aot::LinkOptions,
         /// Source file
         file: PathBuf,
         /// Arguments for the program, which `std::env::args` gives it
@@ -124,7 +128,7 @@ fn check_only(file: &Path) -> ExitCode {
 /// `aja run`: compile `file` to a native executable, run it with `args`,
 /// and exit as it did. The executable is in the system's temporary
 /// directory, and is removed once the program has ended.
-fn run(file: &Path, args: &[String]) -> ExitCode {
+fn run(file: &Path, args: &[String], link: &aot::LinkOptions) -> ExitCode {
     let (files, program) = load(file);
     let program = match program {
         Ok(program) => program,
@@ -139,7 +143,7 @@ fn run(file: &Path, args: &[String]) -> ExitCode {
         std::process::id(),
         stem.to_string_lossy()
     ));
-    if let Err(message) = aot::build(&program, &files, &exe) {
+    if let Err(message) = aot::build_with(&program, &files, &exe, link) {
         report(&Diagnostic::new(message), "", "");
         return ExitCode::FAILURE;
     }
@@ -403,7 +407,7 @@ fn test(file: &Path, filter: Option<&str>, explore: Explore) -> ExitCode {
 }
 
 /// `aja build`: compile `file` to a native executable.
-fn build(file: &Path, output: Option<PathBuf>) -> ExitCode {
+fn build(file: &Path, output: Option<PathBuf>, link: &aot::LinkOptions) -> ExitCode {
     let (files, program) = load(file);
     let program = match program {
         Ok(program) => program,
@@ -421,7 +425,7 @@ fn build(file: &Path, output: Option<PathBuf>) -> ExitCode {
             PathBuf::from(name).with_extension("out")
         }
     });
-    match aot::build(&program, &files, &output) {
+    match aot::build_with(&program, &files, &output, link) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             report(&Diagnostic::new(message), "", "");
@@ -433,8 +437,8 @@ fn build(file: &Path, output: Option<PathBuf>) -> ExitCode {
 fn main() -> ExitCode {
     let cli = <Cli as clap::Parser>::parse();
     match cli.command {
-        Some(Command::Build { file, output }) => return build(&file, output),
-        Some(Command::Run { file, args }) => return run(&file, &args),
+        Some(Command::Build { file, output, link }) => return build(&file, output, &link),
+        Some(Command::Run { file, args, link }) => return run(&file, &args, &link),
         Some(Command::Profile { file, args, html }) => {
             let output = html.map_or(ProfileOutput::Stderr, ProfileOutput::Html);
             return interpret(&file, args, Some(output));

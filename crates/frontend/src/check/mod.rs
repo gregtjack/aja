@@ -713,11 +713,40 @@ impl Checker {
                 type_params,
                 params,
                 rtype,
+                header,
                 ..
             } = def
             else {
                 continue;
             };
+            if header.is_some() {
+                if !type_params.is_empty() || name == "main" {
+                    self.error(TypeError::new(
+                        "an extern function cannot be generic or be the program entry point",
+                        *name_span,
+                    ));
+                }
+                for p in params {
+                    let supported = match &p.t {
+                        Some(Type::String) => true,
+                        Some(t) => program.c_value(t),
+                        None => false,
+                    };
+                    if !supported {
+                        self.error(TypeError::new("unsupported extern parameter", p.span)
+                            .help("use a number, bool, str, or a non-recursive struct of numbers, booleans and other such structs"));
+                    }
+                }
+                if rtype
+                    .as_ref()
+                    .is_some_and(|t| !matches!(t, Type::Void) && !program.c_value(t))
+                {
+                    self.error(TypeError::new(
+                        "extern functions can return void, numbers, bool, or non-recursive structs of those values",
+                        *name_span,
+                    ));
+                }
+            }
             let generics = self.declare_type_params(type_params);
             self.type_params = generics.clone();
             let param_tys: Vec<Ty> = params
@@ -793,8 +822,16 @@ impl Checker {
                 body,
                 rtype,
                 native,
+                header,
                 ..
-            } => Some((name, name_span, params, body, rtype, *native)),
+            } => Some((
+                name,
+                name_span,
+                params,
+                body,
+                rtype,
+                *native || header.is_some(),
+            )),
             _ => None,
         });
         for ((name, name_span, params, body, rtype, native), (param_tys, ret, generics)) in

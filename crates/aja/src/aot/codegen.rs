@@ -9,8 +9,8 @@
 //!
 //! A bytecode call is a native call, and a bytecode tail call a native
 //! tail call, so tail recursion runs in constant space here too. A call
-//! of a top-level function by name calls its code directly; any other
-//! asks the runtime what the callee is.
+//! of a known top-level function calls its code or typed C bridge directly;
+//! other calls ask the runtime what the callee is.
 //!
 //! The object file also holds the program's metadata ([`Meta`]), a table
 //! of the functions' addresses, and a `main` that hands both to the
@@ -22,7 +22,8 @@ use cranelift_codegen::{
     ir::{
         condcodes::{FloatCC, IntCC},
         types::{F64, I16, I32, I64, I8},
-        AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, Value,
+        AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, StackSlot,
+        StackSlotData, StackSlotKind, Value,
     },
     isa::{CallConv, OwnedTargetIsa},
     settings::{self, Configurable},
@@ -33,6 +34,7 @@ use cranelift_module::{DataDescription, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 
 use super::{
+    foreign::{Direct, Input, Kind},
     layout::*,
     meta::{FnMeta, LayoutMeta, Meta},
     rt,
@@ -70,7 +72,23 @@ pub fn compile(program: &Compiled, files: &Files) -> Result<Vec<u8>, String> {
         })
         .collect::<Result<Vec<_>, _>>()?;
 
+    let mut direct = HashMap::new();
+    for binding in &program.foreign {
+        let Some(plan) = &binding.direct else {
+            continue;
+        };
+        let sig = direct_signature(&module, plan);
+        let id = module
+            .declare_function(
+                &format!("aja_direct_{}", binding.slot),
+                Linkage::Import,
+                &sig,
+            )
+            .map_err(|e| e.to_string())?;
+        direct.insert(binding.slot, (id, Arc::clone(plan)));
+    }
     let mut cx = ModuleCx {
+        direct,
         runtime: Runtime::declare(&mut module)?,
         by_slot: functions
             .iter()
@@ -104,6 +122,11 @@ pub fn compile(program: &Compiled, files: &Files) -> Result<Vec<u8>, String> {
             .map(|(slot, name)| (*slot, name.to_string()))
             .collect(),
         main: program.main.expect("a program to build has a 'main'"),
+        foreign: program
+            .foreign
+            .iter()
+            .map(|b| (b.slot, b.result.clone()))
+            .collect(),
         main_result: program.main_result,
         prelude: crate::prelude::source().to_string(),
         library: program
@@ -117,6 +140,7 @@ pub fn compile(program: &Compiled, files: &Files) -> Result<Vec<u8>, String> {
         ..Meta::default()
     };
     let mut globals = program.natives.iter().map(|(slot, _)| slot + 1).max();
+    globals = globals.max(program.foreign.iter().map(|b| b.slot + 1).max());
     globals = globals.max(functions.iter().filter_map(|f| f.slot).map(|s| s + 1).max());
 
     let mut context = cx.module.make_context();
@@ -163,7 +187,7 @@ pub fn compile(program: &Compiled, files: &Files) -> Result<Vec<u8>, String> {
         .collect();
     meta.globals = globals.unwrap_or(0);
 
-    cx.entry_points(&meta.encode())?;
+    cx.entry_points(&meta.encode(), &program.foreign)?;
     cx.module
         .finish()
         .emit()
@@ -218,12 +242,37 @@ fn function_signature(module: &ObjectModule) -> Signature {
     sig
 }
 
+/// Match the typed bridge's C signature, flattening fields in declaration order.
+fn direct_signature(module: &ObjectModule, plan: &Direct) -> Signature {
+    let mut sig = module.make_signature();
+    let ptr = module.target_config().pointer_type();
+    match plan.result {
+        Kind::Struct => sig.params.push(AbiParam::new(ptr)),
+        Kind::Void => (),
+        Kind::Float => sig.returns.push(AbiParam::new(F64)),
+        _ => sig.returns.push(AbiParam::new(I64)),
+    }
+    sig.params.extend(plan.params.iter().map(|kind| {
+        AbiParam::new(match kind {
+            Kind::Float => F64,
+            Kind::Str => ptr,
+            Kind::Int | Kind::UInt | Kind::Bool => I64,
+            _ => unreachable!("flattened C parameter"),
+        })
+    }));
+    sig
+}
+
 /// The runtime's functions that compiled code calls (see [`super::rt`]).
 struct Runtime {
     error: FuncId,
     at: FuncId,
     trace: FuncId,
     call: FuncId,
+    c_fields: FuncId,
+    c_string: FuncId,
+    c_strings_done: FuncId,
+    c_result: FuncId,
     new_cell: FuncId,
     get_cell: FuncId,
     set_cell: FuncId,
@@ -262,6 +311,10 @@ impl Runtime {
             at: import("aja_rt_at", &[p, I32, I32], &[])?,
             trace: import("aja_rt_trace", &[p, I32, I32, p], &[])?,
             call: import("aja_rt_call", &[p, p, I64, p, I64, p], &[p])?,
+            c_fields: import("aja_rt_c_fields", &[p, p], &[p])?,
+            c_string: import("aja_rt_c_string", &[p, p], &[p])?,
+            c_strings_done: import("aja_rt_c_strings_done", &[p], &[])?,
+            c_result: import("aja_rt_c_result", &[p, p, p, p], &[I64])?,
             new_cell: import("aja_rt_new_cell", &[p, p, p, p], &[])?,
             get_cell: import("aja_rt_get_cell", &[p, p, p], &[])?,
             set_cell: import("aja_rt_set_cell", &[p, p, p], &[])?,
@@ -293,6 +346,9 @@ struct ModuleCx {
     ids: Vec<FuncId>,
     /// The number of the top-level function in each global slot.
     by_slot: HashMap<u32, u32>,
+    /// Typed C bridges by global slot. The uniform bridges remain available
+    /// for calls through function values.
+    direct: HashMap<u32, (FuncId, Arc<Direct>)>,
     /// Each function's number.
     by_proto: HashMap<*const Proto, u32>,
     /// The layouts `NewData` instructions use, by number.
@@ -310,7 +366,11 @@ impl ModuleCx {
 
     /// Define the metadata, the table of the functions' addresses, the
     /// function the runtime enters compiled code through, and `main`.
-    fn entry_points(&mut self, meta: &[u8]) -> Result<(), String> {
+    fn entry_points(
+        &mut self,
+        meta: &[u8],
+        foreign: &[super::foreign::Binding],
+    ) -> Result<(), String> {
         let err = |e: cranelift_module::ModuleError| format!("{e:?}");
         let ptr = self.module.target_config().pointer_type();
 
@@ -329,8 +389,20 @@ impl ModuleCx {
             .map_err(err)?;
         let mut data = DataDescription::new();
         let size = ptr.bytes() as usize;
-        data.define(vec![0; self.ids.len() * size].into());
-        for (i, &id) in self.ids.iter().enumerate() {
+        let mut bridge = self.module.make_signature();
+        bridge.params = vec![AbiParam::new(ptr); 4];
+        bridge.returns = vec![AbiParam::new(I32)];
+        let mut ids = self.ids.clone();
+        for binding in foreign {
+            let slot = binding.slot;
+            ids.push(
+                self.module
+                    .declare_function(&format!("aja_bridge_{slot}"), Linkage::Import, &bridge)
+                    .map_err(err)?,
+            );
+        }
+        data.define(vec![0; ids.len() * size].into());
+        for (i, &id) in ids.iter().enumerate() {
             let f = self.module.declare_func_in_data(id, &mut data);
             data.write_function_addr((i * size) as u32, f);
         }
@@ -438,6 +510,10 @@ struct RuntimeRefs {
     at: FuncRef,
     trace: FuncRef,
     call: FuncRef,
+    c_fields: FuncRef,
+    c_string: FuncRef,
+    c_strings_done: FuncRef,
+    c_result: FuncRef,
     new_cell: FuncRef,
     get_cell: FuncRef,
     set_cell: FuncRef,
@@ -472,7 +548,7 @@ struct FnCx<'a, 'b> {
     /// The signature of compiled functions, for indirect calls.
     sig: SigRef,
     /// The other compiled functions this one calls directly.
-    callees: HashMap<u32, FuncRef>,
+    callees: HashMap<FuncId, FuncRef>,
     /// The block each jump target starts.
     blocks: HashMap<u32, Block>,
     /// Error exits to generate once the function's own code is done: the
@@ -480,9 +556,11 @@ struct FnCx<'a, 'b> {
     exits: Vec<(Block, Exit, u32)>,
     /// The instructions that have an exit, for the metadata.
     sites: Vec<u32>,
-    /// The registers known to hold a top-level function, with its number:
+    /// The registers known to hold a top-level function, with its global slot:
     /// those loaded from its global since the last jump target.
     known: HashMap<Reg, u32>,
+    /// All direct struct returns in this function share one scratch area.
+    c_output: Option<StackSlot>,
     /// The block that returns because the task was cancelled, if any
     /// instruction needs it.
     stopped: Option<Block>,
@@ -512,6 +590,10 @@ impl<'a, 'b> FnCx<'a, 'b> {
             at: m.declare_func_in_func(r.at, func),
             trace: m.declare_func_in_func(r.trace, func),
             call: m.declare_func_in_func(r.call, func),
+            c_fields: m.declare_func_in_func(r.c_fields, func),
+            c_string: m.declare_func_in_func(r.c_string, func),
+            c_strings_done: m.declare_func_in_func(r.c_strings_done, func),
+            c_result: m.declare_func_in_func(r.c_result, func),
             new_cell: m.declare_func_in_func(r.new_cell, func),
             get_cell: m.declare_func_in_func(r.get_cell, func),
             set_cell: m.declare_func_in_func(r.set_cell, func),
@@ -557,6 +639,7 @@ impl<'a, 'b> FnCx<'a, 'b> {
             exits: Vec::new(),
             sites: Vec::new(),
             known: HashMap::new(),
+            c_output: None,
             stopped: None,
         };
         fc.body()?;
@@ -924,10 +1007,7 @@ impl<'a, 'b> FnCx<'a, 'b> {
             Op::GetGlobal { dst, index } => {
                 let globals = self.b.ins().load(ptr, mem(), rt, RT_GLOBALS);
                 self.copy(base, Self::at(dst), globals, index as i32 * VALUE_SIZE);
-                self.known.remove(&dst);
-                if let Some(&f) = self.cx.by_slot.get(&index) {
-                    self.known.insert(dst, f);
-                }
+                self.known.insert(dst, index);
                 return Ok(true);
             }
             // Only the REPL's variables are globals that change.
@@ -1310,12 +1390,14 @@ impl<'a, 'b> FnCx<'a, 'b> {
 
     // ---- Calls --------------------------------------------------------------
 
-    /// How this function refers to compiled function number `f`.
-    fn callee(&mut self, f: u32) -> FuncRef {
-        *self.callees.entry(f).or_insert_with(|| {
-            self.cx
-                .module
-                .declare_func_in_func(self.cx.ids[f as usize], self.b.func)
+    /// Both compiled Aja functions and generated C bridges are defined in
+    /// this executable. Even though a bridge is imported by the object file,
+    /// it can use the same direct branch as a local function.
+    fn callee(&mut self, id: FuncId) -> FuncRef {
+        *self.callees.entry(id).or_insert_with(|| {
+            let f = self.cx.module.declare_func_in_func(id, self.b.func);
+            self.b.func.dfg.ext_funcs[f].colocated = true;
+            f
         })
     }
 
@@ -1335,11 +1417,106 @@ impl<'a, 'b> FnCx<'a, 'b> {
         self.b.inst_results(call)[0]
     }
 
+    /// Read only the known payload of each argument. Field arrays and C
+    /// strings are borrowed only until the call, with no intervening GC.
+    fn c_args(&mut self, ip: u32, base: Value, inputs: &[Input], args: &mut Vec<Value>) {
+        for (i, input) in inputs.iter().enumerate() {
+            let offset = i as i32 * VALUE_SIZE;
+            let value = match input.kind {
+                Kind::Struct => {
+                    let obj = self.b.ins().iadd_imm_s(base, offset as i64);
+                    let call = self.b.ins().call(self.runtime.c_fields, &[self.rt, obj]);
+                    let fields = self.b.inst_results(call)[0];
+                    self.c_args(ip, fields, &input.fields, args);
+                    continue;
+                }
+                Kind::Str => {
+                    let obj = self.b.ins().iadd_imm_s(base, offset as i64);
+                    let call = self.b.ins().call(self.runtime.c_string, &[self.rt, obj]);
+                    let ptr = self.b.inst_results(call)[0];
+                    let failed = self.b.ins().icmp_imm_s(IntCC::Equal, ptr, 0);
+                    self.exit_if(failed, Exit::At, ip);
+                    ptr
+                }
+                Kind::Bool => {
+                    let v = self.b.ins().load(I8, mem(), base, offset + BOOL_OFFSET);
+                    self.b.ins().uextend(I64, v)
+                }
+                Kind::Float => self.b.ins().load(F64, mem(), base, offset + NUM_OFFSET),
+                Kind::Int | Kind::UInt => self.b.ins().load(I64, mem(), base, offset + NUM_OFFSET),
+                Kind::Void => unreachable!(),
+            };
+            args.push(value);
+        }
+    }
+
+    /// Emit a direct C call if the global target is known in this block.
+    /// As for runtime calls, the result replaces the callee register.
+    fn direct_call(&mut self, ip: u32, callee: Reg, argc: u8) -> bool {
+        let Some((id, plan)) = self
+            .known
+            .get(&callee)
+            .and_then(|slot| self.cx.direct.get(slot))
+            .cloned()
+        else {
+            return false;
+        };
+        assert_eq!(plan.args.len(), argc as usize);
+        let f = self.callee(id);
+        let mut args = Vec::new();
+        if plan.result == Kind::Struct {
+            let size = plan.output_words as u32 * 8;
+            let slot = *self.c_output.get_or_insert_with(|| {
+                self.b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    size,
+                    3,
+                ))
+            });
+            let data = &mut self.b.func.sized_stack_slots[slot];
+            data.size = data.size.max(size);
+            let ptr = self.ptr();
+            args.push(self.b.ins().stack_addr(ptr, slot, 0));
+        }
+        let window = self.addr(callee + 1);
+        self.c_args(ip, window, &plan.args, &mut args);
+        let call = self.b.ins().call(f, &args);
+        if plan.params.contains(&Kind::Str) {
+            self.b.ins().call(self.runtime.c_strings_done, &[self.rt]);
+        }
+        match plan.result {
+            Kind::Void => {
+                let tag = self.b.ins().iconst(I64, TAG_VOID);
+                self.set_tag(callee, tag);
+            }
+            Kind::Struct => {
+                let (slot, top) = (self.addr(callee), self.top());
+                let done = self
+                    .b
+                    .ins()
+                    .call(self.runtime.c_result, &[self.rt, slot, args[0], top]);
+                self.exit_if(self.b.inst_results(done)[0], Exit::At, ip);
+            }
+            Kind::Float => self.set_float(callee, self.b.inst_results(call)[0]),
+            Kind::Bool => self.set_bool(callee, self.b.inst_results(call)[0]),
+            Kind::Int => self.set_int(callee, self.b.inst_results(call)[0]),
+            Kind::UInt => self.set_uint(callee, self.b.inst_results(call)[0]),
+            Kind::Str => unreachable!(),
+        }
+        true
+    }
+
     fn call(&mut self, ip: u32, dst: Reg, callee: Reg, argc: u8) {
         let window = self.addr(callee + 1);
         let deferred = self.deferred_flag(Some(ip));
-        if let Some(&f) = self.known.get(&callee) {
-            let f = self.callee(f);
+        if self.direct_call(ip, callee, argc) {
+            self.safepoint(Some(ip));
+        } else if let Some(&f) = self
+            .known
+            .get(&callee)
+            .and_then(|slot| self.cx.by_slot.get(slot))
+        {
+            let f = self.callee(self.cx.ids[f as usize]);
             // Beside the callee: this call, this window, and that no tail
             // call has replaced the frame the call makes (see `layout`).
             // The runtime notes the same for a callee it has to look up.
@@ -1405,8 +1582,18 @@ impl<'a, 'b> FnCx<'a, 'b> {
     }
 
     fn tail_call(&mut self, ip: u32, callee: Reg, argc: u8) {
-        if let Some(&f) = self.known.get(&callee) {
-            let f = self.callee(f);
+        if self.direct_call(ip, callee, argc) {
+            self.copy(self.base, -VALUE_SIZE, self.base, Self::at(callee));
+            let ok = self.b.ins().iconst(I64, STATUS_OK);
+            self.b.ins().return_(&[ok]);
+            return;
+        }
+        if let Some(&f) = self
+            .known
+            .get(&callee)
+            .and_then(|slot| self.cx.by_slot.get(slot))
+        {
+            let f = self.callee(self.cx.ids[f as usize]);
             self.replace_frame(ip, callee, argc);
             self.b.ins().return_call(f, &[self.rt, self.base]);
             return;
