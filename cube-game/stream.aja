@@ -82,22 +82,22 @@ fn shader() -> Shader {
     let vs = "#version 330
 in vec3 vertexPosition;
 in vec4 vertexColor;
-in vec2 vertexTexCoord;
+in vec3 vertexNormal;
 uniform mat4 mvp;
 uniform mat4 matModel;
 out vec4 tint;
-out vec2 levels;
+out vec3 lamp;
 out vec3 offset;
 void main() \{
     vec4 p = vec4(vertexPosition, 1.0);
     gl_Position = mvp * p;
     offset = (matModel * p).xyz;
     tint = vertexColor;
-    levels = vertexTexCoord;
+    lamp = vertexNormal;
 }";
     let fs = "#version 330
 in vec4 tint;
-in vec2 levels;
+in vec3 lamp;
 in vec3 offset;
 uniform float horizon;
 uniform float fogOn;
@@ -105,22 +105,22 @@ uniform float fogOn;
 uniform vec3 light;
 uniform float flicker;
 out vec4 finalColor;
-// `levels` holds sky and lamp light, each 1 at full. Each level light falls
-// dims it by a fifth, as it thins out with distance, reaching 0 at the last
-// level. Sky light takes the time of day's color. Warm lamplight takes over
-// where it is brighter, so lamps barely show in daylight and light up the
-// night and the ground below. Only the faintest glow reaches where neither
-// does.
-const vec3 lampColor = vec3(1.0, 0.84, 0.58);
+// The tint's alpha holds sky light and `lamp` the red, green and blue of
+// lamp light, each 1 at full. Each level light falls dims it by a fifth, as
+// it thins out with distance, reaching 0 at the last level. Sky light takes
+// the time of day's color. Lamplight takes over, channel by channel, where
+// it is brighter, so lamps barely show in daylight and light up the night
+// and the ground below in their own colors. Only the faintest glow reaches
+// where neither does.
 const vec3 darkness = vec3(0.012, 0.014, 0.022);
-float fade(float level) \{
-    return level > 0.0 ? (pow(0.8, 15.0 * (1.0 - level)) - 0.035) / 0.965 : 0.0;
+vec3 fade(vec3 level) \{
+    return mix(vec3(0.0), (pow(vec3(0.8), 15.0 * (1.0 - level)) - 0.035) / 0.965, greaterThan(level, vec3(0.0)));
 }
 void main() \{
     float haze = fogOn * smoothstep(horizon * 0.48, horizon, length(offset.xz));
     vec3 sky = skyColor(offset);
-    vec3 warm = lampColor * fade(levels.y) * flicker;
-    vec3 lit = max(max(light * fade(levels.x), darkness), warm) + warm * 0.3;
+    vec3 glow = fade(lamp) * flicker;
+    vec3 lit = max(max(light * fade(vec3(tint.a)).x, darkness), glow) + glow * 0.3;
     finalColor = mix(vec4(tint.rgb * lit, 1.0), vec4(sky, 1.0), haze);
 }";
     let shader = raylib::LoadShaderFromMemory(vs, fs);

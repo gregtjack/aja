@@ -22,7 +22,7 @@ also works.
 | Left Shift | Descend in flight |
 | Hold Left Ctrl | Fly 3× faster, including ascent and descent |
 | Left / right mouse | Remove / place a block |
-| 1–8 or scroll wheel | Select grass, clay, rock, sand, wood, pine or gold foliage, or a lamp |
+| 1–9, 0 or scroll wheel | Select grass, clay, rock, sand, wood, pine or gold foliage, or a warm, ruby, jade or azure lamp (the last by wheel) |
 | Esc | Pause: frees the cursor and opens a menu to resume, change settings or quit |
 
 Aim at a block within eight units. The outline marks the target; placing adds
@@ -96,17 +96,28 @@ around corners and through doorways and stop at solid blocks.
   under overhangs and tree crowns and a few blocks into a tunnel. Deep
   underground, or in a sealed room, it is dark by day as well as by night.
   The time of day sets its color and strength.
-- **Lamp light** comes from slot 8. A lamp glows and lights its surroundings
-  in warm, gently flickering light that is the same day and night, so it
-  lights caves too. Where lamps overlap, each cell takes the brightest.
+- **Lamp light** is colored. Slots 8–11 hold a warm lamp and ruby, jade and
+  azure lamps. Each glows in its own color and lights its surroundings in
+  gently flickering light that is the same day and night, so it lights caves
+  too. Red, green and blue each start at the lamp's own level for that color
+  and spread on their own, and each cell takes the brightest of each. A
+  color that starts lower dies out sooner, so the warm lamp's light reddens
+  with distance, and where a ruby and an azure lamp meet, walls turn purple.
+  A block's `glow` in `blocks.aja` sets its three levels.
 
 The mesher averages the light of the open cells around each vertex, as it
-does for ambient occlusion, so light fades smoothly across faces. Both levels
-ride in the vertex's texture coordinates, which the untextured terrain
-doesn't otherwise use, and the shader dims each by a fifth per level.
-Lamplight takes over wherever it is brighter than sky light, so lamps barely
-show in daylight and light up the night and the ground below. Where neither
+does for ambient occlusion, so light fades smoothly across faces. Sky light
+rides in the vertex color's alpha and lamp light's three colors in its
+normal, which neither the opaque terrain nor the fog shader otherwise uses,
+and the shader dims each by a fifth per level. Lamplight takes over, color
+by color, wherever it is brighter than sky light, so lamps barely show in
+daylight and light up the night and the ground below. Where neither
 reaches, only the faintest glow remains.
+
+Most chunks have no lamp within reach. The flood leaves their lamp channels
+empty, and the mesher then skips lamp light, meshing about a fifth faster.
+That only happens when no lamp lights any cell of the chunk or its apron,
+so faces still match a lamplit neighbor's along the seam.
 
 Light is part of each chunk's mesh, and each chunk is built with the blocks
 of the chunks next to it, so light crosses seams and layers. Blocks generated
@@ -165,9 +176,9 @@ the four side planes and the near plane through the eye, so the boxes are
 tested in the same player-relative coordinates the models are drawn in.
 
 `mesh.aja` uploads only exposed faces and bakes ambient occlusion into vertex
-colors. Vertices carry a position, a color and their sky and lamp light as
-texture coordinates, 24 bytes each: the fog shader needs no normals, so none
-are stored or uploaded.
+colors. Vertices carry a position, a color with sky light in its alpha, and
+lamp light's three colors in place of a normal, 28 bytes each: the fog
+shader needs no normals or texture coordinates.
 `player.aja` handles movement, collisions and grid ray traversal.
 
 ## Code layout
@@ -191,7 +202,8 @@ are stored or uploaded.
 Give it the next ID in `blocks.aja` (up to 15), add its row to `all()`, and
 add it to `hotbar()` to let the player place it. That's all: meshing,
 collision, light, sound and the HUD read the table. A block with `glow`
-lights its surroundings like a lamp. Only edits may place glowing blocks,
+(red, green and blue levels, up to 15) lights its surroundings in that
+color, like a lamp. Only edits may place glowing blocks,
 since `Grid::lights` finds them in the edit maps. To have terrain generate a
 block, add it in `world.aja`'s `kind_at` or `tree`.
 

@@ -1,5 +1,5 @@
 import std::raylib;
-import std::raylib::{Color, Model, Vector2, Vector3, vec2, vec3};
+import std::raylib::{Color, Model, Vector3, vec3};
 import blocks;
 import blocks::{Block};
 import world::{Cell, cell, sample, SIDE, HEIGHT};
@@ -70,11 +70,35 @@ fn glow(v: View, levels: Array<int>, c: Corner) -> int {
     sum * PARTS / count
 }
 
-// Sky and lamp light for the fog shader, each 0 to 1, as texture
-// coordinates: the terrain has no textures, so they are free to carry it.
-fn lit(sky: int, lamp: int) -> Vector2 {
-    let full = (PARTS * light::LEVEL).to_f32();
-    vec2(sky.to_f32() / full, lamp.to_f32() / full)
+const FULL: int = PARTS * light::LEVEL;
+
+// Sky light, in twelfths of a level, as the color's alpha for the fog
+// shader: the opaque terrain doesn't otherwise use it.
+fn skylit(c: Color, sky: int) -> Color { Color { a: (sky * 255 / FULL).to_u8(), ..c } }
+
+// Lamp light at a corner: red, green and blue, in twelfths of a level.
+struct Lamp { r: int, g: int, b: int }
+
+fn lamp_at(v: View, levels: light::Light, c: Corner) -> Lamp {
+    Lamp { r: glow(v, levels.red, c), g: glow(v, levels.green, c), b: glow(v, levels.blue, c) }
+}
+
+impl Lamp {
+    fn plus(self, o: Lamp) -> Lamp { Lamp { r: self.r + o.r, g: self.g + o.g, b: self.b + o.b } }
+    fn quarter(self) -> Lamp { Lamp { r: self.r / 4, g: self.g / 4, b: self.b / 4 } }
+
+    // For the fog shader, 0 to 1 a channel, in place of the normal, which
+    // it doesn't need.
+    fn vector(self) -> Vector3 {
+        let full = FULL.to_f32();
+        vec3(self.r.to_f32() / full, self.g.to_f32() / full, self.b.to_f32() / full)
+    }
+}
+
+// Whether lamp light varies evenly across a face with these corners, so
+// either diagonal splits it the same way.
+fn planar(a: Lamp, b: Lamp, c: Lamp, e: Lamp) -> bool {
+    a.r + c.r == b.r + e.r && a.g + c.g == b.g + e.g && a.b + c.b == b.b + e.b
 }
 
 fn shaded(base: Color, shade: f32) -> Color {
@@ -83,10 +107,11 @@ fn shaded(base: Color, shade: f32) -> Color {
 
 // A chunk's triangles, three vertices each, as arrays of their attributes.
 // Arrays never change, so the mesher's task can hand them to the renderer.
-// The fog shader needs no normals, so the mesh leaves them out. Every face
-// lies between heights `low` and `high`, which bound the chunk for culling.
+// `colors` carry sky light in their alpha and `lamps` the lamp light (see
+// `skylit` and `Lamp`). Every face lies between heights `low` and `high`,
+// which bound the chunk for culling.
 pub struct Geometry {
-    pub positions: Array<Vector3>, pub colors: Array<Color>, pub light: Array<Vector2>,
+    pub positions: Array<Vector3>, pub colors: Array<Color>, pub lamps: Array<Vector3>,
     pub low: int, pub high: int,
 }
 
@@ -101,16 +126,25 @@ impl Geometry {
     // `levels` is the chunk's light, from `light::flood`, and `kinds` the
     // block table, `blocks::all()`. Every block other than air is drawn as a
     // cube, without the faces that touch a solid block.
+    //
+    // Most chunks have no lamp light at all: `light::flood` leaves every
+    // lamp channel empty when no glowing block is close enough to light any
+    // cell of the chunk or its apron. Those chunks skip lamp light entirely.
+    // That is exact, not an approximation, so faces still match a lamplit
+    // neighbor's along the seam: any light the neighbor has in the shared
+    // apron would have come from a lamp in this chunk's reach too.
     pub fn triangles(grid: List<int>, kinds: List<Block>, levels: light::Light) -> Geometry {
         let v = View { grid, solids: blocks::solids() };
+        let lamplit = !levels.red.is_empty() || !levels.green.is_empty() || !levels.blue.is_empty();
+        let unlit = vec3(0.0, 0.0, 0.0);
         let sides = faces();
         let positions: Buffer<Vector3> = Buffer::new();
         let tints: Buffer<Color> = Buffer::new();
-        let lights: Buffer<Vector2> = Buffer::new();
-        let add = fn(p: Vector3, color: Color, l: Vector2) {
+        let lamps: Buffer<Vector3> = Buffer::new();
+        let add = fn(p: Vector3, color: Color, lamp: Vector3) {
             positions.push(p);
             tints.push(color);
-            lights.push(l);
+            lamps.push(lamp);
         };
         var low = HEIGHT;
         var high = 0;
@@ -132,12 +166,14 @@ impl Geometry {
                         let b = corner_at(p, corners[1]);
                         let c = corner_at(p, corners[2]);
                         let e = corner_at(p, corners[3]);
-                        // A glowing block shines evenly on every side, unshaded.
-                        if block.glow > 0 {
-                            let glowing = block.color;
-                            let full = lit(PARTS * light::LEVEL, PARTS * light::LEVEL);
-                            add(a, glowing, full); add(b, glowing, full); add(c, glowing, full);
-                            add(a, glowing, full); add(c, glowing, full); add(e, glowing, full);
+                        // A glowing block shines evenly on every side, unshaded,
+                        // in its own light.
+                        if block.glow.any() {
+                            let g = block.glow;
+                            let glowing = skylit(block.color, FULL);
+                            let own = Lamp { r: g.r * PARTS, g: g.g * PARTS, b: g.b * PARTS }.vector();
+                            add(a, glowing, own); add(b, glowing, own); add(c, glowing, own);
+                            add(a, glowing, own); add(c, glowing, own); add(e, glowing, own);
                             continue;
                         }
                         let variation = ((x * 37 + z * 17 + y * 13) % 7 - 3).to_float() * 0.012;
@@ -154,29 +190,38 @@ impl Geometry {
                         let s1 = glow(v, levels.sky, n1);
                         let s2 = glow(v, levels.sky, n2);
                         let s3 = glow(v, levels.sky, n3);
-                        let g0 = glow(v, levels.lamp, n0);
-                        let g1 = glow(v, levels.lamp, n1);
-                        let g2 = glow(v, levels.lamp, n2);
-                        let g3 = glow(v, levels.lamp, n3);
-                        let ca = shaded(color, ao0.to_f32());
-                        let cb = shaded(color, ao1.to_f32());
-                        let cc = shaded(color, ao2.to_f32());
-                        let ce = shaded(color, ao3.to_f32());
-                        let la = lit(s0, g0);
-                        let lb = lit(s1, g1);
-                        let lc = lit(s2, g2);
-                        let le = lit(s3, g3);
+                        let ca = skylit(shaded(color, ao0.to_f32()), s0);
+                        let cb = skylit(shaded(color, ao1.to_f32()), s1);
+                        let cc = skylit(shaded(color, ao2.to_f32()), s2);
+                        let ce = skylit(shaded(color, ao3.to_f32()), s3);
                         // A planar gradient gives the same result on either diagonal.
                         // Otherwise use the mean at the center so neither diagonal
                         // stretches one corner's shade, or light, across the face.
-                        if ao0 + ao2 == ao1 + ao3 && s0 + s2 == s1 + s3 && g0 + g2 == g1 + g3 {
+                        var even = ao0 + ao2 == ao1 + ao3 && s0 + s2 == s1 + s3;
+                        var la = unlit;
+                        var lb = unlit;
+                        var lc = unlit;
+                        var le = unlit;
+                        var lm = unlit;
+                        if lamplit {
+                            let l0 = lamp_at(v, levels, n0);
+                            let l1 = lamp_at(v, levels, n1);
+                            let l2 = lamp_at(v, levels, n2);
+                            let l3 = lamp_at(v, levels, n3);
+                            even = even && planar(l0, l1, l2, l3);
+                            la = l0.vector();
+                            lb = l1.vector();
+                            lc = l2.vector();
+                            le = l3.vector();
+                            lm = l0.plus(l1).plus(l2).plus(l3).quarter().vector();
+                        }
+                        if even {
                             add(a, ca, la); add(b, cb, lb); add(c, cc, lc);
                             add(a, ca, la); add(c, cc, lc); add(e, ce, le);
                         } else {
                             let mean = (ao0 + ao1 + ao2 + ao3).to_f32() * 0.25;
                             let mid = vec3((a.x + c.x) * 0.5, (a.y + c.y) * 0.5, (a.z + c.z) * 0.5);
-                            let cm = shaded(color, mean);
-                            let lm = lit((s0 + s1 + s2 + s3) / 4, (g0 + g1 + g2 + g3) / 4);
+                            let cm = skylit(shaded(color, mean), (s0 + s1 + s2 + s3) / 4);
                             add(a, ca, la); add(b, cb, lb); add(mid, cm, lm);
                             add(b, cb, lb); add(c, cc, lc); add(mid, cm, lm);
                             add(c, cc, lc); add(e, ce, le); add(mid, cm, lm);
@@ -186,13 +231,13 @@ impl Geometry {
                 }
             }
         }
-        Geometry { positions: positions.freeze(), colors: tints.freeze(), light: lights.freeze(), low, high }
+        Geometry { positions: positions.freeze(), colors: tints.freeze(), lamps: lamps.freeze(), low, high }
     }
 
     // GPU resources belong to the render task. Each attribute array is copied
     // to the GPU in one call.
     pub fn upload(self, shader: raylib::Shader) -> Model {
-        let mesh = raylib::MeshFromArrays(self.positions, Array::from([]), self.light, self.colors);
+        let mesh = raylib::MeshFromArrays(self.positions, self.lamps, Array::from([]), self.colors);
         let model = raylib::LoadModelFromMesh(mesh);
         assert(raylib::IsModelValid(model));
         assert(raylib::SetModelShader(model, shader));

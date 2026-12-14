@@ -16,6 +16,9 @@ pub const WOOD: int = 5;
 pub const PINE: int = 6;
 pub const GOLD: int = 7;
 pub const LAMP: int = 8;
+pub const RUBY: int = 9;
+pub const JADE: int = 10;
+pub const AZURE: int = 11;
 pub const KINDS: int = 16;
 
 // How a block sounds when dug, placed or walked on (see sounds.aja).
@@ -23,18 +26,35 @@ pub const SOFT: int = 0;
 pub const WOODY: int = 1;
 pub const STONY: int = 2;
 
+// Light a block gives off, as a level from 0 to `light::LEVEL` in each of
+// red, green and blue. Each spreads and fades on its own, so a channel that
+// starts lower dies out sooner: a warm lamp's blue goes first, and its light
+// reddens with distance. Where lights overlap, each channel takes the
+// brighter, so red and blue lamps together light a wall purple.
+pub struct Rgb { pub r: int, pub g: int, pub b: int }
+
+pub fn dark() -> Rgb { Rgb { r: 0, g: 0, b: 0 } }
+
+impl Rgb {
+    pub fn any(self) -> bool { self.r > 0 || self.g > 0 || self.b > 0 }
+}
+
 // `solid` blocks stop the player, hide the faces they touch, shade corners
-// and block light. `glow` is the light level a block gives off, up to
-// `light::LEVEL`; a glowing block is drawn at full brightness.
-pub struct Block { pub name: str, pub color: Color, pub solid: bool, pub glow: int, pub sound: int }
+// and block light. A block with any `glow` lights its surroundings and is
+// drawn lit by its own light.
+pub struct Block { pub name: str, pub color: Color, pub solid: bool, pub glow: Rgb, pub sound: int }
 
 fn block(name: str, color: Color, sound: int) -> Block {
-    Block { name, color, solid: true, glow: 0, sound }
+    Block { name, color, solid: true, glow: dark(), sound }
+}
+
+fn lamp(name: str, color: Color, r: int, g: int, b: int) -> Block {
+    Block { glow: Rgb { r, g, b }, ..block(name, color, STONY) }
 }
 
 // Indexed by ID.
 pub fn all() -> List<Block> {
-    [Block { name: "Air", color: raylib::BLANK, solid: false, glow: 0, sound: SOFT },
+    [Block { name: "Air", color: raylib::BLANK, solid: false, glow: dark(), sound: SOFT },
      block("Grass", rgb(149, 201, 93), SOFT),
      block("Clay", rgb(202, 115, 79), SOFT),
      block("Rock", rgb(137, 149, 173), STONY),
@@ -42,13 +62,17 @@ pub fn all() -> List<Block> {
      block("Wood", rgb(151, 89, 59), WOODY),
      block("Pine needles", rgb(45, 163, 119), SOFT),
      block("Gold leaves", rgb(255, 166, 53), SOFT),
-     Block { glow: 15, ..block("Lamp", rgb(255, 244, 205), STONY) }]
+     lamp("Lamp", rgb(255, 244, 205), 15, 14, 12),
+     lamp("Ruby lamp", rgb(255, 120, 110), 15, 4, 3),
+     lamp("Jade lamp", rgb(130, 255, 160), 4, 15, 6),
+     lamp("Azure lamp", rgb(130, 175, 255), 3, 8, 15)]
 }
 
 pub fn get(kind: int) -> Block { all()[kind] }
 
-// What the player can place, in hotbar order: keys 1 to 9 select them.
-pub fn hotbar() -> List<int> { [GRASS, CLAY, ROCK, SAND, WOOD, PINE, GOLD, LAMP] }
+// What the player can place, in hotbar order: keys 1 to 9 and then 0 select
+// the first ten, and the scroll wheel any.
+pub fn hotbar() -> List<int> { [GRASS, CLAY, ROCK, SAND, WOOD, PINE, GOLD, LAMP, RUBY, JADE, AZURE] }
 
 // The solid kinds, as bit `kind` of one integer, so that hot loops can test
 // a block without looking it up: `(mask >> kind) & 1`.

@@ -21,7 +21,8 @@ fn play(scope: task::Scope) {
     raylib::SetConfigFlags(raylib::FLAG_MSAA_4X_HINT | raylib::FLAG_WINDOW_RESIZABLE);
     raylib::InitWindow(1152, 720, "Sunvale | Cube Game");
     defer raylib::CloseWindow();
-    raylib::SetWindowMinSize(480, 320);
+    // Wide enough for the hotbar.
+    raylib::SetWindowMinSize(640, 360);
     // Esc opens the pause menu instead of quitting.
     raylib::SetExitKey(raylib::KEY_NULL);
     // Closing the device also unloads every sound.

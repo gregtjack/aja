@@ -101,8 +101,8 @@ pub fn mask(data: List<int>, x: int, z: int, kinds: int) -> int {
     bits
 }
 
-// A block that gives off light, and how much.
-pub struct Glow { pub at: Cell, pub level: int }
+// A block that gives off light, and its color.
+pub struct Glow { pub at: Cell, pub light: blocks::Rgb }
 
 fn put(data: List<int>, p: Cell, kind: int) -> List<int> {
     if padded(p) { replace(data, slot(p), kind) } else { data }
@@ -266,14 +266,14 @@ impl Grid {
                 for kx in (first.x / SIDE)..(last.x / SIDE + 1) {
                     let key = Key { x: kx * SIDE, y: ky * HEIGHT, z: kz * SIDE };
                     for (i, kind) in self.changes(key) {
-                        let level = kinds[kind].glow;
-                        if level == 0 { continue; }
+                        let light = kinds[kind].glow;
+                        if !light.any() { continue; }
                         let q = unslot(i);
                         let inside = q.x >= 0 && q.x < SIDE && q.y >= 0 && q.y < HEIGHT && q.z >= 0 && q.z < SIDE;
                         let p = cell(key.x + q.x, key.y + q.y, key.z + q.z);
                         if inside && p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y
                             && p.z >= lo.z && p.z <= hi.z {
-                            found = found.push(Glow { at: p, level });
+                            found = found.push(Glow { at: p, light });
                         }
                     }
                 }

@@ -20,7 +20,8 @@ fn open() -> Grid {
 
 fn origin() -> Key { Key { x: 0, y: 0, z: 0 } }
 
-fn lamps(grid: Grid, key: Key) -> Array<int> { flood(grid, key).lamp }
+// The red of lamp light: a lamp's strongest channel, at full in its cell.
+fn lamps(grid: Grid, key: Key) -> Array<int> { flood(grid, key).red }
 
 fn sky(grid: Grid, key: Key) -> Array<int> { flood(grid, key).sky }
 
@@ -99,7 +100,7 @@ test "every lamp counts once, even in a chunk corner, and removing it forgets it
     let all = grid.lights(cell(-40, -40, -40), cell(40, 40, 40));
     assert(all.len() == 1);
     assert(all[0].at == corner);
-    assert(all[0].level == blocks::get(blocks::LAMP).glow);
+    assert(all[0].light == blocks::get(blocks::LAMP).glow);
     assert(grid.lights(cell(0, 0, 0), cell(SIDE - 2, HEIGHT - 1, SIDE - 1)).is_empty());
     grid = grid.edit(corner, blocks::AIR);
     assert(grid.lights(cell(-40, -40, -40), cell(40, 40, 40)).is_empty());
@@ -173,12 +174,57 @@ test "a dimmer light reaches less far, and the brighter of two wins" {
     // A lamp at level 15 and, five steps away, a light at level 6 made by
     // hand, as a future dimmer block would give.
     let grid = open();
-    let lamps = [world::Glow { at: cell(2, 8, 8), level: light::LEVEL }, world::Glow { at: cell(12, 8, 8), level: 6 }];
-    let levels = light::flood(origin(), lamps, grid.loaded).lamp;
+    let lamps = [red(cell(2, 8, 8), light::LEVEL), red(cell(12, 8, 8), 6)];
+    let levels = light::flood(origin(), lamps, grid.loaded).red;
     assert(light::level(levels, cell(12, 8, 8)) == 6);
     assert(light::level(levels, cell(13, 8, 8)) == 5);
     // Nine steps from the bright lamp gives 6; one from the dim one, 5.
     assert(light::level(levels, cell(11, 8, 8)) == 6);
     assert(light::level(levels, cell(12, 8, 14)) == 0);
     assert(light::level(levels, cell(2, 8, 14)) == 9);
+}
+
+fn red(at: Cell, level: int) -> world::Glow { world::Glow { at, light: blocks::Rgb { r: level, g: 0, b: 0 } } }
+
+test "each color spreads on its own, so a warm lamp reddens with distance" {
+    let grid = open().edit(cell(2, 8, 8), blocks::LAMP);
+    let lit = flood(grid, origin());
+    let glow = blocks::get(blocks::LAMP).glow;
+    assert(light::level(lit.red, cell(2, 8, 8)) == glow.r);
+    assert(light::level(lit.blue, cell(2, 8, 8)) == glow.b);
+    // Twelve steps away the blue is gone but red and green remain.
+    assert(light::level(lit.red, cell(14, 8, 8)) == glow.r - 12);
+    assert(light::level(lit.green, cell(14, 8, 8)) == glow.g - 12);
+    assert(light::level(lit.blue, cell(14, 8, 8)) == 0);
+}
+
+test "lights of different colors mix where they meet" {
+    let grid = open().edit(cell(2, 8, 8), blocks::RUBY).edit(cell(12, 8, 8), blocks::AZURE);
+    let lit = flood(grid, origin());
+    let ruby = blocks::get(blocks::RUBY).glow;
+    let azure = blocks::get(blocks::AZURE).glow;
+    // Midway, five steps from each: red from the ruby lamp, blue from the
+    // azure one, a purple.
+    let mid = cell(7, 8, 8);
+    assert(light::level(lit.red, mid) == ruby.r - 5);
+    assert(light::level(lit.blue, mid) == azure.b - 5);
+    assert(light::level(lit.green, mid) == (ruby.g - 5).max(azure.g - 5).max(0));
+}
+
+test "a chunk with no lamp in reach floods no lamp color" {
+    let none = flood(open(), origin());
+    assert(none.red.is_empty() && none.green.is_empty() && none.blue.is_empty());
+}
+
+// The mesher skips lamp light for chunks whose lamp channels are empty, so
+// they must be empty only when no lamp lights any cell of the chunk or its
+// apron, or the faces along a seam with a lamplit neighbor would not match.
+test "lamp channels are empty exactly when no lamp lights the apron" {
+    let apron = cell(SIDE, 8, 8);
+    // Fifteen steps from the apron's far edge: no light reaches it.
+    let far = flood(open().edit(cell(SIDE + 15, 8, 8), blocks::RUBY), origin());
+    assert(far.red.is_empty());
+    // Fourteen steps: the last level just reaches it, so the channel is kept.
+    let near = flood(open().edit(cell(SIDE + 14, 8, 8), blocks::RUBY), origin());
+    assert(light::level(near.red, apron) == 1);
 }

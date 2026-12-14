@@ -7,9 +7,10 @@
 // under overhangs and a little way into tunnels, but deep underground it is
 // dark at any time of day. The shader scales it by the time of day's light.
 //
-// Lamp light starts at a glowing block's own level (see blocks.aja) in its
-// cell and fades by one level per step in every direction, and looks the
-// same day and night.
+// Lamp light is colored: red, green and blue each start at a glowing
+// block's own level for that color (see blocks.aja) in its cell and fade by
+// one level per step in every direction, on their own, so lights of
+// different colors mix where they meet. It looks the same day and night.
 //
 // Each chunk computes both for itself and its apron, from the blocks of its
 // neighbors, in the task that builds it.
@@ -24,8 +25,9 @@ pub const LEVEL: int = 15;
 pub const RANGE: int = LEVEL - 1;
 
 // Levels for a chunk and its one-block apron, 18 cells along each axis.
-// `lamp` is empty when no glowing block is in reach.
-pub struct Light { pub sky: Array<int>, pub lamp: Array<int> }
+// A lamp channel is empty when no glowing block in reach gives off that
+// color.
+pub struct Light { pub sky: Array<int>, pub red: Array<int>, pub green: Array<int>, pub blue: Array<int> }
 
 fn index(p: Cell) -> int { ((p.z + 1) * (HEIGHT + 2) + p.y + 1) * (SIDE + 2) + p.x + 1 }
 
@@ -192,25 +194,31 @@ pub fn flood(key: Key, lamps: List<Glow>, around: Map<Key, List<int>>) -> Light 
     }
     b.spread(sky, queue, cols, open);
 
-    var lamp: Array<int> = Array::from([]);
-    if !lamps.is_empty() {
-        let levels: Buffer<int> = Buffer::filled(0, cells);
+    Light { sky: b.crop(key, sky, open), red: b.channel(key, lamps, 0, cols),
+        green: b.channel(key, lamps, 1, cols), blue: b.channel(key, lamps, 2, cols) }
+}
+
+impl Box {
+    // One color of lamp light, `channel` 0 to 2 for red, green and blue,
+    // flooded from the lamps that give it off. Empty if none do.
+    fn channel(self, key: Key, lamps: List<Glow>, channel: int, cols: Buffer<int>) -> Array<int> {
+        var levels: Buffer<int> = Buffer::new();
         let seeds: Buffer<int> = Buffer::new();
         for g in lamps {
-            let x = g.at.x - b.x0;
-            let y = g.at.y - b.y0;
-            let z = g.at.z - b.z0;
-            let level = g.level.min(LEVEL);
-            if x >= 0 && x < b.w && y >= 0 && y < b.h && z >= 0 && z < b.d {
-                let i = (z * b.w + x) * b.h + y;
-                if levels[i] < level {
-                    levels.set(i, level);
-                    seeds.push(i);
-                }
+            let level = (if channel == 0 { g.light.r } else if channel == 1 { g.light.g } else { g.light.b }).min(LEVEL);
+            let x = g.at.x - self.x0;
+            let y = g.at.y - self.y0;
+            let z = g.at.z - self.z0;
+            if level <= 0 || x < 0 || x >= self.w || y < 0 || y >= self.h || z < 0 || z >= self.d { continue; }
+            if levels.is_empty() { levels = Buffer::filled(0, self.w * self.h * self.d); }
+            let i = (z * self.w + x) * self.h + y;
+            if levels[i] < level {
+                levels.set(i, level);
+                seeds.push(i);
             }
         }
-        b.spread(levels, seeds, cols, Buffer::new());
-        lamp = b.crop(key, levels, Buffer::new());
+        if levels.is_empty() { return Array::from([]); }
+        self.spread(levels, seeds, cols, Buffer::new());
+        self.crop(key, levels, Buffer::new())
     }
-    Light { sky: b.crop(key, sky, open), lamp }
 }

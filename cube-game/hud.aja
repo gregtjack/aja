@@ -84,7 +84,8 @@ impl Hotbar {
 
     pub fn selected(self) -> int { self.slots[self.index] }
 
-    // Choose with the scroll wheel, wrapping at either end, or keys 1 to 9.
+    // Choose with the scroll wheel, wrapping at either end, or keys 1 to 9
+    // and 0 for the first ten.
     pub fn update(self) -> Hotbar {
         let n = self.slots.len();
         let wheel = raylib::GetMouseWheelMove();
@@ -94,10 +95,12 @@ impl Hotbar {
         for i in 0..n.min(9) {
             if raylib::IsKeyPressed(raylib::KEY_ONE + i.to_i32()) { index = i; }
         }
+        if n >= 10 && raylib::IsKeyPressed(raylib::KEY_ZERO) { index = 9; }
         Hotbar { index, ..self }
     }
 
-    // A row of slots along the bottom; glowing blocks have a halo.
+    // A row of slots along the bottom; glowing blocks have a halo in their
+    // light's color.
     pub fn draw(self, kinds: List<Block>) {
         let n = self.slots.len();
         let cx = raylib::GetScreenWidth() / 2;
@@ -107,7 +110,11 @@ impl Hotbar {
             if i == self.index { DrawRectangle(x - 26, y - 26, 52, 52, rgb(255, 242, 182)); }
             DrawRectangle(x - 23, y - 23, 46, 46, ink());
             let block = kinds[self.slots[i]];
-            if block.glow > 0 { raylib::DrawCircle(x, y, 21.0, rgba(255, 200, 120, 70)); }
+            let g = block.glow;
+            if g.any() {
+                let halo = rgba((g.r * 17).to_u8(), (g.g * 17).to_u8(), (g.b * 17).to_u8(), 80);
+                raylib::DrawCircle(x, y, 21.0, halo);
+            }
             icon(x.to_f32(), y.to_f32(), block.color);
         }
     }
