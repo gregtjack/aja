@@ -157,15 +157,22 @@ fn main() {
 "#,
     );
     assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(
-        text(&out.stdout),
-        "NotFound: could not read 'missing.txt': no such file or directory\n\
+    // The messages are the system's own.
+    #[cfg(not(windows))]
+    let expected = "NotFound: could not read 'missing.txt': no such file or directory\n\
          AlreadyExists: could not create the directory 'full': file exists\n\
          NotADirectory: could not read the directory 'file.txt': not a directory\n\
          IsADirectory: could not read 'full': is a directory\n\
          DirectoryNotEmpty: could not remove the directory 'full': directory not empty\n\
-         NotFound: could not read the size of 'missing.txt': no such file or directory\n"
-    );
+         NotFound: could not read the size of 'missing.txt': no such file or directory\n";
+    #[cfg(windows)]
+    let expected = "NotFound: could not read 'missing.txt': the system cannot find the file specified\n\
+         AlreadyExists: could not create the directory 'full': cannot create a file when that file already exists\n\
+         NotADirectory: could not read the directory 'file.txt': the directory name is invalid\n\
+         IsADirectory: could not read 'full': is a directory\n\
+         DirectoryNotEmpty: could not remove the directory 'full': the directory is not empty\n\
+         NotFound: could not read the size of 'missing.txt': the system cannot find the file specified\n";
+    assert_eq!(text(&out.stdout), expected);
 }
 
 #[test]
@@ -210,14 +217,22 @@ fn main() -> Result<void, io::Error> {
 "#,
     );
     assert!(out.status.success(), "{}", text(&out.stderr));
-    assert_eq!(
-        text(&out.stdout),
-        "true: could not watch 'missing': no such file or directory\n\
+    #[cfg(not(windows))]
+    let expected = "true: could not watch 'missing': no such file or directory\n\
          the watching task is waiting\n\
          created w/a.txt\n\
          created w/sub\n\
          created w/sub/deeper\n\
          created w/sub/deeper/b.txt\n\
-         after close: true\n"
-    );
+         after close: true\n";
+    // Changed paths are joined with the system's separator.
+    #[cfg(windows)]
+    let expected = "true: could not watch 'missing': the system cannot find the file specified\n\
+         the watching task is waiting\n\
+         created w\\a.txt\n\
+         created w\\sub\n\
+         created w\\sub\\deeper\n\
+         created w\\sub\\deeper\\b.txt\n\
+         after close: true\n";
+    assert_eq!(text(&out.stdout), expected);
 }

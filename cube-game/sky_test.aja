@@ -1,0 +1,34 @@
+import sky;
+
+test "day and night each last ten real minutes" {
+    // 600 seconds take the clock from sunrise to sunset, then on to sunrise.
+    assert((sky::advance(6.0, 600.0) - 18.0).abs() < 0.000000001);
+    assert((sky::advance(18.0, 600.0) - 6.0).abs() < 0.000000001);
+    assert((sky::advance(23.0, 120.0) - 1.4).abs() < 0.000000001);
+}
+
+test "daylight is full at noon, gone at midnight, and halfway at the horizon" {
+    assert(sky::daylight(12.0) == 1.0);
+    assert(sky::daylight(0.0) == 0.0);
+    assert((sky::daylight(6.0) - 0.5).abs() < 0.000000001);
+    assert((sky::daylight(18.0) - 0.5).abs() < 0.000000001);
+    // The blend is over within an hour either side.
+    assert(sky::daylight(7.1) == 1.0);
+    assert(sky::daylight(4.9) == 0.0);
+}
+
+test "sunrise and sunset color the sky only near the horizon" {
+    assert(sky::warmth(6.0) == 1.0);
+    assert(sky::warmth(18.0) == 1.0);
+    assert(sky::warmth(12.0) == 0.0);
+    assert(sky::warmth(0.0) == 0.0);
+}
+
+test "the clock reads as hours and minutes with its phase" {
+    assert(sky::reading(6.5) == "06:30");
+    assert(sky::reading(18.0) == "18:00");
+    assert(sky::phase(5.5) == "Sunrise");
+    assert(sky::phase(12.0) == "Day");
+    assert(sky::phase(18.5) == "Sunset");
+    assert(sky::phase(2.0) == "Night");
+}

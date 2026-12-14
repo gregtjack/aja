@@ -15,7 +15,7 @@ pub fn near(p: Point) -> Vector3 { vec3(p.x.to_f32(), p.y.to_f32(), p.z.to_f32()
 
 pub struct Player {
     pub eye: Point, pub yaw: float, pub pitch: float,
-    velocity: float, grounded: bool, pub flying: bool,
+    pub velocity: float, pub grounded: bool, pub flying: bool,
 }
 
 pub fn start() -> Player {
@@ -61,7 +61,8 @@ fn clear(grid: Grid, eye: Point) -> bool {
 
 fn key(code: i32) -> float { if raylib::IsKeyDown(code) { 1.0 } else { 0.0 } }
 
-pub fn move_player(grid: Grid, p: Player, dt: float) -> Player {
+// `fly` is the flight speed in blocks per second; Left Ctrl triples it.
+pub fn move_player(grid: Grid, p: Player, dt: float, fly: float) -> Player {
     let mouse = raylib::GetMouseDelta();
     let yaw = p.yaw + mouse.x.to_float() * 0.0026;
     let pitch = (p.pitch - mouse.y.to_float() * 0.0026).max(-1.54).min(1.54);
@@ -69,8 +70,8 @@ pub fn move_player(grid: Grid, p: Player, dt: float) -> Player {
     let forward = key(raylib::KEY_W) - key(raylib::KEY_S);
     let right = key(raylib::KEY_D) - key(raylib::KEY_A);
     let speed = if !flying { 5.0 }
-        else if raylib::IsKeyDown(raylib::KEY_LEFT_CONTROL) { 24.0 }
-        else { 8.0 };
+        else if raylib::IsKeyDown(raylib::KEY_LEFT_CONTROL) { fly * 3.0 }
+        else { fly };
     let distance = speed * dt / (forward * forward + right * right).sqrt().max(1.0);
     let dx = (forward * sin(yaw) + right * cos(yaw)) * distance;
     let dz = (right * sin(yaw) - forward * cos(yaw)) * distance;

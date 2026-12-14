@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <limits.h>
 
-typedef enum { AR_EMPTY, AR_MESH, AR_MODEL, AR_SHADER, AR_CLIPS } ArKind;
+typedef enum { AR_EMPTY, AR_MESH, AR_MODEL, AR_SHADER, AR_CLIPS, AR_SOUND, AR_MUSIC } ArKind;
 typedef struct {
     uint64_t key;
     ArKind kind;
@@ -16,6 +16,8 @@ typedef struct {
         Model model;
         Shader shader;
         struct { ModelAnimation *items; int count; } clips;
+        Sound sound;
+        Music music;
     };
 } ArSlot;
 
@@ -83,6 +85,8 @@ static void ar_drop(uint64_t key) {
         case AR_MESH: UnloadMesh(s->mesh); break;
         case AR_MODEL: ar_unload_model(s->model); break;
         case AR_CLIPS: UnloadModelAnimations(s->clips.items, s->clips.count); break;
+        case AR_SOUND: UnloadSound(s->sound); break;
+        case AR_MUSIC: UnloadMusicStream(s->music); break;
         case AR_SHADER:
             if (ar_active_shader == key) ar_end_shader();
             // Materials borrow the shader, including its locations pointer.
@@ -280,4 +284,117 @@ static bool ar_update(uint64_t model, uint64_t key, int index, int frame) {
     if (frame < 0 || frame >= ar_frames(key,index) || !ar_compatible(model,key,index)) return false;
     UpdateModelAnimation(ar_get(model, AR_MODEL)->model, *ar_clip(key,index), frame);
     return true;
+}
+
+// Audio. Sounds and music streams need an open device, so loading fails
+// without one, and closing the device unloads every sound and stream first.
+static void ar_close_audio(void) {
+    for (uint32_t i = 0; i < ar_count; i++) {
+        if (ar_slots[i].kind == AR_SOUND || ar_slots[i].kind == AR_MUSIC) ar_drop(ar_slots[i].key);
+    }
+    if (IsAudioDeviceReady()) CloseAudioDevice();
+}
+
+static uint64_t ar_sound(Sound sound) {
+    if (!IsSoundValid(sound)) { UnloadSound(sound); return 0; }
+    return ar_store((ArSlot){ .kind = AR_SOUND, .sound = sound });
+}
+static uint64_t ar_load_sound(const char *path) {
+    if (!IsAudioDeviceReady() || !FileExists(path)) return 0;
+    return ar_sound(LoadSound(path));
+}
+// Mono samples in -1..1, as Aja's Array<f32> arrives. Raylib converts them
+// into its own buffer, so the array is only borrowed for the call.
+static uint64_t ar_sound_samples(int64_t n, const float *samples, int rate) {
+    if (!IsAudioDeviceReady() || n <= 0 || n > INT_MAX || rate <= 0) return 0;
+    Wave wave = { .frameCount = (unsigned int)n, .sampleRate = (unsigned int)rate,
+                  .sampleSize = 32, .channels = 1, .data = (void *)samples };
+    return ar_sound(LoadSoundFromWave(wave));
+}
+static bool ar_sound_valid(uint64_t key) { return ar_get(key, AR_SOUND) != NULL; }
+// One switch for the operations without arguments, so each needs no adapter.
+typedef enum { AR_PLAY, AR_STOP, AR_PAUSE, AR_RESUME } ArPlayback;
+static void ar_sound_do(uint64_t key, int op) {
+    ArSlot *s = ar_get(key, AR_SOUND);
+    if (!s) return;
+    switch (op) {
+        case AR_PLAY: PlaySound(s->sound); break;
+        case AR_STOP: StopSound(s->sound); break;
+        case AR_PAUSE: PauseSound(s->sound); break;
+        case AR_RESUME: ResumeSound(s->sound); break;
+    }
+}
+static bool ar_sound_playing(uint64_t key) {
+    ArSlot *s = ar_get(key, AR_SOUND);
+    return s && IsSoundPlaying(s->sound);
+}
+typedef enum { AR_VOLUME, AR_PITCH, AR_PAN } ArControl;
+// Aja always uses -1 (left) to 1 (right); Raylib 5 centers pan on 0.5.
+static float ar_pan(float pan) {
+    pan = pan < -1 ? -1 : pan > 1 ? 1 : pan;
+#if RAYLIB_VERSION_MAJOR < 6
+    return pan * 0.5f + 0.5f;
+#else
+    return pan;
+#endif
+}
+static void ar_sound_set(uint64_t key, int control, float value) {
+    ArSlot *s = ar_get(key, AR_SOUND);
+    if (!s) return;
+    switch (control) {
+        case AR_VOLUME: SetSoundVolume(s->sound, value); break;
+        case AR_PITCH: if (value > 0) SetSoundPitch(s->sound, value); break;
+        case AR_PAN: SetSoundPan(s->sound, ar_pan(value)); break;
+    }
+}
+
+static uint64_t ar_load_music(const char *path) {
+    if (!IsAudioDeviceReady() || !FileExists(path)) return 0;
+    Music music = LoadMusicStream(path);
+    if (!IsMusicValid(music)) { UnloadMusicStream(music); return 0; }
+    return ar_store((ArSlot){ .kind = AR_MUSIC, .music = music });
+}
+static bool ar_music_valid(uint64_t key) { return ar_get(key, AR_MUSIC) != NULL; }
+static void ar_music_do(uint64_t key, int op) {
+    ArSlot *s = ar_get(key, AR_MUSIC);
+    if (!s) return;
+    switch (op) {
+        case AR_PLAY: PlayMusicStream(s->music); break;
+        case AR_STOP: StopMusicStream(s->music); break;
+        case AR_PAUSE: PauseMusicStream(s->music); break;
+        case AR_RESUME: ResumeMusicStream(s->music); break;
+    }
+}
+static void ar_music_update(uint64_t key) {
+    ArSlot *s = ar_get(key, AR_MUSIC);
+    if (s) UpdateMusicStream(s->music);
+}
+static bool ar_music_playing(uint64_t key) {
+    ArSlot *s = ar_get(key, AR_MUSIC);
+    return s && IsMusicStreamPlaying(s->music);
+}
+static void ar_music_set(uint64_t key, int control, float value) {
+    ArSlot *s = ar_get(key, AR_MUSIC);
+    if (!s) return;
+    switch (control) {
+        case AR_VOLUME: SetMusicVolume(s->music, value); break;
+        case AR_PITCH: if (value > 0) SetMusicPitch(s->music, value); break;
+        case AR_PAN: SetMusicPan(s->music, ar_pan(value)); break;
+    }
+}
+static void ar_music_loop(uint64_t key, bool looping) {
+    ArSlot *s = ar_get(key, AR_MUSIC);
+    if (s) s->music.looping = looping;
+}
+static void ar_music_seek(uint64_t key, float seconds) {
+    ArSlot *s = ar_get(key, AR_MUSIC);
+    if (s && seconds >= 0 && seconds <= GetMusicTimeLength(s->music)) SeekMusicStream(s->music, seconds);
+}
+static float ar_music_length(uint64_t key) {
+    ArSlot *s = ar_get(key, AR_MUSIC);
+    return s ? GetMusicTimeLength(s->music) : 0;
+}
+static float ar_music_played(uint64_t key) {
+    ArSlot *s = ar_get(key, AR_MUSIC);
+    return s ? GetMusicTimePlayed(s->music) : 0;
 }

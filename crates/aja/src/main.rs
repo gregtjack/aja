@@ -139,9 +139,10 @@ fn run(file: &Path, args: &[String], link: &aot::LinkOptions) -> ExitCode {
     };
     let stem = file.file_stem().unwrap_or(file.as_os_str());
     let exe = std::env::temp_dir().join(format!(
-        "aja-run-{}-{}",
+        "aja-run-{}-{}{}",
         std::process::id(),
-        stem.to_string_lossy()
+        stem.to_string_lossy(),
+        std::env::consts::EXE_SUFFIX
     ));
     if let Err(message) = aot::build_with(&program, &files, &exe, link) {
         report(&Diagnostic::new(message), "", "");
@@ -163,18 +164,24 @@ fn run(file: &Path, args: &[String], link: &aot::LinkOptions) -> ExitCode {
     // with it instead of stopping first, so that the executable is still
     // removed. (It can't be removed while the program runs: macOS stops a
     // program whose file has gone.)
+    // (On Windows, it can't be removed while the program runs at all.)
     // SAFETY: ignoring a signal is always allowed.
     unsafe { libc::signal(libc::SIGINT, libc::SIG_IGN) };
     let status = child.wait();
     let _ = std::fs::remove_file(&exe);
     match status {
         Ok(status) => {
-            use std::os::unix::process::ExitStatusExt;
-            // As a shell reports a program a signal stopped.
-            let code = status
-                .code()
-                .or(status.signal().map(|signal| 128 + signal))
-                .unwrap_or(1);
+            #[cfg(unix)]
+            let code = {
+                use std::os::unix::process::ExitStatusExt;
+                // As a shell reports a program a signal stopped.
+                status
+                    .code()
+                    .or(status.signal().map(|signal| 128 + signal))
+                    .unwrap_or(1)
+            };
+            #[cfg(not(unix))]
+            let code = status.code().unwrap_or(1);
             ExitCode::from(code as u8)
         }
         Err(error) => {
@@ -419,7 +426,9 @@ fn build(file: &Path, output: Option<PathBuf>, link: &aot::LinkOptions) -> ExitC
     let output = output.unwrap_or_else(|| {
         let name = file.file_stem().unwrap_or(file.as_os_str());
         // A file with no extension would be its own output.
-        if file.extension().is_some() {
+        if cfg!(windows) {
+            PathBuf::from(name).with_extension("exe")
+        } else if file.extension().is_some() {
             PathBuf::from(name)
         } else {
             PathBuf::from(name).with_extension("out")

@@ -4,20 +4,30 @@ import std::channel;
 import std::channel::{Sender, Receiver};
 import std::collections::{Map};
 import std::task::{Scope};
+import frustum;
+import frustum::{Frustum};
 import mesh;
 import player;
 import player::{Point};
+import sky;
+import sky::{Sky};
 import world;
-import world::{Grid, Key, SIDE};
+import world::{Grid, Key, SIDE, HEIGHT};
 
-const RADIUS: int = 16;
+// Where the fog turns opaque, as a horizontal distance from the eye, for a
+// window of `radius` chunks around the player's. Leave half a chunk of
+// headroom for the next strip to finish loading.
+fn horizon(radius: int) -> int { radius * SIDE - SIDE / 2 }
 
 struct Tile { key: Key, model: Model }
 struct Job { key: Key, edits: Map<int, int>, existing: Option<List<int>> }
 struct Built { key: Key, data: List<int>, geometry: mesh::Geometry }
+// `radius` is the render distance in chunks: the window is 2 × radius + 1
+// chunks wide. Without `fog`, distant chunks are drawn at full color.
 pub struct Scene {
     pub grid: Grid, center: Key, tiles: List<Tile>, pending: List<Key>,
     dirty: List<Key>, active: Option<Key>, jobs: Sender<Job>, results: Receiver<Built>, shader: Shader,
+    radius: int, fog: bool,
 }
 
 fn generate(jobs: Receiver<Job>, results: Sender<Built>, colors: List<Color>) {
@@ -32,74 +42,82 @@ fn generate(jobs: Receiver<Job>, results: Sender<Built>, colors: List<Color>) {
     results.close();
 }
 
-fn nearby(key: Key, home: Key) -> bool {
-    (key.x - home.x).abs().max((key.z - home.z).abs()) <= SIDE * RADIUS
+fn nearby(key: Key, home: Key, radius: int) -> bool {
+    (key.x - home.x).abs().max((key.z - home.z).abs()) <= SIDE * radius
 }
 
 // Models and the camera use player-relative coordinates. Only small offsets
 // cross Raylib's 32-bit float boundary, even far from the spawn point.
-fn fog() -> Shader {
+fn shader() -> Shader {
     let vs = "#version 330
 in vec3 vertexPosition;
 in vec4 vertexColor;
 uniform mat4 mvp;
 uniform mat4 matModel;
 out vec4 tint;
-out vec2 offsetXZ;
-out vec2 clipYW;
+out vec3 offset;
 void main() \{
     vec4 p = vec4(vertexPosition, 1.0);
     gl_Position = mvp * p;
-    clipYW = gl_Position.yw;
-    offsetXZ = (matModel * p).xz;
+    offset = (matModel * p).xyz;
     tint = vertexColor;
 }";
     let fs = "#version 330
 in vec4 tint;
-in vec2 offsetXZ;
-in vec2 clipYW;
+in vec3 offset;
 uniform float horizon;
+uniform float fogOn;
+{sky::glsl()}
+uniform vec3 light;
 out vec4 finalColor;
 void main() \{
-    float haze = smoothstep(horizon * 0.48, horizon, length(offsetXZ));
-    float height = 0.5 + 0.5 * clipYW.x / clipYW.y;
-    vec3 sky = mix(vec3(249, 246, 218), vec3(95, 185, 241), height) / 255.0;
-    finalColor = mix(tint, vec4(sky, 1.0), haze);
+    float haze = fogOn * smoothstep(horizon * 0.48, horizon, length(offset.xz));
+    vec3 sky = skyColor(offset);
+    finalColor = mix(vec4(tint.rgb * light, tint.a), vec4(sky, 1.0), haze);
 }";
     let shader = raylib::LoadShaderFromMemory(vs, fs);
     assert(raylib::IsShaderValid(shader));
-    // Leave half a chunk of headroom for the next strip to finish loading.
-    raylib::SetShaderFloat(shader, raylib::GetShaderLocation(shader, "horizon"), (RADIUS * SIDE - SIDE / 2).to_f32());
     shader
+}
+
+// Every chunk's model shares the shader, so this updates them all.
+fn uniforms(s: Scene) {
+    raylib::SetShaderFloat(s.shader, raylib::GetShaderLocation(s.shader, "horizon"), horizon(s.radius).to_f32());
+    raylib::SetShaderFloat(s.shader, raylib::GetShaderLocation(s.shader, "fogOn"), if s.fog { 1.0 } else { 0.0 });
+}
+
+// Light the terrain and fade it into the sky for the time of day.
+pub fn lighting(s: Scene, at: Sky) {
+    sky::colors(s.shader, at);
+    raylib::SetShaderVec3(s.shader, raylib::GetShaderLocation(s.shader, "light"), sky::unit(at.light));
 }
 
 fn center(eye: Point) -> Key { world::origin(eye.x.floor().to_int(), eye.z.floor().to_int()) }
 
-fn schedule(s: Scene, home: Key) -> Scene {
+fn schedule(s: Scene, eye: Point) -> Scene {
+    let home = center(eye);
     var grid = s.grid;
     var keep: List<Tile> = [];
     for tile in s.tiles {
-        if !nearby(tile.key, home) {
+        if !nearby(tile.key, home, s.radius) {
             raylib::UnloadModel(tile.model);
             grid = world::unload(grid, tile.key);
         } else { keep = keep.push(tile); }
     }
-    // Pop nearest first. Recompute the queue on direction changes, so it
-    // never contains obsolete requests or duplicate GPU models.
-    let dirty = s.dirty.filter(fn(key) { nearby(key, home) });
-    var pending: List<Key> = [];
-    for ring in 0..(RADIUS + 1) {
-        let r = RADIUS - ring;
-        for dz in -r..(r + 1) {
-            for dx in -r..(r + 1) {
-                if dx.abs().max(dz.abs()) != r { continue; }
-                let key = Key { x: home.x + dx * SIDE, z: home.z + dz * SIDE };
-                if !grid.loaded.contains_key(key) && s.active != Some(key) && !dirty.contains(key) {
-                    pending = pending.push(key);
-                }
+    // Pop nearest to the player first. Recompute the queue whenever the
+    // player enters another chunk, so it never contains obsolete requests
+    // or duplicate GPU models.
+    let dirty = s.dirty.filter(fn(key) { nearby(key, home, s.radius) });
+    var missing: List<Key> = [];
+    for dz in -s.radius..(s.radius + 1) {
+        for dx in -s.radius..(s.radius + 1) {
+            let key = Key { x: home.x + dx * SIDE, z: home.z + dz * SIDE };
+            if !grid.loaded.contains_key(key) && s.active != Some(key) && !dirty.contains(key) {
+                missing = missing.push(key);
             }
         }
     }
+    let pending = world::by_distance(missing, eye.x, eye.z);
     Scene { grid, center: home, tiles: keep, pending, dirty, ..s }
 }
 
@@ -121,7 +139,7 @@ fn request(s: Scene) -> Scene {
 fn accept(s: Scene, result: Built) -> Scene {
     let key = result.key;
     // An edit may have invalidated the snapshot, or travel made it obsolete.
-    if !nearby(key, s.center) || s.dirty.contains(key) { return Scene { active: None, ..s }; }
+    if !nearby(key, s.center, s.radius) || s.dirty.contains(key) { return Scene { active: None, ..s }; }
     let tile = Tile { key, model: mesh::upload(result.geometry, s.shader) };
     if s.grid.loaded.contains_key(key) {
         for i in 0..s.tiles.len() {
@@ -135,13 +153,14 @@ fn accept(s: Scene, result: Built) -> Scene {
     Scene { grid, tiles: s.tiles.push(tile), active: None, ..s }
 }
 
-pub fn start(scope: Scope, eye: Point, colors: List<Color>) -> Scene {
+pub fn start(scope: Scope, eye: Point, colors: List<Color>, radius: int, fog: bool) -> Scene {
     let (jobs, queue): (Sender<Job>, Receiver<Job>) = channel::new(1);
     let (out, results): (Sender<Built>, Receiver<Built>) = channel::new(1);
     scope.spawn(fn() { generate(queue, out, colors); });
     let home = center(eye);
     var s = schedule(Scene { grid: world::empty(), center: home, tiles: [], pending: [],
-        dirty: [], active: None, jobs, results, shader: fog() }, home);
+        dirty: [], active: None, jobs, results, shader: shader(), radius, fog }, eye);
+    uniforms(s);
     // Wait only for the spawn area. The remaining rings stream during play.
     while !s.pending.is_empty() && s.tiles.len() < 25 {
         s = request(s);
@@ -155,7 +174,7 @@ pub fn start(scope: Scope, eye: Point, colors: List<Color>) -> Scene {
 
 pub fn advance(s: Scene, eye: Point) -> Scene {
     let home = center(eye);
-    let current = if home != s.center { schedule(s, home) } else { s };
+    let current = if home != s.center { schedule(s, eye) } else { s };
     if current.active.is_none() { return request(current); }
     match current.results.try_recv() {
         Some(result) => request(accept(current, result)),
@@ -180,13 +199,40 @@ pub fn edit(s: Scene, p: world::Cell, kind: int) -> Scene {
     request(Scene { grid, dirty, ..s })
 }
 
-pub fn draw(s: Scene, eye: Point) {
-    for tile in s.tiles {
-        let at = player::near(player::point(tile.key.x.to_float() - eye.x, -eye.y,
-            tile.key.z.to_float() - eye.z));
-        raylib::DrawModel(tile.model, at, 1.0, raylib::WHITE);
-    }
+// Change the render distance or fog. A smaller window evicts chunks now; a
+// larger one queues the new chunks nearest first, as travel would.
+pub fn configure(s: Scene, eye: Point, radius: int, fog: bool) -> Scene {
+    if radius == s.radius && fog == s.fog { return s; }
+    let next = Scene { radius, fog, ..s };
+    uniforms(next);
+    if radius == s.radius { next } else { request(schedule(next, eye)) }
 }
+
+// Skip chunks wholly outside the view, or past the horizon where the fog
+// hides them completely. Without fog every loaded chunk in view is drawn.
+// With `wire`, draw each triangle's edges only, to inspect the meshes and
+// culling. Returns how many chunks were drawn.
+pub fn draw(s: Scene, eye: Point, view: Frustum, wire: bool) -> int {
+    let side = SIDE.to_float();
+    let limit = horizon(s.radius).to_float();
+    var drawn = 0;
+    for tile in s.tiles {
+        let x = tile.key.x.to_float() - eye.x;
+        let z = tile.key.z.to_float() - eye.z;
+        // The chunk's nearest point to the eye in the horizontal plane.
+        let nx = x.max(0.0).min(x + side);
+        let nz = z.max(0.0).min(z + side);
+        if s.fog && nx * nx + nz * nz >= limit * limit { continue; }
+        if !frustum::sees(view, x, -eye.y, z, side, HEIGHT.to_float(), side) { continue; }
+        let at = player::near(player::point(x, -eye.y, z));
+        if wire { raylib::DrawModelWires(tile.model, at, 1.0, raylib::WHITE); }
+        else { raylib::DrawModel(tile.model, at, 1.0, raylib::WHITE); }
+        drawn = drawn + 1;
+    }
+    drawn
+}
+
+pub fn count(s: Scene) -> int { s.tiles.len() }
 
 pub fn close(s: Scene) {
     s.jobs.close();

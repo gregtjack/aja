@@ -20,6 +20,32 @@ pub struct Key { pub x: int, pub z: int }
 fn align(n: int, size: int) -> int { n - ((n % size + size) % size) }
 pub fn origin(x: int, z: int) -> Key { Key { x: align(x, SIDE), z: align(z, SIDE) } }
 
+// Squared horizontal distance from (x, z) to the nearest point of a chunk,
+// and to its center.
+fn gap(key: Key, x: float, z: float) -> float {
+    let dx = (key.x.to_float() - x).max(0.0).max(x - (key.x + SIDE).to_float());
+    let dz = (key.z.to_float() - z).max(0.0).max(z - (key.z + SIDE).to_float());
+    dx * dx + dz * dz
+}
+fn spread(key: Key, x: float, z: float) -> float {
+    let dx = key.x.to_float() + (SIDE / 2).to_float() - x;
+    let dz = key.z.to_float() + (SIDE / 2).to_float() - z;
+    dx * dx + dz * dz
+}
+fn closer(a: float, b: float) -> Ordering {
+    if a < b { Ordering::Less } else if a > b { Ordering::Greater } else { Ordering::Equal }
+}
+
+// Chunks ordered farthest first from the point (x, z), so a queue can pop
+// the nearest from its end. Distance is to a chunk's nearest point, which
+// matches the round fog line; chunks equally near, such as those around
+// the player, go by their centers.
+pub fn by_distance(keys: List<Key>, x: float, z: float) -> List<Key> {
+    keys.sort_by(fn(a, b) {
+        closer(gap(b, x, z), gap(a, x, z)).then(closer(spread(b, x, z), spread(a, x, z)))
+    })
+}
+
 // Each chunk includes a one-block apron for face culling and corner AO.
 // All coordinates within a chunk are relative to its origin.
 fn padded(p: Cell) -> bool {

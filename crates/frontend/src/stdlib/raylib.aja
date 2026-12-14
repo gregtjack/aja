@@ -1,4 +1,4 @@
-// Raylib 2D and 3D bindings for native programs. Link with -lraylib.
+// Raylib 2D, 3D and audio bindings for native programs. Link with -lraylib.
 // The C declarations use the API shared by Raylib 5.5 and 6.2.
 pub struct Color { pub r: u8, pub g: u8, pub b: u8, pub a: u8 }
 pub struct Vector2 { pub x: f32, pub y: f32 }
@@ -289,6 +289,8 @@ pub struct Mesh { key: u64 }
 pub struct Model { key: u64 }
 pub struct Shader { key: u64 }
 pub struct ModelAnimations { key: u64 }
+pub struct Sound { key: u64 }
+pub struct Music { key: u64 }
 extern "aja_raylib.h" fn ar_drop(key: u64);
 
 // Meshes and custom triangle lists
@@ -431,6 +433,86 @@ pub fn IsModelAnimationValid(model: Model, clips: ModelAnimations, index: i32) -
 pub fn UpdateModelAnimation(model: Model, clips: ModelAnimations, index: i32, frame: i32) -> bool {
     ar_update(model.key, clips.key, index, frame)
 }
+
+// Audio. Open the device before loading sounds or music, and close it once
+// you're done with them: closing unloads every sound and stream still
+// loaded. Without a device, loading gives an invalid handle and playing
+// it does nothing. Volume is 0 to 1, pitch a positive speed factor where 1
+// is normal, and pan -1 (left) to 1 (right), 0 centered.
+pub extern "raylib.h" fn InitAudioDevice();
+pub extern "raylib.h" fn IsAudioDeviceReady() -> bool;
+extern "aja_raylib.h" fn ar_close_audio();
+pub fn CloseAudioDevice() { ar_close_audio(); }
+pub extern "raylib.h" fn SetMasterVolume(volume: f32);
+pub extern "raylib.h" fn GetMasterVolume() -> f32;
+
+// Operation and control codes the adapter switches on.
+const AR_PLAY: i32 = 0;
+const AR_STOP: i32 = 1;
+const AR_PAUSE: i32 = 2;
+const AR_RESUME: i32 = 3;
+const AR_VOLUME: i32 = 0;
+const AR_PITCH: i32 = 1;
+const AR_PAN: i32 = 2;
+
+// Sounds are loaded whole, for short effects. Playing a sound that is
+// already playing starts it again from the beginning.
+extern "aja_raylib.h" fn ar_load_sound(path: str) -> u64;
+extern "aja_raylib.h" fn ar_sound_samples(n: int, samples: Array<f32>, rate: i32) -> u64;
+extern "aja_raylib.h" fn ar_sound_valid(key: u64) -> bool;
+extern "aja_raylib.h" fn ar_sound_do(key: u64, op: i32);
+extern "aja_raylib.h" fn ar_sound_playing(key: u64) -> bool;
+extern "aja_raylib.h" fn ar_sound_set(key: u64, control: i32, value: f32);
+
+// A WAV, OGG, MP3, FLAC or QOA file, as the Raylib build supports.
+pub fn LoadSound(path: str) -> Sound { Sound { key: ar_load_sound(path) } }
+// A sound from mono samples between -1 and 1, `sample_rate` per second, to
+// synthesize effects without audio files. The array is copied.
+pub fn LoadSoundFromSamples(samples: Array<f32>, sample_rate: i32) -> Sound {
+    Sound { key: ar_sound_samples(samples.len(), samples, sample_rate) }
+}
+pub fn IsSoundValid(sound: Sound) -> bool { ar_sound_valid(sound.key) }
+pub fn UnloadSound(sound: Sound) { ar_drop(sound.key); }
+pub fn PlaySound(sound: Sound) { ar_sound_do(sound.key, AR_PLAY); }
+pub fn StopSound(sound: Sound) { ar_sound_do(sound.key, AR_STOP); }
+pub fn PauseSound(sound: Sound) { ar_sound_do(sound.key, AR_PAUSE); }
+pub fn ResumeSound(sound: Sound) { ar_sound_do(sound.key, AR_RESUME); }
+pub fn IsSoundPlaying(sound: Sound) -> bool { ar_sound_playing(sound.key) }
+pub fn SetSoundVolume(sound: Sound, volume: f32) { ar_sound_set(sound.key, AR_VOLUME, volume); }
+pub fn SetSoundPitch(sound: Sound, pitch: f32) { ar_sound_set(sound.key, AR_PITCH, pitch); }
+pub fn SetSoundPan(sound: Sound, pan: f32) { ar_sound_set(sound.key, AR_PAN, pan); }
+
+// Music streams from its file while it plays, for long tracks. Call
+// UpdateMusicStream every frame to keep its buffers filled. Streams loop
+// unless SetMusicLooping turns that off.
+extern "aja_raylib.h" fn ar_load_music(path: str) -> u64;
+extern "aja_raylib.h" fn ar_music_valid(key: u64) -> bool;
+extern "aja_raylib.h" fn ar_music_do(key: u64, op: i32);
+extern "aja_raylib.h" fn ar_music_update(key: u64);
+extern "aja_raylib.h" fn ar_music_playing(key: u64) -> bool;
+extern "aja_raylib.h" fn ar_music_set(key: u64, control: i32, value: f32);
+extern "aja_raylib.h" fn ar_music_loop(key: u64, looping: bool);
+extern "aja_raylib.h" fn ar_music_seek(key: u64, seconds: f32);
+extern "aja_raylib.h" fn ar_music_length(key: u64) -> f32;
+extern "aja_raylib.h" fn ar_music_played(key: u64) -> f32;
+
+pub fn LoadMusicStream(path: str) -> Music { Music { key: ar_load_music(path) } }
+pub fn IsMusicValid(music: Music) -> bool { ar_music_valid(music.key) }
+pub fn UnloadMusicStream(music: Music) { ar_drop(music.key); }
+pub fn PlayMusicStream(music: Music) { ar_music_do(music.key, AR_PLAY); }
+pub fn StopMusicStream(music: Music) { ar_music_do(music.key, AR_STOP); }
+pub fn PauseMusicStream(music: Music) { ar_music_do(music.key, AR_PAUSE); }
+pub fn ResumeMusicStream(music: Music) { ar_music_do(music.key, AR_RESUME); }
+pub fn UpdateMusicStream(music: Music) { ar_music_update(music.key); }
+pub fn IsMusicStreamPlaying(music: Music) -> bool { ar_music_playing(music.key) }
+pub fn SetMusicVolume(music: Music, volume: f32) { ar_music_set(music.key, AR_VOLUME, volume); }
+pub fn SetMusicPitch(music: Music, pitch: f32) { ar_music_set(music.key, AR_PITCH, pitch); }
+pub fn SetMusicPan(music: Music, pan: f32) { ar_music_set(music.key, AR_PAN, pan); }
+pub fn SetMusicLooping(music: Music, looping: bool) { ar_music_loop(music.key, looping); }
+// Jump to a time in seconds; times past the end are ignored.
+pub fn SeekMusicStream(music: Music, seconds: f32) { ar_music_seek(music.key, seconds); }
+pub fn GetMusicTimeLength(music: Music) -> f32 { ar_music_length(music.key) }
+pub fn GetMusicTimePlayed(music: Music) -> f32 { ar_music_played(music.key) }
 
 // 3D primitives
 pub extern "raylib.h" fn DrawLine3D(start_pos: Vector3, end_pos: Vector3, color: Color);

@@ -1,0 +1,49 @@
+import std::math;
+
+// The camera's view volume as planes through the eye, so boxes can be tested
+// in eye-relative coordinates. Each normal points inwards; they need not be
+// unit length because only the sign of a distance matters. The far plane is
+// left out: Raylib's is at 1000 units, well past the fog.
+struct Normal { x: float, y: float, z: float }
+pub struct Frustum { planes: List<Normal> }
+
+fn normal(x: float, y: float, z: float) -> Normal { Normal { x, y, z } }
+
+// d is the unit view direction, fovy the vertical field of view in degrees
+// and aspect the viewport's width over its height. Up is +y, as in
+// `raylib::camera3d`; d must not be vertical.
+pub fn view(dx: float, dy: float, dz: float, fovy: float, aspect: float) -> Frustum {
+    // right = d × up, then up' = right × d.
+    let rl = (dz * dz + dx * dx).sqrt();
+    let rx = -dz / rl;
+    let rz = dx / rl;
+    let ux = -rz * dy;
+    let uy = rz * dx - rx * dz;
+    let uz = rx * dy;
+    let v = math::tan(math::radians(fovy) * 0.5);
+    let h = v * aspect;
+    // A point p is inside when |p·right| <= h (p·d) and |p·up| <= v (p·d).
+    Frustum { planes: [
+        normal(dx, dy, dz),
+        normal(dx * h - rx, dy * h, dz * h - rz),
+        normal(dx * h + rx, dy * h, dz * h + rz),
+        normal(dx * v - ux, dy * v - uy, dz * v - uz),
+        normal(dx * v + ux, dy * v + uy, dz * v + uz),
+    ] }
+}
+
+// Whether any part of the box from (x, y, z) to (x + w, y + h, z + d) may be
+// in view. A box is culled only when it lies wholly behind one plane, so a
+// few boxes near the frustum's edges are drawn though they are just outside.
+pub fn sees(f: Frustum, x: float, y: float, z: float, w: float, h: float, d: float) -> bool {
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let cz = z + d * 0.5;
+    for n in f.planes {
+        // The signed distance of the corner furthest along the normal.
+        let reach = n.x * cx + n.y * cy + n.z * cz
+            + (n.x.abs() * w + n.y.abs() * h + n.z.abs() * d) * 0.5;
+        if reach < 0.0 { return false; }
+    }
+    true
+}

@@ -30,6 +30,7 @@ pub mod rt;
 pub mod scheduler;
 pub mod sorted;
 pub mod value;
+pub mod vmem;
 pub mod watch;
 
 pub use error::{internal_error, Note, RuntimeError, TraceEntry, DEFAULT_STACK_LIMIT};

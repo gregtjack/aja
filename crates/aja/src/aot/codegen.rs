@@ -228,6 +228,16 @@ fn host() -> Result<OwnedTargetIsa, String> {
     ] {
         flags.set(name, value).map_err(|e| e.to_string())?;
     }
+    // Windows commits a stack as it grows into its guard page, so a frame
+    // larger than a page has to touch each page on the way down.
+    if cfg!(windows) {
+        for (name, value) in [
+            ("enable_probestack", "true"),
+            ("probestack_strategy", "inline"),
+        ] {
+            flags.set(name, value).map_err(|e| e.to_string())?;
+        }
+    }
     cranelift_native::builder()
         .map_err(|e| format!("cannot generate code for this machine: {e}"))?
         .finish(settings::Flags::new(flags))

@@ -1,0 +1,162 @@
+// Sound effects, synthesized at startup like the rest of the game's assets:
+// no audio files are needed. Short noise bursts and decaying tones stand in
+// for digging, building and footsteps; chirps fill the day and night.
+import std::math;
+import std::random;
+import std::raylib;
+import std::raylib::{Sound};
+import world;
+
+const RATE: int = 22050;
+
+// Materials sound soft (soil, sand and foliage), woody or stony.
+const SOFT: int = 0;
+const WOODY: int = 1;
+const STONY: int = 2;
+
+pub fn material(kind: int) -> int {
+    if kind == world::ROCK { STONY } else if kind == world::WOOD { WOODY } else { SOFT }
+}
+
+fn sound(samples: Buffer<f32>) -> Sound { raylib::LoadSoundFromSamples(samples.freeze(), RATE.to_i32()) }
+
+fn clip(x: float) -> f32 { x.max(-1.0).min(1.0).to_f32() }
+
+fn noise() -> float { random::float() * 2.0 - 1.0 }
+
+// An impact: low-passed noise plus a tone at `freq` hertz (0 for none), both
+// dying away at `decay` per second. A smaller `cutoff`, 0 to 1, is duller.
+fn hit(seconds: float, freq: float, cutoff: float, decay: float, tone: float, grit: float) -> Sound {
+    let n = (RATE.to_float() * seconds).to_int();
+    let out: Buffer<f32> = Buffer::with_capacity(n);
+    var low = 0.0;
+    for i in 0..n {
+        let t = i.to_float() / RATE.to_float();
+        low = low + cutoff * (noise() - low);
+        // A 2 ms attack avoids a click at the start.
+        let env = math::exp(-decay * t) * (t / 0.002).min(1.0);
+        out.push(clip(env * (grit * low * 2.0 + tone * math::sin(math::TAU * freq * t))));
+    }
+    sound(out)
+}
+
+// A thud whose pitch falls from `from` to `to` hertz, for blocks landing.
+fn thump(seconds: float, from: float, to: float, gain: float) -> Sound {
+    let n = (RATE.to_float() * seconds).to_int();
+    let out: Buffer<f32> = Buffer::with_capacity(n);
+    var phase = 0.0;
+    var low = 0.0;
+    for i in 0..n {
+        let u = i.to_float() / n.to_float();
+        phase = phase + math::TAU * (from + (to - from) * u) / RATE.to_float();
+        low = low + 0.3 * (noise() - low);
+        let env = (1.0 - u) * (1.0 - u) * (u / 0.02).min(1.0);
+        out.push(clip(gain * env * (math::sin(phase) + low * (1.0 - u) * 0.8)));
+    }
+    sound(out)
+}
+
+// A bird call: `notes` quick rising whistles from `base` hertz.
+fn chirp(notes: int, base: float, rise: float) -> Sound {
+    let note = 0.075;
+    let gap = 0.045;
+    let n = (RATE.to_float() * (note + gap) * notes.to_float()).to_int();
+    let out: Buffer<f32> = Buffer::with_capacity(n);
+    var phase = 0.0;
+    for i in 0..n {
+        let t = i.to_float() / RATE.to_float();
+        let k = (t / (note + gap)).floor();
+        let u = (t - k * (note + gap)) / note;
+        // Later notes drop a little, as a real call often does.
+        let freq = base * (1.0 - 0.06 * k) * (1.0 + rise * u) + 90.0 * math::sin(math::TAU * 28.0 * t);
+        phase = phase + math::TAU * freq / RATE.to_float();
+        let env = if u < 1.0 { math::sin(math::PI * u) } else { 0.0 };
+        out.push(clip(0.4 * env * math::sin(phase)));
+    }
+    sound(out)
+}
+
+// A cricket: two trills of short high pulses.
+fn cricket() -> Sound {
+    let n = (RATE.to_float() * 0.42).to_int();
+    let out: Buffer<f32> = Buffer::with_capacity(n);
+    for i in 0..n {
+        let t = i.to_float() / RATE.to_float();
+        // Pulses 12 ms on, 12 ms off, six per trill, trills 0.25 s apart.
+        let trill = t % 0.25;
+        let on = trill < 0.144 && (trill % 0.024) < 0.012;
+        let env = if on { math::sin(math::PI * (trill % 0.024) / 0.012) } else { 0.0 };
+        out.push(clip(0.3 * env * math::sin(math::TAU * 4400.0 * t)));
+    }
+    sound(out)
+}
+
+// Every effect, indexed by material where it varies. `wait` is the time
+// in seconds until the next birdsong or cricket.
+pub struct Sounds {
+    dig: List<Sound>, step: List<Sound>, place: Sound, land: Sound,
+    birds: List<Sound>, cricket: Sound, wait: float,
+}
+
+// Call after InitAudioDevice. Without a device every sound is silent.
+pub fn load() -> Sounds {
+    Sounds {
+        dig: [hit(0.18, 0.0, 0.1, 20.0, 0.0, 0.9), hit(0.16, 190.0, 0.25, 26.0, 0.5, 0.6),
+            hit(0.14, 520.0, 0.6, 32.0, 0.25, 0.7)],
+        step: [hit(0.08, 0.0, 0.08, 45.0, 0.0, 0.5), hit(0.07, 160.0, 0.2, 55.0, 0.4, 0.35),
+            hit(0.06, 400.0, 0.45, 60.0, 0.15, 0.4)],
+        place: thump(0.1, 170.0, 70.0, 0.8),
+        land: thump(0.16, 110.0, 45.0, 0.9),
+        birds: [chirp(3, 2600.0, 0.35), chirp(2, 3200.0, -0.25), chirp(5, 2200.0, 0.5)],
+        cricket: cricket(),
+        wait: 2.0,
+    }
+}
+
+pub fn unload(s: Sounds) {
+    for x in s.dig { raylib::UnloadSound(x); }
+    for x in s.step { raylib::UnloadSound(x); }
+    for x in s.birds { raylib::UnloadSound(x); }
+    raylib::UnloadSound(s.place);
+    raylib::UnloadSound(s.land);
+    raylib::UnloadSound(s.cricket);
+}
+
+// Play with a little random pitch, so repeats don't sound identical.
+fn play(sound: Sound, pitch: float, spread: float, volume: float, pan: float) {
+    raylib::SetSoundPitch(sound, (pitch * (1.0 + spread * noise())).to_f32());
+    raylib::SetSoundVolume(sound, volume.to_f32());
+    raylib::SetSoundPan(sound, pan.to_f32());
+    raylib::PlaySound(sound);
+}
+
+pub fn dig(s: Sounds, kind: int) { play(s.dig[material(kind)], 1.0, 0.1, 0.9, 0.0); }
+
+// Placing pitches the same thud by material: stone higher, soil lower.
+pub fn place(s: Sounds, kind: int) {
+    let pitch = [0.85, 1.0, 1.2][material(kind)];
+    play(s.place, pitch, 0.06, 0.8, 0.0);
+}
+
+pub fn step(s: Sounds, kind: int) { play(s.step[material(kind)], 1.0, 0.12, 0.45, 0.0); }
+
+// Louder the faster the fall, from a hop to a long drop.
+pub fn land(s: Sounds, speed: float) {
+    play(s.land, 1.0, 0.05, (speed / 20.0).max(0.3).min(1.0), 0.0);
+}
+
+// Birds by day and crickets by night, from random directions at random
+// times. Dawn and dusk stay quiet. Returns the sounds with the next wait.
+pub fn ambience(s: Sounds, dt: float, daylight: float) -> Sounds {
+    let wait = s.wait - dt;
+    if wait > 0.0 { return Sounds { wait, ..s }; }
+    let pan = noise() * 0.8;
+    if daylight > 0.6 {
+        let i = (random::float() * s.birds.len().to_float()).floor().to_int().min(s.birds.len() - 1);
+        play(s.birds[i], 1.0, 0.08, 0.3, pan);
+        Sounds { wait: 2.5 + random::float() * 6.0, ..s }
+    } else if daylight < 0.25 {
+        play(s.cricket, 1.0, 0.03, 0.22, pan);
+        Sounds { wait: 0.8 + random::float() * 2.2, ..s }
+    } else { Sounds { wait: 2.0, ..s } }
+}

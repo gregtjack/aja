@@ -61,6 +61,7 @@ use crate::{
     queues::Queues,
     scheduler::{self, Intrinsic, Outcome, Scheduler, TaskId, TaskStack},
     value::Value,
+    vmem::{self, page_size},
     Note, RuntimeError, TraceEntry, DEFAULT_STACK_LIMIT,
 };
 
@@ -202,9 +203,16 @@ impl Drop for Fiber {
 /// with memory, and 16 KiB on some machines. Compiled code checks both
 /// limits itself, so the registers need no guard page; the stack's is for
 /// the runtime functions it calls.
+///
+/// On Windows, which commits what can be written, the stack is committed
+/// as it grows, as a thread's is, and the registers on first touch (see
+/// [`vmem`]).
 struct Memory {
     /// The start of the mapping, which is the guard page.
     start: *mut u8,
+    /// Where the system has committed the stack to.
+    #[cfg(windows)]
+    stack: vmem::Stack,
 }
 
 impl Memory {
@@ -221,39 +229,45 @@ impl Memory {
 
     /// A new mapping, all of it zero.
     fn new() -> Memory {
-        let page = page_size();
-        // SAFETY: an anonymous mapping, which nothing else refers to.
         // Fresh pages from the system are zero, which is `Void`, and one
         // that is never touched is never backed by memory, so a task costs
         // only what it uses. (The allocator's zeroed memory isn't as cheap
         // for a block this size.)
-        let start = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                Memory::len(),
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if start == libc::MAP_FAILED {
-            panic!(
-                "could not reserve memory for a task: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        let memory = Memory {
-            start: start.cast(),
-        };
-        // SAFETY: the first page of the mapping just made.
-        if unsafe { libc::mprotect(start, page, libc::PROT_NONE) } != 0 {
-            panic!(
-                "could not protect a task's stack: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        memory
+        let start = vmem::reserve(Memory::len())
+            .unwrap_or_else(|e| panic!("could not reserve memory for a task: {e}"));
+        // SAFETY: the reservation just made, which nothing else refers to.
+        unsafe { Memory::prepare(start) }
+            .unwrap_or_else(|e| panic!("could not set up a task's memory: {e}"))
+    }
+
+    /// Make all of the reservation at `start` usable but the guard page.
+    ///
+    /// # Safety
+    ///
+    /// `start` must be a reservation of `Memory::len()` bytes that nothing
+    /// else uses.
+    #[cfg(unix)]
+    unsafe fn prepare(start: *mut u8) -> std::io::Result<Memory> {
+        let page = page_size();
+        vmem::commit(start.add(page), Memory::len() - page)?;
+        Ok(Memory { start })
+    }
+
+    /// Commit the page `base` is in, and guard pages below it, for the
+    /// system to grow the stack into; the registers are committed as
+    /// they are touched. The guard page stays reserved.
+    ///
+    /// # Safety
+    ///
+    /// As for the Unix version.
+    #[cfg(windows)]
+    unsafe fn prepare(start: *mut u8) -> std::io::Result<Memory> {
+        let page = page_size();
+        let shared = start as usize + page + MACHINE_STACK;
+        vmem::commit(shared as *mut u8, page)?;
+        vmem::lazy(shared + page, start as usize + Memory::len());
+        let stack = vmem::Stack::guard(start as usize, shared + Memory::shared(), shared)?;
+        Ok(Memory { start, stack })
     }
 
     /// The top of the machine stack, where the registers start.
@@ -275,25 +289,40 @@ impl Memory {
     ///
     /// Nothing may be using the memory, except for the stack's top `KEPT`
     /// bytes and the registers' first `KEPT` bytes.
-    unsafe fn trim(&self) {
+    unsafe fn trim(&mut self) {
         let page = page_size();
-        let base = self.base();
+        let base = Memory::base(self);
         let regs = (base + Reserved::KEPT).next_multiple_of(page);
         let end = self.start as usize + Memory::len();
-        // Not below the margin, which compiled code never reaches into.
-        let low = self.start as usize + MACHINE_STACK_MARGIN;
         let high = (base - Reserved::KEPT) / page * page;
         // Giving pages back only makes them zero when next touched.
-        libc::madvise(regs as *mut libc::c_void, end - regs, libc::MADV_DONTNEED);
-        libc::madvise(low as *mut libc::c_void, high - low, libc::MADV_DONTNEED);
+        vmem::discard(regs as *mut u8, end - regs);
+        #[cfg(unix)]
+        {
+            // Not below the margin, which compiled code never reaches into.
+            let low = self.start as usize + MACHINE_STACK_MARGIN;
+            vmem::discard(low as *mut u8, high - low);
+        }
+        // The stack has to stay committed from its limit up, with guard
+        // pages below, so it is cut back to `high` and guarded there.
+        #[cfg(windows)]
+        if self.stack.limit < high {
+            let low = self.start as usize + page;
+            vmem::discard(low as *mut u8, high - low);
+            let (bottom, base) = (self.stack.bottom, self.stack.base);
+            self.stack = vmem::Stack::guard(bottom, base, high)
+                .unwrap_or_else(|e| panic!("could not guard a task's stack: {e}"));
+        }
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        vmem::unlazy(Memory::base(self) - Memory::shared() + page_size());
         // SAFETY: a mapping of this length, made by `Memory::new`, that
         // nothing uses any more.
-        unsafe { libc::munmap(self.start.cast(), Memory::len()) };
+        unsafe { vmem::release(self.start, Memory::len()) };
     }
 }
 
@@ -308,19 +337,22 @@ unsafe impl corosensei::stack::Stack for Memory {
     fn limit(&self) -> StackPointer {
         StackPointer::new(self.start as usize).expect("the stack isn't at 0")
     }
-}
 
-/// The size of a page of memory, as the system gives it out.
-fn page_size() -> usize {
-    thread_local! {
-        static PAGE: usize = {
-            // SAFETY: `sysconf` only reads.
-            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
-            assert!(page.is_power_of_two() && page >= 4096);
-            page
-        };
+    #[cfg(windows)]
+    fn teb_fields(&self) -> corosensei::stack::StackTebFields {
+        corosensei::stack::StackTebFields {
+            StackBase: self.stack.base,
+            StackLimit: self.stack.limit,
+            DeallocationStack: self.stack.bottom,
+            GuaranteedStackBytes: self.stack.guarantee,
+        }
     }
-    PAGE.with(|page| *page)
+
+    #[cfg(windows)]
+    fn update_teb_fields(&mut self, stack_limit: usize, guaranteed_stack_bytes: usize) {
+        self.stack.limit = stack_limit;
+        self.stack.guarantee = guaranteed_stack_bytes;
+    }
 }
 
 /// The memory of a finished task, for a new one.

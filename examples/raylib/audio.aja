@@ -1,0 +1,71 @@
+// Synthesized sound effects, with no audio files: press keys 1-8 to play a
+// scale, Space for a noise burst, and Left/Right to pan.
+//     aja run -lraylib examples/raylib/audio.aja
+import std::math;
+import std::random;
+import std::raylib;
+import std::raylib::{Sound, DrawText};
+
+const RATE: int = 44100;
+
+// A plucked tone: a sine at `freq` hertz that fades out over `seconds`.
+fn tone(freq: float, seconds: float) -> Sound {
+    let n = (RATE.to_float() * seconds).to_int();
+    let samples: Buffer<f32> = Buffer::with_capacity(n);
+    for i in 0..n {
+        let t = i.to_float() / RATE.to_float();
+        let fade = 1.0 - t / seconds;
+        samples.push((math::sin(math::TAU * freq * t) * fade * fade * 0.5).to_f32());
+    }
+    raylib::LoadSoundFromSamples(samples.freeze(), RATE.to_i32())
+}
+
+// White noise that decays quickly, like a footstep or a block breaking.
+fn burst(seconds: float) -> Sound {
+    let n = (RATE.to_float() * seconds).to_int();
+    let samples: Buffer<f32> = Buffer::with_capacity(n);
+    for i in 0..n {
+        let fade = 1.0 - i.to_float() / n.to_float();
+        samples.push(((random::float() * 2.0 - 1.0) * fade * fade * fade * 0.6).to_f32());
+    }
+    raylib::LoadSoundFromSamples(samples.freeze(), RATE.to_i32())
+}
+
+fn main() {
+    raylib::InitWindow(640, 240, "Aja audio");
+    defer raylib::CloseWindow();
+    raylib::InitAudioDevice();
+    defer raylib::CloseAudioDevice();
+    raylib::SetTargetFPS(60);
+
+    // C major, from middle C.
+    let notes = [261.63, 293.66, 329.63, 349.23, 392.0, 440.0, 493.88, 523.25];
+    var keys: List<Sound> = [];
+    for f in notes { keys = keys.push(tone(f, 0.6)); }
+    let noise = burst(0.25);
+    var pan: f32 = 0.0;
+
+    while !raylib::WindowShouldClose() {
+        if raylib::IsKeyPressed(raylib::KEY_LEFT) { pan = (pan - 0.5).max(-1.0); }
+        if raylib::IsKeyPressed(raylib::KEY_RIGHT) { pan = (pan + 0.5).min(1.0); }
+        for i in 0..keys.len() {
+            if raylib::IsKeyPressed(raylib::KEY_ONE + i.to_i32()) {
+                raylib::SetSoundPan(keys[i], pan);
+                raylib::PlaySound(keys[i]);
+            }
+        }
+        if raylib::IsKeyPressed(raylib::KEY_SPACE) {
+            // A random pitch keeps repeated effects from sounding identical.
+            raylib::SetSoundPitch(noise, (0.8 + random::float() * 0.4).to_f32());
+            raylib::SetSoundPan(noise, pan);
+            raylib::PlaySound(noise);
+        }
+        raylib::BeginDrawing();
+        raylib::ClearBackground(raylib::RAYWHITE);
+        let status = if raylib::IsAudioDeviceReady() { "Audio ready" } else { "No audio device" };
+        DrawText(status, 24, 24, 20, raylib::DARKGRAY);
+        DrawText("1-8: play a note    Space: noise", 24, 80, 24, raylib::BLACK);
+        DrawText("Left / Right: pan {pan}", 24, 120, 24, raylib::BLACK);
+        raylib::EndDrawing();
+    }
+}

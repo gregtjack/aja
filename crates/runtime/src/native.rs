@@ -127,6 +127,8 @@ fn describe(e: &io::Error) -> String {
         Some(i) if text.ends_with(')') => &text[..i],
         _ => &text,
     };
+    // Windows ends its descriptions with a full stop.
+    let text = text.strip_suffix('.').unwrap_or(text);
     let mut chars = text.chars();
     match chars.next() {
         // Lowercase a capital only when the next letter isn't one too
@@ -141,6 +143,16 @@ fn describe(e: &io::Error) -> String {
 /// Record how a file system operation on `path` went, with a message that
 /// says what was being done: "could not read 'notes.txt': ...".
 fn record_fs<T: Default>(result: io::Result<T>, doing: &str, path: &str) -> T {
+    // Windows denies access to a directory opened as a file, where Unix
+    // says what it is.
+    #[cfg(windows)]
+    let result = result.map_err(|e| {
+        if e.kind() == io::ErrorKind::PermissionDenied && std::path::Path::new(path).is_dir() {
+            io::Error::new(io::ErrorKind::IsADirectory, "is a directory")
+        } else {
+            e
+        }
+    });
     record_as(result, |e| format!("could not {doing} '{path}': {e}"))
 }
 

@@ -66,20 +66,65 @@ fn link(
     let runtime = runtime_lib()?;
     // Next to the output, so two builds at once can't share it.
     let mut object_path = output.as_os_str().to_owned();
-    object_path.push(format!(".{}.o", std::process::id()));
+    object_path.push(format!(".{}.{OBJECT_EXTENSION}", std::process::id()));
     let object_path = PathBuf::from(object_path);
     std::fs::write(&object_path, object)
         .map_err(|e| format!("could not write {}: {e}", object_path.display()))?;
 
-    let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
-    cc.arg(&object_path);
     let source = object_path.with_extension("c");
     if !bindings.is_empty() {
         if let Err(e) = std::fs::write(&source, foreign::source(bindings)) {
             let _ = std::fs::remove_file(&object_path);
             return Err(format!("could not write {}: {e}", source.display()));
         }
-        cc.arg(&source).args([
+    }
+    let sources = if bindings.is_empty() {
+        None
+    } else {
+        Some(source.as_path())
+    };
+    let (mut cc, made) = linker(&object_path, sources, &runtime, output, options);
+    let result = cc.output();
+    for path in made.iter().map(PathBuf::as_path).chain(sources) {
+        let _ = std::fs::remove_file(path);
+    }
+    let _ = std::fs::remove_file(&object_path);
+    let result = result.map_err(|e| format!("could not run the linker ({cc:?}): {e}"))?;
+    if !result.status.success() {
+        // MSVC's tools write their errors to standard output.
+        let stderr = String::from_utf8_lossy(&result.stderr).into_owned()
+            + &String::from_utf8_lossy(&result.stdout);
+        if sources.is_some()
+            && ((stderr.contains("fatal error:")
+                && (stderr.contains("file not found")
+                    || stderr.contains("No such file or directory")))
+                || stderr.contains("Cannot open include file"))
+        {
+            return Err(format!("C header not found: install the library's headers or pass -I <directory> before the Aja source file.\n{}", stderr.trim_end()));
+        }
+        return Err(format!("the linker failed:\n{}", stderr.trim_end()));
+    }
+    Ok(())
+}
+
+/// What an object file's name ends with, for the system's linker.
+const OBJECT_EXTENSION: &str = if cfg!(windows) { "obj" } else { "o" };
+
+/// The C compiler, set up to compile `source` (the program's C bridges) if
+/// there is one and link it, `object` and `runtime` into an executable at
+/// `output`, and the files it will make along the way, to remove.
+#[cfg(not(windows))]
+fn linker(
+    object: &Path,
+    source: Option<&Path>,
+    runtime: &Path,
+    output: &Path,
+    options: &LinkOptions,
+) -> (Command, Vec<PathBuf>) {
+    let mut cc = Command::new(std::env::var_os("CC").unwrap_or_else(|| "cc".into()));
+    cc.arg(object);
+    if let Some(source) = source {
+        cc.arg(source).args([
             "-O2",
             "-Werror=implicit-function-declaration",
             "-Werror=int-conversion",
@@ -101,7 +146,7 @@ fn link(
     // Apple Clang doesn't search Homebrew's prefix by default. Search it
     // after explicit -I and -L paths, only for programs with C bindings.
     #[cfg(target_os = "macos")]
-    if !bindings.is_empty() {
+    if source.is_some() {
         let prefix = std::env::var_os("HOMEBREW_PREFIX")
             .map(PathBuf::from)
             .unwrap_or_else(|| {
@@ -128,23 +173,71 @@ fn link(
     } else {
         cc.args(["-Wl,--gc-sections", "-lpthread", "-ldl", "-lm", "-lc"]);
     }
-    let result = cc.output();
-    if !bindings.is_empty() {
-        let _ = std::fs::remove_file(source);
-    }
-    let _ = std::fs::remove_file(&object_path);
-    let result = result.map_err(|e| format!("could not run the linker ({cc:?}): {e}"))?;
-    if !result.status.success() {
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        if !bindings.is_empty()
-            && stderr.contains("fatal error:")
-            && (stderr.contains("file not found") || stderr.contains("No such file or directory"))
-        {
-            return Err(format!("C header not found: install the library's headers or pass -I <directory> before the Aja source file.\n{}", stderr.trim_end()));
+    (cc, Vec::new())
+}
+
+/// The Windows version: MSVC's `cl`, the one `CC` names or else the one
+/// Visual Studio installed, with what it needs in its environment.
+/// `-l` libraries are `.lib` files.
+#[cfg(windows)]
+fn linker(
+    object: &Path,
+    source: Option<&Path>,
+    runtime: &Path,
+    output: &Path,
+    options: &LinkOptions,
+) -> (Command, Vec<PathBuf>) {
+    let mut cc = match std::env::var_os("CC") {
+        Some(cc) => Command::new(cc),
+        None => cc::windows_registry::find(env!("AJA_TARGET"), "cl.exe")
+            .unwrap_or_else(|| Command::new("cl")),
+    };
+    cc.arg("/nologo").arg(object);
+    let mut made = Vec::new();
+    if let Some(source) = source {
+        // The bridges' object file goes beside them, not in the
+        // working directory.
+        let compiled = source.with_extension("c.obj");
+        let mut to = std::ffi::OsString::from("/Fo");
+        to.push(&compiled);
+        made.push(compiled);
+        // Calling an undeclared function, and mixing up integers and
+        // pointers or pointers of different types, are errors.
+        cc.arg(source)
+            .arg(to)
+            .args(["/std:c11", "/O2", "/MD", "/we4013", "/we4047", "/we4133"]);
+        for dir in &options.includes {
+            cc.arg("/I").arg(dir);
         }
-        return Err(format!("the linker failed:\n{}", stderr.trim_end()));
     }
-    Ok(())
+    let mut exe = std::ffi::OsString::from("/Fe");
+    exe.push(output);
+    cc.arg(runtime).arg(exe).arg("/link");
+    for dir in &options.library_dirs {
+        let mut path = std::ffi::OsString::from("/LIBPATH:");
+        path.push(dir);
+        cc.arg(path);
+    }
+    // The C and maths libraries are in the C runtime, so the `-lm` a
+    // Unix build needs is ignored here.
+    for lib in options.libraries.iter().filter(|lib| !["c", "m"].contains(&lib.as_str())) {
+        cc.arg(format!("{lib}.lib"));
+    }
+    // Keep only what the program can reach of the runtime, then what the
+    // Rust standard library and the runtime's dependencies call.
+    cc.args(["/OPT:REF", "/OPT:ICF"]).args([
+        "kernel32.lib",
+        "advapi32.lib",
+        "ntdll.lib",
+        "userenv.lib",
+        "ws2_32.lib",
+        "dbghelp.lib",
+        "synchronization.lib",
+        "bcrypt.lib",
+        // The C runtime, as Rust links it.
+        "msvcrt.lib",
+    ]);
+    (cc, made)
 }
 
 /// A file holding the runtime library, for the linker: the one
@@ -155,21 +248,26 @@ fn runtime_lib() -> Result<PathBuf, String> {
     if let Some(path) = std::env::var_os(RUNTIME_LIB_VAR) {
         return Ok(PathBuf::from(path));
     }
-    let path = std::env::temp_dir().join(format!("aja-runtime-{RUNTIME_ID}.a"));
-    let complete = std::fs::metadata(&path).is_ok_and(|m| m.len() == RUNTIME.len() as u64);
-    if !complete {
+    let extension = if cfg!(windows) { "lib" } else { "a" };
+    let path = std::env::temp_dir().join(format!("aja-runtime-{RUNTIME_ID}.{extension}"));
+    let complete =
+        |path: &Path| std::fs::metadata(path).is_ok_and(|m| m.len() == RUNTIME.len() as u64);
+    if !complete(&path) {
         // Written under another name and then renamed, so the linker of
         // another `aja build` never sees half of it.
         let partial = path.with_extension(format!("{}.partial", std::process::id()));
-        std::fs::write(&partial, RUNTIME)
-            .and_then(|()| std::fs::rename(&partial, &path))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&partial);
-                format!(
+        let written = std::fs::write(&partial, RUNTIME).and_then(|()| std::fs::rename(&partial, &path));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&partial);
+            // Windows can't replace a file another build's linker has
+            // open, but then that build has written it already.
+            if !complete(&path) {
+                return Err(format!(
                     "could not write the runtime library to {}: {e}",
                     path.display()
-                )
-            })?;
+                ));
+            }
+        }
     }
     Ok(path)
 }

@@ -42,12 +42,25 @@ provides a dev shell with Rust and `rust-analyzer`.
 cargo build
 ```
 
+On Windows, use the MSVC Rust toolchain (`x86_64-pc-windows-msvc`, which
+needs Visual Studio's C++ build tools). `aja build` and `aja run` link
+with the `cl` that Visual Studio installed, found as Rust finds its
+linker, so it needn't be on `PATH`; set `CC` to use another. There, `-l`
+names a `.lib` file (`-lraylib` links `raylib.lib`), and `-lm` is ignored,
+since the maths functions are in the C runtime. Raylib has to be built with
+MSVC too (the installer's `libraylib.a` is MinGW's), and needs the system
+libraries it calls:
+
+```powershell
+aja run -I C:/raylib/raylib/src -L C:/raylib/msvc -lraylib -lwinmm -lgdi32 -luser32 -lshell32 cube-game/main.aja
+```
+
 The `aja` tool has a command for each thing you do with a program
 (`cargo run --` stands in for `aja` here):
 
 | Command | What it does |
 |---|---|
-| `aja run main.aja [args]` | Compiles the program to a native executable, runs it with `args`, and removes the executable afterwards. Needs a C compiler, `cc`, to link. |
+| `aja run main.aja [args]` | Compiles the program to a native executable, runs it with `args`, and removes the executable afterwards. Needs a C compiler, `cc`, to link (on Windows, MSVC's `cl`; see below). |
 | `aja profile [--html PATH] main.aja [args]` | Runs the program on the bytecode interpreter and writes a [runtime profile](#profiling) to stderr or an HTML file. |
 | `aja build main.aja [-o out]` | Compiles the program to a native executable and keeps it. Needs `cc` too. |
 | `aja check main.aja` | Type-checks the program and the modules it imports, and prints the errors. Runs nothing; prints nothing if there are none. |
@@ -740,6 +753,7 @@ The bundled [`std::raylib`](#stdraylib) module supplies the declarations for
 aja run -lraylib examples/raylib/main.aja
 aja run -lraylib examples/raylib/scene3d.aja
 aja run -lraylib examples/raylib/models.aja
+aja run -lraylib examples/raylib/audio.aja
 aja build -lraylib examples/raylib/main.aja -o bounce
 ```
 
@@ -1487,9 +1501,9 @@ make a `Color` from `u8` channels.
 
 The module covers window management, frame timing, 2D shapes, curves,
 text, blending, clipping, collision tests, random numbers, keyboard,
-mouse, touch and gamepad input, 2D and 3D cameras, textures and offscreen
-drawing. A [bundled C adapter](crates/frontend/src/stdlib/aja_raylib.h)
-keeps the pointers in meshes, models, shaders and animation clips on the C
+mouse, touch and gamepad input, 2D and 3D cameras, textures, offscreen
+drawing and audio. A [bundled C adapter](crates/frontend/src/stdlib/aja_raylib.h)
+keeps the pointers in meshes, models, shaders, animation clips, sounds and music on the C
 side. It uses `raylib.h` and `rlgl.h` from the same installation. The bindings
 have been tested with Raylib 5.5 and 6.2.
 
@@ -1595,6 +1609,31 @@ raylib::DrawModel(model, raylib::vec3(0.0, 0.0, 0.0), 1.0, raylib::WHITE);
   frame count at runtime: Raylib versions can sample the same clip at different
   rates. `UpdateModelAnimation` returns `false` for incompatible skeletons,
   invalid handles or out-of-range indices. The example loops its one-second clip.
+
+**Audio.** Call `InitAudioDevice()` after `InitWindow` (or without a window)
+and `defer raylib::CloseAudioDevice();` before loading anything. Closing the
+device unloads every sound and music stream still loaded. Without a device,
+loading returns an invalid handle and playing it does nothing.
+
+- **Sounds** are short effects held in memory. `LoadSound(path)` reads a WAV,
+  OGG, MP3, FLAC or QOA file. `LoadSoundFromSamples(samples, sample_rate)`
+  builds one from an `Array<f32>` of mono samples between -1 and 1, so a game
+  can synthesize its effects with no audio files. Use `PlaySound`, `StopSound`,
+  `PauseSound`, `ResumeSound` and `IsSoundPlaying`. Playing a sound that is
+  already playing restarts it.
+- **Music** streams from its file: `LoadMusicStream(path)`, then
+  `PlayMusicStream` and `UpdateMusicStream` once per frame. Streams loop unless
+  `SetMusicLooping(music, false)`. `SeekMusicStream`, `GetMusicTimeLength` and
+  `GetMusicTimePlayed` work in seconds.
+- **Controls:** `SetSoundVolume`/`SetMusicVolume` take 0 to 1,
+  `SetSoundPitch`/`SetMusicPitch` a positive speed factor (1 is normal), and
+  `SetSoundPan`/`SetMusicPan` -1 (left) to 1 (right) with 0 centered on both
+  Raylib 5.5 and 6.2. `SetMasterVolume` scales everything.
+
+Sounds and music use the same handles as meshes: copies share one, and
+unloading it invalidates every copy. The [audio example](examples/raylib/audio.aja)
+plays a synthesized scale and noise bursts. With an audio device, run its
+test with `cargo test -p aja --test aot raylib_audio -- --ignored`.
 
 With Raylib installed and a graphical session available, run the native resource
 test with `cargo test -p aja --test aot raylib_resources -- --ignored`.

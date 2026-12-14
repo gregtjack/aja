@@ -53,3 +53,22 @@ test "corner edits survive eviction and reach diagonal neighbors loaded later" {
     assert(world::block(grid, added) == world::GOLD);
     assert(world::block(grid, dug) == world::AIR);
 }
+
+test "chunks stream in by distance from the player, not by square ring" {
+    var keys: List<world::Key> = [];
+    for dz in -2..3 {
+        for dx in -2..3 { keys = keys.push(origin(dx * SIDE, dz * SIDE)); }
+    }
+    // Standing near the east edge of chunk (0, 0).
+    let order = world::by_distance(keys, 7.5, 4.0);
+    let n = order.len();
+    // The player's own chunk comes first, then the one across the near edge.
+    assert(order[n - 1] == origin(0, 0));
+    assert(order[n - 2] == origin(SIDE, 0));
+    // A far corner comes last, and the diagonal neighbor loads before a
+    // straight step two chunks east (nearer chunks sit later in the list).
+    assert(order[0] == origin(-2 * SIDE, -2 * SIDE) || order[0] == origin(-2 * SIDE, 2 * SIDE));
+    let corner = order.index_of(origin(SIDE, SIDE)).unwrap_or(-1);
+    let straight = order.index_of(origin(2 * SIDE, 0)).unwrap_or(-1);
+    assert(corner > straight);
+}

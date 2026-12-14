@@ -7,9 +7,21 @@ description = "What a running Aja program needs: the heap, values, native functi
 [dependencies]
 aja-diagnostic = { path = "../diagnostic" }
 corosensei = "0.3.4"
-libc = "0.2"
 polling = "3.7"
 smallvec = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 
 [features]
 # What the tests of the `aja` crate read: what a program printed, and which

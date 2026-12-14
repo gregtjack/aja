@@ -24,6 +24,7 @@ dependencies = [
  "aja-frontend",
  "aja-lsp",
  "aja-runtime",
+ "cc",
  "clap",
  "color-eyre",
  "cranelift-codegen",
@@ -74,6 +75,7 @@ dependencies = [
  "libc",
  "polling",
  "smallvec",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

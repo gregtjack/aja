@@ -50,6 +50,7 @@ use super::{
     scheduler::TaskId,
     sorted::Tree,
     value::Value,
+    vmem,
 };
 
 /// A handle to an object on the heap.
@@ -288,24 +289,9 @@ impl Table {
 
     /// The memory for a new heap's objects, none of it usable yet.
     fn reserve() -> Table {
-        // SAFETY: an anonymous mapping that nothing else refers to, with no
-        // access: the system only counts what `Heap::grow` makes usable.
-        let start = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                Table::bytes(MAX_OBJECTS),
-                libc::PROT_NONE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
-                0,
-            )
-        };
-        if start == libc::MAP_FAILED {
-            panic!(
-                "could not reserve memory for the heap: {}",
-                std::io::Error::last_os_error()
-            );
-        }
+        // The system only counts what `Heap::grow` makes usable.
+        let start = vmem::reserve(Table::bytes(MAX_OBJECTS))
+            .unwrap_or_else(|e| panic!("could not reserve memory for the heap: {e}"));
         Table {
             slots: NonNull::new(start.cast()).expect("a mapping isn't at 0"),
         }
@@ -1362,18 +1348,9 @@ impl Store {
         assert!(slots.usable + GROWTH <= MAX_OBJECTS, "the heap is full");
         // SAFETY: inside the mapping the table reserved, past what is
         // usable.
-        let failed = unsafe {
-            libc::mprotect(
-                self.table.slots.as_ptr().cast::<u8>().add(from).cast(),
-                more,
-                libc::PROT_READ | libc::PROT_WRITE,
-            )
-        } != 0;
-        if failed {
-            panic!(
-                "could not grow the heap: {}",
-                std::io::Error::last_os_error()
-            );
+        let grown = unsafe { vmem::commit(self.table.slots.as_ptr().cast::<u8>().add(from), more) };
+        if let Err(e) = grown {
+            panic!("could not grow the heap: {e}");
         }
         // The new pages are zero, which isn't a free slot: `None` isn't
         // zero bytes. So each gets one written in.
@@ -1400,7 +1377,7 @@ impl Drop for Store {
         }
         // SAFETY: the mapping `Table::reserve` made, which no copy of the
         // table may use once the heap is gone.
-        unsafe { libc::munmap(self.table.slots.as_ptr().cast(), Table::bytes(MAX_OBJECTS)) };
+        unsafe { vmem::release(self.table.slots.as_ptr().cast(), Table::bytes(MAX_OBJECTS)) };
     }
 }
 

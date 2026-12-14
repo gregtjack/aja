@@ -110,6 +110,54 @@ fn main() {
 }
 
 #[test]
+#[ignore = "requires Raylib and an audio device"]
+fn raylib_audio() {
+    let dir = Dir::new("audio");
+    let file = dir.program(r##"
+import std::raylib;
+
+fn main() {
+    let samples: Buffer<f32> = Buffer::new();
+    for i in 0..22050 { samples.push(if (i / 50) % 2 == 0 { 0.2 } else { -0.2 }); }
+    let wave = samples.freeze();
+    // Nothing loads without a device.
+    assert(!raylib::IsSoundValid(raylib::LoadSoundFromSamples(wave, 44100)));
+    raylib::InitAudioDevice();
+    assert(raylib::IsAudioDeviceReady());
+    assert(!raylib::IsSoundValid(raylib::LoadSoundFromSamples(Array::from([]), 44100)));
+    assert(!raylib::IsSoundValid(raylib::LoadSoundFromSamples(wave, 0)));
+    assert(!raylib::IsSoundValid(raylib::LoadSound("missing.wav")));
+    assert(!raylib::IsMusicValid(raylib::LoadMusicStream("missing.ogg")));
+    let sound = raylib::LoadSoundFromSamples(wave, 44100);
+    raylib::SetSoundVolume(sound, 0.0);
+    raylib::SetSoundPitch(sound, 1.5);
+    raylib::SetSoundPan(sound, -1.0);
+    raylib::PlaySound(sound);
+    assert(raylib::IsSoundPlaying(sound));
+    raylib::PauseSound(sound);
+    assert(!raylib::IsSoundPlaying(sound));
+    raylib::ResumeSound(sound);
+    assert(raylib::IsSoundPlaying(sound));
+    raylib::StopSound(sound);
+    assert(!raylib::IsSoundPlaying(sound));
+    let copy = sound;
+    raylib::UnloadSound(sound);
+    assert(!raylib::IsSoundValid(copy));
+    raylib::PlaySound(copy);
+    let kept = raylib::LoadSoundFromSamples(wave, 22050);
+    raylib::SetMasterVolume(0.5);
+    assert(raylib::GetMasterVolume() == 0.5);
+    // Closing the device unloads what is still loaded.
+    raylib::CloseAudioDevice();
+    assert(!raylib::IsAudioDeviceReady() && !raylib::IsSoundValid(kept));
+    raylib::PlaySound(kept);
+}
+"##);
+    let out = aja().args(["run", "-lraylib"]).arg(file).output().unwrap();
+    assert!(out.status.success(), "{:?}", outcome(&out));
+}
+
+#[test]
 fn c_bindings_use_the_header_abi_and_work_through_modules() {
     let dir = Dir::new("foreign");
     std::fs::write(

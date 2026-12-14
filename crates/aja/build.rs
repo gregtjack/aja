@@ -38,7 +38,12 @@ fn main() {
         built.push(&target);
     }
     built.push(&profile);
-    built.push("libaja_runtime.a");
+    // What Rust names a static library for the target's linker.
+    built.push(if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        "aja_runtime.lib"
+    } else {
+        "libaja_runtime.a"
+    });
 
     let status = cargo.status().expect("Cargo runs");
     assert!(status.success(), "building the runtime library failed");
@@ -51,4 +56,6 @@ fn main() {
         (hash ^ b as u64).wrapping_mul(0x0000_0100_0000_01b3)
     });
     println!("cargo:rustc-env=AJA_RUNTIME_ID={id:016x}");
+    // For finding the C compiler for this target on Windows.
+    println!("cargo:rustc-env=AJA_TARGET={target}");
 }
