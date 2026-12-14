@@ -408,6 +408,131 @@ fn same_as_vm(file: &Path, dir: &Dir, args: &[&str], input: &str) {
 }
 
 #[test]
+fn packed_and_nested_structs_agree_with_the_vm() {
+    let dir = Dir::new("packed-structs");
+    let file = dir.program(
+        r#"
+struct Color { r: u8, g: u8, b: u8, a: u8 }
+struct Inner { a: u32, b: u32, c: i16 }
+struct Outer { x: u32, inner: Inner, on: bool }
+struct Tile { id: u32, solid: bool, tint: Color, depth: i16, light: i8, big: u64 }
+struct Pair { lo: Color, hi: Color, at: float }
+struct Wide { a: int, b: int, c: int, flag: bool }
+
+fn color(i: int) -> Color {
+    Color { r: i.wrap_to_u8(), g: (i * 7).wrap_to_u8(), b: 255, a: (0 - i).wrap_to_u8() }
+}
+
+fn tile(i: int) -> Tile {
+    Tile {
+        id: (i * 65537).wrap_to_u32(),
+        solid: i % 3 == 0,
+        tint: color(i),
+        depth: (0 - i * 300).wrap_to_i16(),
+        light: (0 - i).wrap_to_i8(),
+        big: 18446744073709551615,
+    }
+}
+
+fn main() {
+    var tiles: List<Tile> = [];
+    var sum = 0;
+    for i in 0..2000 {
+        let t = tile(i);
+        let u = Tile { depth: t.depth.wrapping_add(1), ..t };
+        match u {
+            Tile { tint: Color { r, a, .. }, light, solid: true, .. } => {
+                sum = sum + r.to_int() + a.to_int() + light.to_int();
+            }
+            _ => { sum = sum + u.depth.to_int(); }
+        }
+        if i % 400 == 0 { tiles = tiles.push(u); }
+    }
+    println(sum);
+    println(tiles);
+    let o = Outer { x: 4294967295, inner: Inner { a: 4294967295, b: 7, c: -2 }, on: true };
+    let p = Outer { inner: Inner { c: 3, ..o.inner }, ..o };
+    println(o, o.inner.c, p.inner.c, p.inner.a, o == p, o > p);
+    let pair = Pair { lo: color(3), hi: Color { a: 1, ..color(4) }, at: -0.0 };
+    println(pair, pair.hi.g, pair == Pair { at: 0.0, ..pair });
+    let w = Wide { a: 1, b: 2, c: 3, flag: true };
+    println(w, w.flag);
+}
+"#,
+    );
+    same_as_vm(&file, &dir, &[], "");
+    let exe = build(&file, &dir);
+    let stressed = run(&mut workers(&exe, 4, true), "");
+    let vm = run(aja().arg(&file), "");
+    assert_eq!(outcome(&stressed), outcome(&vm));
+}
+
+#[test]
+fn nested_packed_structs_cross_into_c_and_back() {
+    let dir = Dir::new("packed-c");
+    std::fs::write(
+        dir.0.join("packed.h"),
+        r#"
+typedef struct { unsigned char r, g, b, a; } Color;
+typedef struct { uint32_t id; int32_t width, height, mipmaps, format; } Texture;
+typedef struct { Texture texture; Color tint; } Sprite;
+static Sprite make_sprite(uint32_t id, Color tint) {
+    return (Sprite){ { id, -640, 480, 1, 7 }, tint };
+}
+static int64_t area(Sprite s) {
+    return s.tint.a == 128 && s.texture.format == 7
+        ? (int64_t)s.texture.width * s.texture.height : -1;
+}
+static Color brighten(Color c, Sprite s) {
+    return (Color){ c.r + 1, s.tint.g, s.tint.b, (unsigned char)s.texture.id };
+}
+"#,
+    )
+    .unwrap();
+    let file = dir.program(
+        r#"
+struct Color { r: u8, g: u8, b: u8, a: u8 }
+struct Texture { id: u32, width: i32, height: i32, mipmaps: i32, format: i32 }
+struct Sprite { texture: Texture, tint: Color }
+extern "packed.h" fn make_sprite(id: u32, tint: Color) -> Sprite;
+extern "packed.h" fn area(s: Sprite) -> int;
+extern "packed.h" fn brighten(c: Color, s: Sprite) -> Color;
+fn main() {
+    let tint = Color { r: 9, g: 8, b: 7, a: 128 };
+    let s = make_sprite(4294967295, tint);
+    assert(s.texture.id == 4294967295 && s.texture.width == -640);
+    assert(s.tint == tint && s.texture.format == 7);
+    assert(area(s) == -307200);
+    let mine = Sprite { texture: Texture { id: 300, ..s.texture }, tint };
+    assert(area(mine) == -307200);
+    let f = brighten;
+    assert(f(tint, mine) == Color { r: 10, g: 8, b: 7, a: 44 });
+    assert(brighten(tint, mine) == f(tint, mine));
+    println(s);
+}
+"#,
+    );
+    let out = aja()
+        .arg("run")
+        .arg("-I")
+        .arg(&dir.0)
+        .arg(file)
+        .env("AJA_STRESS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        outcome(&out),
+        (
+            "Sprite { texture: Texture { id: 4294967295, width: -640, height: 480, mipmaps: 1, \
+             format: 7 }, tint: Color { r: 9, g: 8, b: 7, a: 128 } }\n"
+                .into(),
+            String::new(),
+            Some(0)
+        )
+    );
+}
+
+#[test]
 fn math_and_seeded_random_work_on_both_backends() {
     let dir = Dir::new("math-random");
     let file = dir.program(

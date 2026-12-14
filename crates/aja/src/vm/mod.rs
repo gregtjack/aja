@@ -798,6 +798,28 @@ impl Vm {
                     let v = reg!(obj).field(&self.heap, index as usize);
                     reg!(dst) = v;
                 }
+                Op::GetLeaf {
+                    dst,
+                    obj,
+                    offset,
+                    leaf,
+                } => {
+                    let Value::Inline(_, words) = &reg!(obj) else {
+                        internal_error("Inline", &reg!(obj));
+                    };
+                    reg!(dst) = value::read_leaf(words, offset as u16, leaf);
+                }
+                Op::GetInner {
+                    dst,
+                    obj,
+                    offset,
+                    layout,
+                } => {
+                    let Value::Inline(_, words) = &reg!(obj) else {
+                        internal_error("Inline", &reg!(obj));
+                    };
+                    reg!(dst) = Value::inner(proto.layouts[layout as usize], words, offset as u16);
+                }
                 Op::TestTag { dst, obj, tag } => {
                     let is = self.heap.data(get!(Data, obj)).0.tag == tag;
                     reg!(dst) = Value::Bool(is);

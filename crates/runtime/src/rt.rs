@@ -52,7 +52,7 @@ use corosensei::{
 use crate::{
     ast::{Id, Source, Span},
     builtins,
-    bytecode::{Capture, Layout, Proto},
+    bytecode::{Capture, FieldKind, Layout, Packing, Proto},
     diagnostic::{self, Files},
     heap::{self, Closure, Garbage, Gc, Heap, Table, MAX_STR_LEN},
     internal_error, intrinsics, layout,
@@ -514,9 +514,6 @@ pub struct Worker {
     /// Its place in [`Runtime::seats`].
     seat: usize,
     heap: Heap,
-    /// Direct C calls consume all fields of a scalar leaf before asking
-    /// for the next struct. Boxed parents retain their own field arrays.
-    c_scalars: [Value; 3],
     /// The running task's stack, and the task.
     stack: Stack,
     task: TaskId,
@@ -1298,17 +1295,22 @@ pub unsafe extern "C" fn aja_rt_safepoint(cx: *mut Context, top: *const Value, f
     safepoint(cx, top, flags as i64 & layout::IN_DEFERRED != 0)
 }
 
-/// Borrow fields until the next field request or safepoint.
+/// Copy the fields of the struct in `obj` to `dst`, for a direct C call to
+/// read. The copies hold no references the call keeps: no GC happens
+/// before it returns.
 #[no_mangle]
-pub unsafe extern "C" fn aja_rt_c_fields(cx: *mut Context, obj: *const Value) -> *const Value {
+pub unsafe extern "C" fn aja_rt_c_fields(cx: *mut Context, obj: *const Value, dst: *mut Value) {
     let w = worker(cx);
     match &*obj {
-        Value::Data(gc) => w.heap.data(*gc).1.as_ptr(),
-        Value::Inline(shape, words) => {
-            for (slot, value) in w.c_scalars.iter_mut().zip(shape.fields(words)) {
-                *slot = value;
+        Value::Data(gc) => {
+            for (i, field) in w.heap.data(*gc).1.iter().enumerate() {
+                dst.add(i).write(field.clone());
             }
-            w.c_scalars.as_ptr()
+        }
+        Value::Inline(shape, words) => {
+            for (i, field) in shape.fields(words).enumerate() {
+                dst.add(i).write(field);
+            }
         }
         _ => internal_error("Data", &*obj),
     }
@@ -1903,7 +1905,6 @@ unsafe fn run(
                 runtime: rt,
                 seat,
                 heap: view,
-                c_scalars: [const { Value::Void }; 3],
                 stack: Stack::default(),
                 task: 0,
                 locked: None,
@@ -2145,6 +2146,43 @@ unsafe fn run_turn(worker: *mut Worker, fiber: *mut Fiber) -> bool {
 /// literals.
 fn load(meta: Meta, code: &[usize], enter: Enter, threads: usize) -> (Runtime, Heap) {
     let mut heap = Heap::new();
+    // A packed struct's fields come before it, so each layout can point
+    // at theirs. Compiled code writes the inline id of a packed struct as
+    // its layout's number, so they are registered in order, before any
+    // other layout can be.
+    let mut made: Vec<Arc<Layout>> = Vec::with_capacity(meta.layouts.len());
+    for l in meta.layouts {
+        let packing = l.packing.map(|kinds| {
+            let kinds = kinds
+                .into_iter()
+                .map(|k| match k {
+                    crate::meta::FieldMeta::Leaf(leaf) => FieldKind::Leaf(leaf),
+                    crate::meta::FieldMeta::Struct(n) => {
+                        FieldKind::Struct(made[n as usize].clone())
+                    }
+                })
+                .collect();
+            Packing::new(kinds).expect("the compiler packed this struct")
+        });
+        made.push(Arc::new(Layout {
+            name: l.name,
+            tag: l.tag,
+            packing,
+            inline_id: Default::default(),
+            fields: l
+                .fields
+                .map(|fields| fields.into_iter().map(Id::from).collect()),
+        }));
+    }
+    let layouts: Vec<&'static Layout> = made.iter().map(Layout::pin).collect();
+    for (n, layout) in layouts.iter().enumerate() {
+        assert_eq!(
+            layout.inline_id(),
+            n as u32,
+            "internal error: layouts were registered before the program's"
+        );
+    }
+
     let native = |name: &str| {
         if let Some(f) = Intrinsic::named(name) {
             return Value::Runtime(f);
@@ -2164,7 +2202,8 @@ fn load(meta: Meta, code: &[usize], enter: Enter, threads: usize) -> (Runtime, H
     for ((slot, result), &address) in meta.foreign.into_iter().zip(bridges) {
         // SAFETY: codegen appends the generated C bridges in metadata order.
         let bridge = unsafe { std::mem::transmute::<usize, crate::foreign::Bridge>(address) };
-        globals[slot as usize] = Value::Foreign(bridge, crate::foreign::Plan::load(result));
+        globals[slot as usize] =
+            Value::Foreign(bridge, crate::foreign::Plan::load(result, &layouts));
     }
 
     let mut protos = Vec::new();
@@ -2211,21 +2250,6 @@ fn load(meta: Meta, code: &[usize], enter: Enter, threads: usize) -> (Runtime, H
         }
         literals[n] = Value::Str(heap.alloc_str(s));
     }
-
-    let layouts = meta
-        .layouts
-        .into_iter()
-        .map(|l| {
-            Layout::pin(&Arc::new(Layout {
-                name: l.name,
-                tag: l.tag,
-                inline_id: Default::default(),
-                fields: l
-                    .fields
-                    .map(|fields| fields.into_iter().map(Id::from).collect()),
-            }))
-        })
-        .collect();
 
     let scheduler = Scheduler::new();
     let tasks = scheduler.table().clone();

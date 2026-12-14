@@ -293,9 +293,14 @@ fn area(s: Shape) -> int {
   parentheses: `if p == (Point { x: 0, y: 0 }) { ... }`, as in Rust.
 
 The checker for these lives in `crates/frontend/src/check/data.rs`. Both the VM
-and compiled programs store a struct inline when it has one to three fields
-holding integers, floats or booleans. A `Point { x, y, z }` of floats fits
-in one 32-byte value, including in a list, without a separate heap object.
+and compiled programs store a struct inline, in one 32-byte value, when its
+fields fit in 192 bits. A field takes the bits its type needs: 64 for an
+`int`, `u64` or `float`, 8 for a `u8`, 1 for a `bool`, and its own bits for
+a struct that is stored inline. A `Point { x, y, z }` of floats, a
+`Color { r, g, b, a }` of `u8`s, and a struct holding two colors and a float
+all fit, including in a list, without a separate heap object. Code that
+knows the struct reads a field straight from its bits. A generic struct is
+stored inline when it holds one to three integers, floats or booleans.
 Other structs and enums use immutable heap objects.
 
 ### Generics

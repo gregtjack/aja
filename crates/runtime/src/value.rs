@@ -1,6 +1,11 @@
 use std::fmt;
 
-use super::{bytecode::Layout, heap::Gc, native::NativeFn, scheduler::Intrinsic};
+use super::{
+    bytecode::{FieldKind, Layout, Leaf, Packing},
+    heap::Gc,
+    native::NativeFn,
+    scheduler::Intrinsic,
+};
 
 #[derive(Clone, Copy, Debug)]
 #[repr(u8)]
@@ -10,6 +15,9 @@ enum Scalar {
     UInt,
     Float,
     Bool,
+    /// In the first kind only: the value is packed as its layout's
+    /// [`Packing`] says, and the other kinds are empty.
+    Packed,
 }
 
 /// Seven bytes between the register tag and the three payload words. Storing
@@ -21,18 +29,43 @@ pub struct Shape {
 }
 
 impl Shape {
+    fn packed(layout: &'static Layout) -> Shape {
+        Shape {
+            kinds: [Scalar::Packed, Scalar::Empty, Scalar::Empty],
+            layout: layout.inline_id().to_ne_bytes(),
+        }
+    }
+
     pub(crate) fn layout(self) -> &'static Layout {
         Layout::from_inline_id(u32::from_ne_bytes(self.layout))
     }
 
+    fn packing(self) -> Option<&'static Packing> {
+        match self.kinds[0] {
+            Scalar::Packed => self.layout().packing.as_ref(),
+            _ => None,
+        }
+    }
+
     fn field(self, words: &[u64; 3], index: usize) -> Value {
+        if let Some(packing) = self.packing() {
+            let field = &packing.fields[index];
+            return match &field.kind {
+                FieldKind::Leaf(leaf) => read_leaf(words, field.offset, *leaf),
+                FieldKind::Struct(layout) => {
+                    let layout: &'static Layout = layout;
+                    let bits = layout.packing.as_ref().unwrap().bits;
+                    Value::Inline(Shape::packed(layout), extract(words, field.offset, bits))
+                }
+            };
+        }
         let bits = words[index];
         match self.kinds[index] {
             Scalar::Int => Value::Int(bits as i64),
             Scalar::UInt => Value::UInt(bits),
             Scalar::Float => Value::Float(f64::from_bits(bits)),
             Scalar::Bool => Value::Bool(bits != 0),
-            Scalar::Empty => unreachable!("missing inline field"),
+            Scalar::Empty | Scalar::Packed => unreachable!("missing inline field"),
         }
     }
 
@@ -40,12 +73,98 @@ impl Shape {
         self,
         words: &[u64; 3],
     ) -> impl DoubleEndedIterator<Item = Value> + ExactSizeIterator + '_ {
-        let len = self
-            .kinds
-            .iter()
-            .position(|k| matches!(k, Scalar::Empty))
-            .unwrap_or(3);
+        let len = match self.packing() {
+            Some(packing) => packing.fields.len(),
+            None => self
+                .kinds
+                .iter()
+                .position(|k| matches!(k, Scalar::Empty))
+                .unwrap_or(3),
+        };
         (0..len).map(move |i| self.field(words, i))
+    }
+}
+
+/// The first eight bytes of every value of the packed struct whose inline
+/// id is `id`: its tag and [`Shape`]. Compiled code writes them as one word.
+pub fn packed_header(id: u32) -> u64 {
+    let shape = Shape {
+        kinds: [Scalar::Packed, Scalar::Empty, Scalar::Empty],
+        layout: id.to_ne_bytes(),
+    };
+    let value = std::mem::ManuallyDrop::new(Value::Inline(shape, [0; 3]));
+    // SAFETY: a `Value` is 32 bytes, and an `Inline`'s first eight are its
+    // tag and shape, with no padding.
+    unsafe { std::ptr::read_unaligned((&*value as *const Value).cast::<u64>()) }
+}
+
+/// The leaf whose first bit is `offset` in `words`.
+pub fn read_leaf(words: &[u64; 3], offset: u16, leaf: Leaf) -> Value {
+    let raw = words[offset as usize / 64] >> (offset % 64);
+    match leaf {
+        Leaf::Int { bits: 64, .. } => Value::Int(raw as i64),
+        Leaf::Int { bits, signed: true } => {
+            let unused = 64 - bits as u32;
+            Value::Int(((raw << unused) as i64) >> unused)
+        }
+        Leaf::Int {
+            bits,
+            signed: false,
+        } => Value::Int((raw & ((1 << bits) - 1)) as i64),
+        Leaf::UInt => Value::UInt(raw),
+        Leaf::Float => Value::Float(f64::from_bits(raw)),
+        Leaf::Bool => Value::Bool(raw & 1 != 0),
+    }
+}
+
+/// The bits a leaf holding `value` has, from its lowest.
+fn leaf_bits(value: &Value, leaf: Leaf) -> u64 {
+    let bits = match value {
+        Value::Int(x) => *x as u64,
+        Value::UInt(x) => *x,
+        Value::Float(x) => x.to_bits(),
+        Value::Bool(x) => u64::from(*x),
+        _ => panic!("internal error: {value:?} in a packed {leaf:?} field"),
+    };
+    match leaf.width() {
+        64 => bits,
+        width => bits & ((1 << width) - 1),
+    }
+}
+
+/// The `bits` bits of `words` from bit `offset`, moved to bit 0.
+pub fn extract(words: &[u64; 3], offset: u16, bits: u16) -> [u64; 3] {
+    let (skip, shift) = (offset as usize / 64, offset as u32 % 64);
+    let word = |i: usize| words.get(i).copied().unwrap_or(0);
+    let mut out = [0; 3];
+    for (i, w) in out.iter_mut().enumerate() {
+        let lo = word(i + skip) >> shift;
+        let hi = match shift {
+            0 => 0,
+            _ => word(i + skip + 1) << (64 - shift),
+        };
+        let keep = (bits as i32 - 64 * i as i32).clamp(0, 64);
+        *w = match keep {
+            64 => lo | hi,
+            keep => (lo | hi) & ((1 << keep) - 1),
+        };
+    }
+    out
+}
+
+/// Set the bits of `words` from bit `offset` on to those of `inner`,
+/// whose bits beyond the field are zero, as are those of `words`.
+fn insert(words: &mut [u64; 3], offset: u16, inner: &[u64; 3]) {
+    let (skip, shift) = (offset as usize / 64, offset as u32 % 64);
+    for (i, &w) in inner.iter().enumerate() {
+        if let Some(word) = words.get_mut(i + skip) {
+            *word |= w << shift;
+        }
+        if shift != 0 {
+            if let Some(word) = words.get_mut(i + skip + 1) {
+                *word |= w >> (64 - shift);
+            }
+        }
     }
 }
 
@@ -116,6 +235,9 @@ impl Value {
     /// Decide from the actual fields, including for generic constructors.
     /// Enums and tuples have positional layouts and keep their existing ABI.
     pub fn inline(layout: &'static Layout, fields: &[Value]) -> Option<Self> {
+        if let Some(packing) = &layout.packing {
+            return Some(Value::packed(layout, packing, fields));
+        }
         if layout.fields.is_none() || !(1..=3).contains(&fields.len()) {
             return None;
         }
@@ -135,6 +257,34 @@ impl Value {
             layout: layout.inline_id().to_ne_bytes(),
         };
         Some(Value::Inline(shape, words))
+    }
+
+    /// A value of `layout`, whose packing is `packing`, with `fields`.
+    fn packed(layout: &'static Layout, packing: &Packing, fields: &[Value]) -> Self {
+        debug_assert_eq!(fields.len(), packing.fields.len());
+        let mut words = [0; 3];
+        for (field, value) in packing.fields.iter().zip(fields) {
+            match (&field.kind, value) {
+                (FieldKind::Leaf(leaf), value) => {
+                    let (word, shift) = (field.offset as usize / 64, field.offset % 64);
+                    words[word] |= leaf_bits(value, *leaf) << shift;
+                }
+                (FieldKind::Struct(_), Value::Inline(_, inner)) => {
+                    insert(&mut words, field.offset, inner)
+                }
+                (FieldKind::Struct(_), value) => {
+                    panic!("internal error: {value:?} in a packed struct field")
+                }
+            }
+        }
+        Value::Inline(Shape::packed(layout), words)
+    }
+
+    /// The packed struct of `layout` whose bits start at bit `offset` of
+    /// the packed struct whose bits are `words`.
+    pub fn inner(layout: &'static Layout, words: &[u64; 3], offset: u16) -> Value {
+        let bits = layout.packing.as_ref().expect("a packed struct").bits;
+        Value::Inline(Shape::packed(layout), extract(words, offset, bits))
     }
 
     pub fn field(&self, heap: &crate::heap::Table, index: usize) -> Value {
@@ -192,5 +342,102 @@ impl fmt::Debug for Value {
             Value::Channel(gc) => write!(f, "Channel({gc})"),
             Value::Cell(gc) => write!(f, "Cell({gc})"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bytecode::PackedField;
+    use std::sync::Arc;
+
+    fn layout(name: &str, kinds: Vec<FieldKind>) -> Arc<Layout> {
+        let fields = (0..kinds.len()).map(|i| format!("f{i}").into()).collect();
+        Arc::new(Layout {
+            name: name.into(),
+            tag: 0,
+            fields: Some(fields),
+            packing: Packing::new(kinds),
+            inline_id: Default::default(),
+        })
+    }
+
+    fn offsets(layout: &Layout) -> Vec<u16> {
+        let p = layout.packing.as_ref().unwrap();
+        p.fields.iter().map(|f: &PackedField| f.offset).collect()
+    }
+
+    #[test]
+    fn fields_are_packed_widest_first_and_aligned() {
+        let u8_ = FieldKind::Leaf(Leaf::Int {
+            bits: 8,
+            signed: false,
+        });
+        let color = layout(
+            "Color",
+            vec![u8_.clone(), u8_.clone(), u8_.clone(), u8_.clone()],
+        );
+        assert_eq!(offsets(&color), [0, 8, 16, 24]);
+        assert_eq!(color.packing.as_ref().unwrap().bits, 32);
+        let mixed = layout(
+            "Mixed",
+            vec![
+                FieldKind::Leaf(Leaf::Bool),
+                FieldKind::Struct(color.clone()),
+                FieldKind::Leaf(Leaf::Float),
+            ],
+        );
+        assert_eq!(offsets(&mixed), [96, 64, 0]);
+        // Four 64-bit fields, or three and a bool, don't fit.
+        let float = FieldKind::Leaf(Leaf::Float);
+        assert!(Packing::new(vec![float.clone(); 4]).is_none());
+        let mut kinds = vec![float; 3];
+        kinds.push(FieldKind::Leaf(Leaf::Bool));
+        assert!(Packing::new(kinds).is_none());
+    }
+
+    #[test]
+    fn struct_fields_can_cross_words() {
+        let u32_ = FieldKind::Leaf(Leaf::Int {
+            bits: 32,
+            signed: false,
+        });
+        let i16_ = FieldKind::Leaf(Leaf::Int {
+            bits: 16,
+            signed: true,
+        });
+        // 80 bits aligned to 32: after a u32 it spans bits 32 to 112.
+        let inner = Layout::pin(&layout("Inner", vec![u32_.clone(), u32_.clone(), i16_]));
+        let outer = Layout::pin(&layout(
+            "Outer",
+            vec![
+                u32_,
+                FieldKind::Struct(Arc::new(Layout {
+                    name: "Inner".into(),
+                    tag: 0,
+                    fields: inner.fields.clone(),
+                    packing: inner.packing.clone(),
+                    inline_id: Default::default(),
+                })),
+            ],
+        ));
+        assert_eq!(offsets(outer), [0, 32]);
+        let value = Value::inline(
+            inner,
+            &[Value::Int(u32::MAX as i64), Value::Int(7), Value::Int(-2)],
+        )
+        .unwrap();
+        let packed = Value::inline(outer, &[Value::Int(1), value]).unwrap();
+        let Value::Inline(shape, words) = &packed else {
+            panic!()
+        };
+        let fields: Vec<Value> = shape.fields(words).collect();
+        assert!(matches!(fields[0], Value::Int(1)));
+        let Value::Inline(shape, words) = &fields[1] else {
+            panic!()
+        };
+        let inner: Vec<String> = shape.fields(words).map(|v| format!("{v:?}")).collect();
+        assert_eq!(inner, ["Int(4294967295)", "Int(7)", "Int(-2)"]);
+        assert_eq!(words[1] >> 16, 0, "bits past the struct are zero");
     }
 }

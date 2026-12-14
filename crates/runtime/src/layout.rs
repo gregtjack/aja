@@ -16,6 +16,12 @@ pub const TAG_BOOL: i64 = 3;
 /// A `u64`'s tag; its value is where an `Int`'s is.
 pub const TAG_UINT: i64 = 18;
 
+/// A packed struct's tag (`Value::Inline`). Its first eight bytes are
+/// [`crate::value::packed_header`], and its fields' bits are the three
+/// words from [`INLINE_WORDS_OFFSET`].
+pub const TAG_INLINE: i64 = 20;
+pub const INLINE_WORDS_OFFSET: i32 = 8;
+
 /// Where a `Bool`'s value is: one byte, 0 or 1.
 pub const BOOL_OFFSET: i32 = 1;
 /// Where an `Int`'s or a `Float`'s value is: eight bytes.
@@ -112,6 +118,31 @@ mod tests {
         assert_eq!(site_of(site_note(7, 9)), Some((7, 9)));
         assert_eq!(site_of(site_note(0, 0)), Some((0, 0)));
         assert_eq!(site_of(0), None);
+
+        // A packed struct: the header, then its words, as `value` reads them.
+        let layout = crate::bytecode::Layout::pin(&std::sync::Arc::new(crate::bytecode::Layout {
+            name: "P".into(),
+            tag: 0,
+            fields: Some(vec!["a".into(), "b".into()]),
+            packing: crate::bytecode::Packing::new(vec![
+                crate::bytecode::FieldKind::Leaf(crate::bytecode::Leaf::Bool),
+                crate::bytecode::FieldKind::Leaf(crate::bytecode::Leaf::Int {
+                    bits: 8,
+                    signed: true,
+                }),
+            ]),
+            inline_id: Default::default(),
+        }));
+        let packed = Value::inline(layout, &[Value::Bool(true), Value::Int(-2)]).unwrap();
+        let b = bytes(packed);
+        assert_eq!(b[0] as i64, TAG_INLINE);
+        assert_eq!(
+            u64::from_le_bytes(b[..8].try_into().unwrap()),
+            crate::value::packed_header(layout.inline_id())
+        );
+        let word = u64::from_le_bytes(b[INLINE_WORDS_OFFSET as usize..][..8].try_into().unwrap());
+        // The i8 is aligned first, at bit 0; the bool follows at bit 8.
+        assert_eq!(word, 0xfe | 1 << 8);
 
         let (t, f) = (bytes(Value::Bool(true)), bytes(Value::Bool(false)));
         assert_eq!(t[0] as i64, TAG_BOOL);

@@ -100,6 +100,8 @@ fn play(scope: task::Scope) {
     raylib::InitWindow(1152, 720, "Sunvale | Cube Game");
     defer raylib::CloseWindow();
     raylib::SetWindowMinSize(480, 320);
+    // Esc doesn't quit; close the window to leave.
+    raylib::SetExitKey(raylib::KEY_NULL);
     let colors = mesh::palette();
     var selected = world::GRASS;
     var p = player::start();

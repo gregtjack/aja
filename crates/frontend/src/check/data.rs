@@ -734,7 +734,7 @@ impl Checker {
                             .zip(args)
                             .collect();
                         let t = Self::subst(&info.fields[i].1, &map);
-                        self.fields.insert(key(span), i as u16);
+                        self.fields.insert(key(span), (i as u16, Some(n.clone())));
                         self.use_at(
                             name_span,
                             Target::Key(DefKey::Field(n.clone(), name.clone())),
@@ -761,7 +761,7 @@ impl Checker {
             }
             Ty::Tuple(items) => match name.parse::<usize>() {
                 Ok(i) if i < items.len() && name.as_str() == i.to_string() => {
-                    self.fields.insert(key(span), i as u16);
+                    self.fields.insert(key(span), (i as u16, None));
                     let ty = items[i].clone();
                     self.show_at(
                         name_span,

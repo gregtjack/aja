@@ -3,9 +3,15 @@
 Use `cube-game` as a workload. Compare allocation counts and p95/p99 frame
 times during the same flight, with the same render distance and frame cap.
 
-1. **Unboxed values (in progress).** VM and AOT store structs with 1–3
-   integer, float or bool fields in a single register. Next: specialize known
-   layouts at compile time, then support packed and nested layouts.
+1. **Unboxed values (done).** VM and AOT store a struct in one register
+   when its fields fit in 192 bits. The compiler packs structs whose field
+   types are known: narrow ints and bools take only their bits, and nested
+   packed structs keep theirs together. Field reads compile to direct bit
+   extraction, and compiled code builds packed structs without runtime calls.
+   C struct arguments and results use the same layouts. On a vertex-and-color
+   loop, compiled code is 2.2× faster with 4.5× fewer GC cycles. Raylib's
+   `Vertex`, `Ray` and `Camera3D` stay boxed until `f32` (item 4) halves
+   their floats.
 2. **Contiguous storage.** Add typed mutable arrays and growable buffers with
    task-local mutation, immutable handoff and bulk mesh upload.
 3. **Task affinity.** Keep graphics calls on the main thread while compute

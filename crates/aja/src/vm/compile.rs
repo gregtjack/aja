@@ -36,7 +36,7 @@ use crate::{
     prelude,
 };
 
-use super::bytecode::{Capture, Layout, Literals, Op, Proto, Reg, UOp};
+use super::bytecode::{Capture, FieldKind, Layout, Leaf, Literals, Op, Packing, Proto, Reg, UOp};
 use aja_runtime::rt;
 
 /// The global names and their slots. It persists across REPL inputs, so a
@@ -51,6 +51,9 @@ pub struct Compiler {
     count: u32,
     /// The program's structs and enums, by name.
     data: HashMap<Id, DataDef>,
+    /// The structs defined since their packings were last worked out (see
+    /// [`Compiler::pack_structs`]).
+    unpacked: Vec<Id>,
     /// The layout of the tuples with each number of values.
     tuples: HashMap<usize, Arc<Layout>>,
     /// Every string literal's number.
@@ -74,6 +77,10 @@ enum DataDef {
     Struct {
         layout: Arc<Layout>,
         fields: Vec<Id>,
+        /// The fields' types, until the struct's packing is worked out:
+        /// `None` once it has been, and for a generic or native struct,
+        /// whose fields' types aren't known.
+        types: Option<Vec<Type>>,
     },
     /// Each variant's name and layout, in declaration order (the variant's
     /// tag is its index).
@@ -94,6 +101,9 @@ pub struct Compiled {
     /// The native functions, with the global slot each belongs in.
     pub natives: Vec<(u32, Id)>,
     pub(crate) foreign: Vec<crate::aot::foreign::Binding>,
+    /// The layout of every struct, which C functions' struct results are
+    /// made with.
+    pub(crate) structs: Vec<Arc<Layout>>,
     /// The files of the standard library, which messages about where the
     /// program is look past, to the program's own code.
     pub library: Vec<crate::ast::Source>,
@@ -142,6 +152,7 @@ impl Compiler {
             consts: HashMap::new(),
             count: 0,
             data: HashMap::new(),
+            unpacked: Vec::new(),
             tuples: HashMap::new(),
             literals: HashMap::new(),
             new_literals: Vec::new(),
@@ -159,6 +170,7 @@ impl Compiler {
         for def in &prelude {
             compiler.define_data(def);
         }
+        compiler.pack_structs();
         let methods = compiler.declare_methods(&prelude);
         let methods = compiler.natives(methods);
         let functions = compiler.compile_methods(methods, &types);
@@ -231,16 +243,32 @@ impl Compiler {
     /// Record the layout of a struct or enum definition.
     fn define_data(&mut self, def: &Definition) {
         match def {
-            Definition::Struct { name, fields, .. } => {
-                let fields: Vec<Id> = fields.iter().map(|f| f.name.clone()).collect();
+            Definition::Struct {
+                name,
+                fields: defs,
+                type_params,
+                native,
+                ..
+            } => {
+                let fields: Vec<Id> = defs.iter().map(|f| f.name.clone()).collect();
                 let layout = Arc::new(Layout {
                     name: name.to_string(),
                     tag: 0,
                     fields: Some(fields.clone()),
+                    packing: None,
                     inline_id: Default::default(),
                 });
-                self.data
-                    .insert(name.clone(), DataDef::Struct { layout, fields });
+                let types = (type_params.is_empty() && !native)
+                    .then(|| defs.iter().map(|f| f.t.clone()).collect());
+                self.data.insert(
+                    name.clone(),
+                    DataDef::Struct {
+                        layout,
+                        fields,
+                        types,
+                    },
+                );
+                self.unpacked.push(name.clone());
             }
             Definition::Enum { name, variants, .. } => {
                 let variants = variants
@@ -252,6 +280,7 @@ impl Compiler {
                             name: prelude::variant_display(name, &v.name),
                             tag: tag as u32,
                             fields: None,
+                            packing: None,
                             inline_id: Default::default(),
                         });
                         (v.name.clone(), layout)
@@ -266,6 +295,77 @@ impl Compiler {
         }
     }
 
+    /// Work out the packing of each struct defined since this was last
+    /// done, before any code that makes or reads one is compiled: a
+    /// struct whose fields are all scalars or packed structs, and fit in a
+    /// register, is packed (see [`Packing`]).
+    fn pack_structs(&mut self) {
+        for name in std::mem::take(&mut self.unpacked) {
+            self.pack_struct(&name, &mut HashSet::new());
+        }
+    }
+
+    /// The layout of the struct `name`, which is packed if it can be.
+    fn pack_struct(&mut self, name: &Id, visiting: &mut HashSet<Id>) -> Option<Arc<Layout>> {
+        let Some(DataDef::Struct { layout, types, .. }) = self.data.get_mut(name) else {
+            return None;
+        };
+        let Some(types) = types.take() else {
+            return Some(layout.clone());
+        };
+        // A struct can't hold itself; leave a cycle (an error the checker
+        // reports) unpacked.
+        visiting.insert(name.clone());
+        let kinds = types
+            .iter()
+            .map(|t| self.field_kind(t, visiting))
+            .collect::<Option<Vec<_>>>();
+        visiting.remove(name);
+        let Some(DataDef::Struct { layout, fields, .. }) = self.data.get_mut(name) else {
+            unreachable!()
+        };
+        if let Some(packing) = kinds.and_then(Packing::new) {
+            *layout = Arc::new(Layout {
+                name: layout.name.clone(),
+                tag: 0,
+                fields: Some(fields.clone()),
+                packing: Some(packing),
+                inline_id: Default::default(),
+            });
+        }
+        Some(layout.clone())
+    }
+
+    /// What a packed struct's field of type `t` holds, if it can be packed.
+    fn field_kind(&mut self, t: &Type, visiting: &mut HashSet<Id>) -> Option<FieldKind> {
+        Some(FieldKind::Leaf(match t {
+            Type::Int(IntKind::U64) => Leaf::UInt,
+            Type::Int(kind) => Leaf::Int {
+                bits: kind.bits(),
+                signed: kind.signed(),
+            },
+            Type::Float => Leaf::Float,
+            Type::Bool => Leaf::Bool,
+            Type::Named(name, args, _) if args.is_empty() && !visiting.contains(name) => {
+                let layout = self.pack_struct(name, visiting)?;
+                layout.packing.as_ref()?;
+                return Some(FieldKind::Struct(layout));
+            }
+            _ => return None,
+        }))
+    }
+
+    /// The layout of every struct, packed or not.
+    fn struct_layouts(&self) -> Vec<Arc<Layout>> {
+        self.data
+            .values()
+            .filter_map(|d| match d {
+                DataDef::Struct { layout, .. } => Some(layout.clone()),
+                DataDef::Enum { .. } => None,
+            })
+            .collect()
+    }
+
     /// The layout of tuples of `n` values: shown as `(a, b)`, with no name.
     fn tuple_layout(&mut self, n: usize) -> Arc<Layout> {
         self.tuples
@@ -275,6 +375,7 @@ impl Compiler {
                     name: String::new(),
                     tag: 0,
                     fields: None,
+                    packing: None,
                     inline_id: Default::default(),
                 })
             })
@@ -359,6 +460,7 @@ impl Compiler {
                 Definition::Impl { .. } | Definition::Trait { .. } => {}
             }
         }
+        self.pack_structs();
         let methods = self.declare_methods(&program.definitions);
         let methods = self.natives(methods);
 
@@ -404,6 +506,7 @@ impl Compiler {
         Ok(Compiled {
             functions,
             foreign,
+            structs: self.struct_layouts(),
             main,
             main_result,
             literals: std::mem::take(&mut self.new_literals),
@@ -1693,7 +1796,8 @@ impl<'a> FnCompiler<'a> {
             Expression::Field(obj, _, _) => {
                 let obj = self.expr_any(obj);
                 let index = self.types.field(e);
-                self.emit(Op::GetField { dst, obj, index }, span);
+                let owner = self.types.field_struct(e).cloned();
+                self.get_field(dst, obj, owner.as_ref(), index, span);
             }
             Expression::Match(scrutinee, arms) => self.match_(scrutinee, arms, dst, span),
             Expression::Error(_) => {
@@ -1977,13 +2081,25 @@ impl FnCompiler<'_> {
 
     fn struct_def(&self, name: &Id) -> (Arc<Layout>, Vec<Id>) {
         match &self.compiler.data[name] {
-            DataDef::Struct { layout, fields } => (layout.clone(), fields.clone()),
+            DataDef::Struct { layout, fields, .. } => (layout.clone(), fields.clone()),
             DataDef::Enum { .. } => unreachable!("'{name}' is an enum"),
         }
     }
 
     /// Make a value with `layout` from the `count` registers from `start`.
     fn new_data(&mut self, dst: Reg, layout: Arc<Layout>, start: Reg, count: usize, span: Span) {
+        let index = self.layout_index(layout);
+        let op = Op::NewData {
+            dst,
+            layout: index,
+            start,
+            count: count as u16,
+        };
+        self.emit(op, span);
+    }
+
+    /// The number of `layout` among the current function's.
+    fn layout_index(&mut self, layout: Arc<Layout>) -> u32 {
         let layouts = &mut self.cur().layouts;
         let index = match layouts.iter().position(|l| Arc::ptr_eq(l, &layout)) {
             Some(i) => i,
@@ -1992,11 +2108,36 @@ impl FnCompiler<'_> {
                 layouts.len() - 1
             }
         };
-        let op = Op::NewData {
-            dst,
-            layout: index as u32,
-            start,
-            count: count as u16,
+        index as u32
+    }
+
+    /// Read field `index` of the value in `obj`, a value of the struct
+    /// `owner` if that is known. A packed struct's field is read from where
+    /// the compiler put it.
+    fn get_field(&mut self, dst: Reg, obj: Reg, owner: Option<&Id>, index: u16, span: Span) {
+        let packing = match owner.and_then(|n| self.compiler.data.get(n)) {
+            Some(DataDef::Struct { layout, .. }) => layout.packing.clone(),
+            _ => None,
+        };
+        let op = match packing.map(|p| p.fields[index as usize].clone()) {
+            Some(field) => {
+                let offset = field.offset as u8;
+                match field.kind {
+                    FieldKind::Leaf(leaf) => Op::GetLeaf {
+                        dst,
+                        obj,
+                        offset,
+                        leaf,
+                    },
+                    FieldKind::Struct(inner) => Op::GetInner {
+                        dst,
+                        obj,
+                        offset,
+                        layout: self.layout_index(inner),
+                    },
+                }
+            }
+            None => Op::GetField { dst, obj, index },
         };
         self.emit(op, span);
     }
@@ -2024,12 +2165,7 @@ impl FnCompiler<'_> {
         if let Some(base) = base {
             let obj = self.expr_any(base);
             for (i, _) in given.iter().enumerate().filter(|(_, g)| !**g) {
-                let op = Op::GetField {
-                    dst: start + i as Reg,
-                    obj,
-                    index: i as u16,
-                };
-                self.emit(op, base.span);
+                self.get_field(start + i as Reg, obj, Some(name), i as u16, base.span);
             }
         }
         self.new_data(dst, layout, start, names.len(), span);
@@ -2152,12 +2288,12 @@ impl FnCompiler<'_> {
                 );
                 fails.push(self.emit(Op::JumpIfFalse { cond: t, target: 0 }, p.span));
                 for (i, sub) in fields.iter().enumerate() {
-                    self.sub_pattern(sub, value, i, fails);
+                    self.sub_pattern(sub, value, None, i, fails);
                 }
             }
             PatternKind::Tuple(items) => {
                 for (i, sub) in items.iter().enumerate() {
-                    self.sub_pattern(sub, value, i, fails);
+                    self.sub_pattern(sub, value, None, i, fails);
                 }
             }
             PatternKind::Struct { name, fields, .. } => {
@@ -2167,7 +2303,7 @@ impl FnCompiler<'_> {
                         .iter()
                         .position(|n| n == field)
                         .expect("the type checker checks fields");
-                    self.sub_pattern(sub, value, i, fails);
+                    self.sub_pattern(sub, value, Some(name), i, fails);
                 }
             }
         }
@@ -2219,12 +2355,14 @@ impl FnCompiler<'_> {
     }
 
     /// Match field `index` of the value in `obj` against `p`.
-    fn sub_pattern(&mut self, p: &Pattern, obj: Reg, index: usize, fails: &mut Vec<usize>) {
-        let get = |dst| Op::GetField {
-            dst,
-            obj,
-            index: index as u16,
-        };
+    fn sub_pattern(
+        &mut self,
+        p: &Pattern,
+        obj: Reg,
+        owner: Option<&Id>,
+        index: usize,
+        fails: &mut Vec<usize>,
+    ) {
         match &p.kind {
             PatternKind::Wildcard => {}
             PatternKind::Error(_) => {
@@ -2233,12 +2371,12 @@ impl FnCompiler<'_> {
             // Read a bound field straight into its variable's register.
             PatternKind::Binding(var) => {
                 let reg = self.alloc();
-                self.emit(get(reg), p.span);
+                self.get_field(reg, obj, owner, index as u16, p.span);
                 self.bind(var, reg);
             }
             _ => {
                 let reg = self.alloc();
-                self.emit(get(reg), p.span);
+                self.get_field(reg, obj, owner, index as u16, p.span);
                 self.pattern(p, reg, fails);
             }
         }

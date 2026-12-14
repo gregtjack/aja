@@ -1000,6 +1000,97 @@ fn scalar_structs_live_in_registers_and_lists_without_heap_handles() {
 }
 
 #[test]
+fn narrow_and_nested_structs_are_packed_into_registers() {
+    let (vm, result) = run_vm(
+        "struct Color { r: u8, g: u8, b: u8, a: u8 }
+         struct Tile { id: u32, solid: bool, tint: Color, depth: i16, light: i8, big: u64 }
+         struct Pair { lo: Color, hi: Color, at: float }
+         struct Wide { a: int, b: int, c: int, flag: bool }
+         struct Box<T> { item: T }
+         fn tile(depth: i16) -> Tile {
+             let tint = Color { r: 255, g: 0, b: 128, a: 7 };
+             Tile { id: 4294967295, solid: true, tint, depth, light: -1, big: 18446744073709551615 }
+         }
+         fn main() -> List<Tile> {
+             let t = tile(-32768);
+             assert(t.tint.r == 255 && t.tint.b == 128 && t.tint.a == 7);
+             assert(t.id == 4294967295 && t.depth == -32768 && t.light == -1);
+             assert(t.big == 18446744073709551615 && t.solid);
+             let u = Tile { depth: 12, solid: false, ..t };
+             assert(u.tint == t.tint && u.depth == 12 && u != t && u < t);
+             let found = match u {
+                 Tile { tint: Color { a, g, .. }, solid: false, depth, .. } => a == 7 && g == 0 && depth == 12,
+                 _ => false,
+             };
+             assert(found);
+             let pair = Pair { lo: t.tint, hi: Color { a: 1, ..t.tint }, at: -0.0 };
+             assert(pair.hi.a == 1 && pair.hi.r == 255 && pair.lo == t.tint);
+             assert(pair == Pair { at: 0.0, ..pair });
+             assert(Box { item: t.tint }.item.b == 128);
+             assert(Wide { a: 1, b: 2, c: 3, flag: true }.flag);
+             [t, u]
+         }",
+    );
+    let Value::List(list) = result.unwrap() else {
+        panic!()
+    };
+    for tile in vm.heap.list(list).iter() {
+        assert!(tile.handle().is_none());
+    }
+    assert_eq!(
+        vm.heap.display(vm.heap.list(list).get(0).unwrap()),
+        "Tile { id: 4294967295, solid: true, tint: Color { r: 255, g: 0, b: 128, a: 7 }, \
+         depth: -32768, light: -1, big: 18446744073709551615 }"
+    );
+    assert!(matches!(
+        run("struct Wide { a: int, b: int, c: int, flag: bool }
+             fn main() -> Wide { Wide { a: 1, b: 2, c: 3, flag: true } }")
+        .unwrap(),
+        Value::Data(_)
+    ));
+}
+
+#[test]
+fn packed_fields_are_read_where_the_compiler_put_them() {
+    let src = "struct Color { r: u8, g: u8, b: u8, a: u8 }
+               struct Spot { at: float, tint: Color }
+               fn green(s: Spot) -> u8 { s.tint.g }
+               fn tint(s: Spot) -> Color { match s { Spot { tint, .. } => tint } }
+               fn main() {}";
+    let ast = Parser::new(tokenize(src).unwrap().into_iter())
+        .parse()
+        .unwrap();
+    let types = check::check_program(&ast).unwrap();
+    let program = Compiler::new().program(&ast, &types).unwrap();
+    let code = |name: &str| {
+        let (_, proto) = program
+            .functions
+            .iter()
+            .find(|(_, p)| p.name.as_deref() == Some(name))
+            .unwrap();
+        proto.code.clone()
+    };
+    let green = code("green");
+    assert!(green
+        .iter()
+        .any(|op| matches!(op, Op::GetInner { offset: 64, .. })));
+    assert!(green.iter().any(|op| matches!(
+        op,
+        Op::GetLeaf {
+            offset: 8,
+            leaf: bytecode::Leaf::Int {
+                bits: 8,
+                signed: false
+            },
+            ..
+        }
+    )));
+    assert!(!code("tint")
+        .iter()
+        .any(|op| matches!(op, Op::GetField { .. })));
+}
+
+#[test]
 fn struct_and_enum_values_are_collected() {
     // Nothing a program builds outlives it; only the top-level functions
     // stay, as in a program that builds nothing.

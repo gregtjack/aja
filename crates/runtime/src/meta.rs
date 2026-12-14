@@ -10,7 +10,7 @@
 
 use crate::{
     ast::{Location, Source, Span},
-    bytecode::Capture,
+    bytecode::{Capture, Leaf},
 };
 
 #[derive(Debug, Default, PartialEq)]
@@ -52,6 +52,18 @@ pub struct LayoutMeta {
     pub name: String,
     pub tag: u32,
     pub fields: Option<Vec<String>>,
+    /// For a packed struct, what each field holds; the runtime places
+    /// them as the compiler did (see [`crate::bytecode::Packing`]).
+    pub packing: Option<Vec<FieldMeta>>,
+}
+
+/// What a field of a packed struct holds.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FieldMeta {
+    Leaf(Leaf),
+    /// A packed struct, by its layout's number, which is lower than the
+    /// number of the layout it is a field of.
+    Struct(u32),
 }
 
 #[derive(Debug, PartialEq)]
@@ -102,6 +114,21 @@ impl Meta {
             w.str(&l.name);
             w.u32(l.tag);
             w.option(&l.fields, |w, fields| w.list(fields, |w, f| w.str(f)));
+            w.option(&l.packing, |w, kinds| {
+                w.list(kinds, |w, k| match *k {
+                    FieldMeta::Leaf(Leaf::Int { bits, signed }) => {
+                        w.u32(0);
+                        w.u32(bits as u32 | (signed as u32) << 8);
+                    }
+                    FieldMeta::Leaf(Leaf::UInt) => w.u32(1),
+                    FieldMeta::Leaf(Leaf::Float) => w.u32(2),
+                    FieldMeta::Leaf(Leaf::Bool) => w.u32(3),
+                    FieldMeta::Struct(n) => {
+                        w.u32(4);
+                        w.u32(n);
+                    }
+                })
+            });
         });
         w.list(&self.functions, |w, f| {
             w.option(&f.name, |w, n| w.str(n));
@@ -163,6 +190,21 @@ impl Meta {
                 name: r.str(),
                 tag: r.u32(),
                 fields: r.option(|r| r.list(|r| r.str())),
+                packing: r.option(|r| {
+                    r.list(|r| match r.u32() {
+                        0 => {
+                            let n = r.u32();
+                            FieldMeta::Leaf(Leaf::Int {
+                                bits: n as u8,
+                                signed: n >> 8 != 0,
+                            })
+                        }
+                        1 => FieldMeta::Leaf(Leaf::UInt),
+                        2 => FieldMeta::Leaf(Leaf::Float),
+                        3 => FieldMeta::Leaf(Leaf::Bool),
+                        _ => FieldMeta::Struct(r.u32()),
+                    })
+                }),
             }),
             functions: r.list(|r| FnMeta {
                 name: r.option(|r| r.str()),
@@ -320,11 +362,29 @@ mod tests {
                     name: "Point".into(),
                     tag: 0,
                     fields: Some(vec!["x".into(), "y".into()]),
+                    packing: Some(vec![
+                        FieldMeta::Leaf(Leaf::Int {
+                            bits: 8,
+                            signed: true,
+                        }),
+                        FieldMeta::Leaf(Leaf::Float),
+                    ]),
+                },
+                LayoutMeta {
+                    name: "Line".into(),
+                    tag: 0,
+                    fields: Some(vec!["a".into(), "b".into(), "on".into()]),
+                    packing: Some(vec![
+                        FieldMeta::Struct(0),
+                        FieldMeta::Leaf(Leaf::UInt),
+                        FieldMeta::Leaf(Leaf::Bool),
+                    ]),
                 },
                 LayoutMeta {
                     name: "Option::None".into(),
                     tag: 1,
                     fields: None,
+                    packing: None,
                 },
             ],
             functions: vec![FnMeta {

@@ -36,14 +36,14 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use super::{
     foreign::{Direct, Input, Kind},
     layout::*,
-    meta::{FnMeta, LayoutMeta, Meta},
+    meta::{FieldMeta, FnMeta, LayoutMeta, Meta, ResultPart},
     rt,
 };
 use crate::{
     ast::Source,
     diagnostic::Files,
     vm::{
-        bytecode::{Layout, Op, Proto, Reg, UOp},
+        bytecode::{FieldKind, Layout, Leaf, Op, Proto, Reg, UOp},
         Compiled,
     },
 };
@@ -143,6 +143,17 @@ pub fn compile(program: &Compiled, files: &Files) -> Result<Vec<u8>, String> {
     globals = globals.max(program.foreign.iter().map(|b| b.slot + 1).max());
     globals = globals.max(functions.iter().filter_map(|f| f.slot).map(|s| s + 1).max());
 
+    // C functions' struct results are made with the program's layouts.
+    for (_, result) in &meta.foreign {
+        for part in result {
+            if let ResultPart::Struct { name, .. } = part {
+                if let Some(layout) = program.structs.iter().find(|l| l.name == *name) {
+                    cx.layout(Layout::pin(layout));
+                }
+            }
+        }
+    }
+
     let mut context = cx.module.make_context();
     let mut builder_context = FunctionBuilderContext::new();
     for (index, f) in functions.iter().enumerate() {
@@ -183,6 +194,17 @@ pub fn compile(program: &Compiled, files: &Files) -> Result<Vec<u8>, String> {
                 .fields
                 .as_ref()
                 .map(|fields| fields.iter().map(|f| f.to_string()).collect()),
+            packing: l.packing.as_ref().map(|p| {
+                p.fields
+                    .iter()
+                    .map(|f| match &f.kind {
+                        FieldKind::Leaf(leaf) => FieldMeta::Leaf(*leaf),
+                        FieldKind::Struct(inner) => {
+                            FieldMeta::Struct(cx.layout_numbers[&Arc::as_ptr(inner)])
+                        }
+                    })
+                    .collect()
+            }),
         })
         .collect();
     meta.globals = globals.unwrap_or(0);
@@ -310,7 +332,7 @@ impl Runtime {
             at: import("aja_rt_at", &[p, I32, I32], &[])?,
             trace: import("aja_rt_trace", &[p, I32, I32, p], &[])?,
             call: import("aja_rt_call", &[p, p, I64, p, I64, p], &[p])?,
-            c_fields: import("aja_rt_c_fields", &[p, p], &[p])?,
+            c_fields: import("aja_rt_c_fields", &[p, p, p], &[])?,
             c_string: import("aja_rt_c_string", &[p, p], &[p])?,
             c_result: import("aja_rt_c_result", &[p, p, p, p], &[I64])?,
             new_cell: import("aja_rt_new_cell", &[p, p, p, p], &[])?,
@@ -355,11 +377,23 @@ struct ModuleCx {
 }
 
 impl ModuleCx {
+    /// The number of `layout`, which is also the inline id the runtime
+    /// gives it. A packed struct's struct fields are numbered first.
     fn layout(&mut self, layout: &'static Layout) -> u32 {
-        *self.layout_numbers.entry(layout).or_insert_with(|| {
-            self.layouts.push(layout);
-            self.layouts.len() as u32 - 1
-        })
+        if let Some(&n) = self.layout_numbers.get(&(layout as *const Layout)) {
+            return n;
+        }
+        if let Some(packing) = &layout.packing {
+            for field in &packing.fields {
+                if let FieldKind::Struct(inner) = &field.kind {
+                    self.layout(inner);
+                }
+            }
+        }
+        self.layouts.push(layout);
+        let n = self.layouts.len() as u32 - 1;
+        self.layout_numbers.insert(layout, n);
+        n
     }
 
     /// Define the metadata, the table of the functions' addresses, the
@@ -558,6 +592,9 @@ struct FnCx<'a, 'b> {
     known: HashMap<Reg, u32>,
     /// All direct struct returns in this function share one scratch area.
     c_output: Option<StackSlot>,
+    /// Where direct C calls have the runtime copy their struct arguments'
+    /// fields: each struct, nested ones included, gets its own place.
+    c_fields: Option<StackSlot>,
     /// The block that returns because the task was cancelled, if any
     /// instruction needs it.
     stopped: Option<Block>,
@@ -636,6 +673,7 @@ impl<'a, 'b> FnCx<'a, 'b> {
             sites: Vec::new(),
             known: HashMap::new(),
             c_output: None,
+            c_fields: None,
             stopped: None,
         };
         fc.body()?;
@@ -860,6 +898,153 @@ impl<'a, 'b> FnCx<'a, 'b> {
         self.set_tag(dst, word);
     }
 
+    // ---- Packed structs -------------------------------------------------------
+
+    /// The three words of the packed struct in register `r`.
+    fn packed_words(&mut self, r: Reg) -> [Value; 3] {
+        std::array::from_fn(|i| {
+            self.b.ins().load(
+                I64,
+                mem(),
+                self.base,
+                Self::at(r) + INLINE_WORDS_OFFSET + 8 * i as i32,
+            )
+        })
+    }
+
+    /// Write a packed struct of `layout` with `words` to `dst`.
+    fn set_packed(&mut self, dst: Reg, layout: &'static Layout, words: [Value; 3]) {
+        let number = self.cx.layout(layout);
+        let header = aja_runtime::value::packed_header(number);
+        let header = self.b.ins().iconst(I64, header as i64);
+        self.set_tag(dst, header);
+        for (i, w) in words.into_iter().enumerate() {
+            self.b.ins().store(
+                mem(),
+                w,
+                self.base,
+                Self::at(dst) + INLINE_WORDS_OFFSET + 8 * i as i32,
+            );
+        }
+    }
+
+    /// Make a value of `layout`, a packed struct, from the registers from
+    /// `start` on, with no call: each field's bits are or-ed into place.
+    fn new_packed(&mut self, dst: Reg, layout: &'static Layout, start: Reg) {
+        let packing = layout.packing.as_ref().unwrap();
+        let mut words: [Option<Value>; 3] = [None; 3];
+        let mut or_into = |b: &mut FunctionBuilder, i: usize, v: Value| {
+            words[i] = Some(match words[i] {
+                Some(w) => b.ins().bor(w, v),
+                None => v,
+            });
+        };
+        for (i, field) in packing.fields.iter().enumerate() {
+            let src = start + i as Reg;
+            let (word, shift) = (field.offset as usize / 64, field.offset as i64 % 64);
+            match &field.kind {
+                FieldKind::Leaf(leaf) => {
+                    let bits = match leaf {
+                        Leaf::Bool => {
+                            let b = self.bool(src);
+                            self.b.ins().uextend(I64, b)
+                        }
+                        _ => self.int(src),
+                    };
+                    let bits = match leaf {
+                        Leaf::Int { bits: w, .. } if *w < 64 => {
+                            self.b.ins().band_imm_s(bits, (1i64 << w) - 1)
+                        }
+                        _ => bits,
+                    };
+                    let bits = match shift {
+                        0 => bits,
+                        _ => self.b.ins().ishl_imm_s(bits, shift),
+                    };
+                    or_into(&mut self.b, word, bits);
+                }
+                FieldKind::Struct(_) => {
+                    let inner = self.packed_words(src);
+                    for (j, w) in inner.into_iter().enumerate() {
+                        if j + word < 3 {
+                            let lo = match shift {
+                                0 => w,
+                                _ => self.b.ins().ishl_imm_s(w, shift),
+                            };
+                            or_into(&mut self.b, j + word, lo);
+                        }
+                        if shift != 0 && j + word + 1 < 3 {
+                            let hi = self.b.ins().ushr_imm_s(w, 64 - shift);
+                            or_into(&mut self.b, j + word + 1, hi);
+                        }
+                    }
+                }
+            }
+        }
+        let words = words.map(|w| w.unwrap_or_else(|| self.b.ins().iconst(I64, 0)));
+        self.set_packed(dst, layout, words);
+    }
+
+    /// Read the leaf at bit `offset` of the packed struct in `obj`.
+    fn get_leaf(&mut self, dst: Reg, obj: Reg, offset: u16, leaf: Leaf) {
+        let word = self.b.ins().load(
+            I64,
+            mem(),
+            self.base,
+            Self::at(obj) + INLINE_WORDS_OFFSET + 8 * (offset as i32 / 64),
+        );
+        let raw = match offset % 64 {
+            0 => word,
+            shift => self.b.ins().ushr_imm_s(word, shift as i64),
+        };
+        match leaf {
+            Leaf::Int { bits: 64, .. } => self.set_int(dst, raw),
+            Leaf::Int { bits, signed } => {
+                let v = self.wrapped(raw, bits, signed);
+                self.set_int(dst, v);
+            }
+            Leaf::UInt => self.set_uint(dst, raw),
+            Leaf::Float => {
+                let tag = self.b.ins().iconst(I64, TAG_FLOAT);
+                self.set_tag(dst, tag);
+                self.b
+                    .ins()
+                    .store(mem(), raw, self.base, Self::at(dst) + NUM_OFFSET);
+            }
+            Leaf::Bool => {
+                let v = self.b.ins().band_imm_s(raw, 1);
+                self.set_bool(dst, v);
+            }
+        }
+    }
+
+    /// Read the struct of `layout` at bit `offset` of the packed struct in
+    /// `obj`: its bits, moved down to bit 0.
+    fn get_inner(&mut self, dst: Reg, obj: Reg, offset: u16, layout: &'static Layout) {
+        let bits = layout.packing.as_ref().unwrap().bits as i32;
+        let outer = self.packed_words(obj);
+        let (skip, shift) = (offset as usize / 64, offset as i64 % 64);
+        let words = std::array::from_fn(|i| {
+            let keep = (bits - 64 * i as i32).clamp(0, 64);
+            if keep == 0 || i + skip >= 3 {
+                return self.b.ins().iconst(I64, 0);
+            }
+            let mut w = match shift {
+                0 => outer[i + skip],
+                _ => self.b.ins().ushr_imm_s(outer[i + skip], shift),
+            };
+            if shift != 0 && i + skip + 1 < 3 {
+                let hi = self.b.ins().ishl_imm_s(outer[i + skip + 1], 64 - shift);
+                w = self.b.ins().bor(w, hi);
+            }
+            if keep < 64 {
+                w = self.b.ins().band_imm_s(w, (1i64 << keep) - 1);
+            }
+            w
+        });
+        self.set_packed(dst, layout, words);
+    }
+
     // ---- Leaving on an error ------------------------------------------------
 
     /// A block that reports `exit` for instruction `ip` and returns.
@@ -1046,6 +1231,23 @@ impl<'a, 'b> FnCx<'a, 'b> {
                 self.b.ins().call(r.closure, &[rt, d, base, f, top]);
             }
 
+            Op::NewData {
+                dst, layout, start, ..
+            } if self.proto.layouts[layout as usize].packing.is_some() => {
+                self.new_packed(dst, self.proto.layouts[layout as usize], start);
+            }
+            Op::GetLeaf {
+                dst,
+                obj,
+                offset,
+                leaf,
+            } => self.get_leaf(dst, obj, offset as u16, leaf),
+            Op::GetInner {
+                dst,
+                obj,
+                offset,
+                layout,
+            } => self.get_inner(dst, obj, offset as u16, self.proto.layouts[layout as usize]),
             Op::NewData {
                 dst,
                 layout,
@@ -1413,17 +1615,43 @@ impl<'a, 'b> FnCx<'a, 'b> {
         self.b.inst_results(call)[0]
     }
 
-    /// Read each scalar leaf into SSA before requesting another field array:
-    /// inline leaves share scratch space. No GC occurs before the C call.
-    fn c_args(&mut self, ip: u32, base: Value, inputs: &[Input], args: &mut Vec<Value>) {
+    /// How many registers' worth of fields the struct arguments `inputs`
+    /// have, nested structs' included.
+    fn c_field_count(inputs: &[Input]) -> usize {
+        inputs
+            .iter()
+            .filter(|i| i.kind == Kind::Struct)
+            .map(|i| i.fields.len() + Self::c_field_count(&i.fields))
+            .sum()
+    }
+
+    /// Read the arguments `inputs` from the registers at `base`. Each struct
+    /// argument's fields are copied to their own place in `scratch`, from
+    /// `*used` registers in on. No GC occurs before the C call.
+    fn c_args(
+        &mut self,
+        ip: u32,
+        base: Value,
+        inputs: &[Input],
+        scratch: Option<Value>,
+        used: &mut i32,
+        args: &mut Vec<Value>,
+    ) {
         for (i, input) in inputs.iter().enumerate() {
             let offset = i as i32 * VALUE_SIZE;
             let value = match input.kind {
                 Kind::Struct => {
                     let obj = self.b.ins().iadd_imm_s(base, offset as i64);
-                    let call = self.b.ins().call(self.runtime.c_fields, &[self.rt, obj]);
-                    let fields = self.b.inst_results(call)[0];
-                    self.c_args(ip, fields, &input.fields, args);
+                    let scratch = scratch.expect("room for struct fields");
+                    let fields = self
+                        .b
+                        .ins()
+                        .iadd_imm_s(scratch, (*used * VALUE_SIZE) as i64);
+                    *used += input.fields.len() as i32;
+                    self.b
+                        .ins()
+                        .call(self.runtime.c_fields, &[self.rt, obj, fields]);
+                    self.c_args(ip, fields, &input.fields, Some(scratch), used, args);
                     continue;
                 }
                 Kind::Str => {
@@ -1475,7 +1703,22 @@ impl<'a, 'b> FnCx<'a, 'b> {
             args.push(self.b.ins().stack_addr(ptr, slot, 0));
         }
         let window = self.addr(callee + 1);
-        self.c_args(ip, window, &plan.args, &mut args);
+        let count = Self::c_field_count(&plan.args) as u32;
+        let scratch = (count > 0).then(|| {
+            let size = count * VALUE_SIZE as u32;
+            let slot = *self.c_fields.get_or_insert_with(|| {
+                self.b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    size,
+                    3,
+                ))
+            });
+            let data = &mut self.b.func.sized_stack_slots[slot];
+            data.size = data.size.max(size);
+            let ptr = self.ptr();
+            self.b.ins().stack_addr(ptr, slot, 0)
+        });
+        self.c_args(ip, window, &plan.args, scratch, &mut 0, &mut args);
         let call = self.b.ins().call(f, &args);
         match plan.result {
             Kind::Void => {
@@ -1657,6 +1900,8 @@ fn written(op: Op) -> Option<Reg> {
         | Op::Closure { dst, .. }
         | Op::NewData { dst, .. }
         | Op::GetField { dst, .. }
+        | Op::GetLeaf { dst, .. }
+        | Op::GetInner { dst, .. }
         | Op::NewList { dst, .. }
         | Op::Index { dst, .. }
         | Op::TestTag { dst, .. }

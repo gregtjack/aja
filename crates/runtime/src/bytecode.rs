@@ -12,7 +12,13 @@
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{
+        atomic::{
+            AtomicPtr,
+            Ordering::{Acquire, Release},
+        },
+        Arc, Mutex, OnceLock,
+    },
 };
 
 use crate::ast::{Id, Span};
@@ -140,6 +146,22 @@ pub enum Op {
         dst: Reg,
         obj: Reg,
         index: u16,
+    },
+    /// Read the leaf field whose first bit is `offset` of the packed struct
+    /// in `obj` (see [`Packing`]).
+    GetLeaf {
+        dst: Reg,
+        obj: Reg,
+        offset: u8,
+        leaf: Leaf,
+    },
+    /// Read the struct field whose first bit is `offset` of the packed
+    /// struct in `obj`: a packed struct described by `layouts[layout]`.
+    GetInner {
+        dst: Reg,
+        obj: Reg,
+        offset: u8,
+        layout: u32,
     },
     /// Make a list of the `count` values in the registers from `start` on.
     NewList {
@@ -423,27 +445,159 @@ pub struct Layout {
     pub tag: u32,
     /// A struct's field names; `None` for a variant, whose values are positional.
     pub fields: Option<Vec<Id>>,
+    /// Where each field is in a register, for a struct whose field types are
+    /// all known when it is compiled and fit together (see [`Packing`]).
+    /// Every value of such a struct is packed, so code that knows the
+    /// struct reads its fields without looking at the value.
+    pub packing: Option<Packing>,
     /// Only needed by inline values, which have room for an index but not
     /// a pointer. The index is local to this process, never serialized.
     pub inline_id: OnceLock<u32>,
 }
 
-// Layouts already live for the process lifetime. Register each once; field
-// access and comparisons never need the registry, only printing does.
-static INLINE_LAYOUTS: Mutex<Vec<&'static Layout>> = Mutex::new(Vec::new());
+/// The bits an inline value has for its fields: three words.
+pub const INLINE_BITS: u16 = 192;
+
+/// A field that a packed struct keeps in its register's bits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leaf {
+    /// An int of a type `bits` wide, as a `Value::Int`.
+    Int {
+        bits: u8,
+        signed: bool,
+    },
+    /// A `u64`.
+    UInt,
+    Float,
+    Bool,
+}
+
+impl Leaf {
+    /// How many bits it takes.
+    pub fn width(self) -> u16 {
+        match self {
+            Leaf::Int { bits, .. } => bits as u16,
+            Leaf::UInt | Leaf::Float => 64,
+            Leaf::Bool => 1,
+        }
+    }
+}
+
+/// What a field of a packed struct holds.
+#[derive(Debug, Clone)]
+pub enum FieldKind {
+    Leaf(Leaf),
+    /// A packed struct, whose bits are kept together, as they are in a
+    /// value of its own.
+    Struct(Arc<Layout>),
+}
+
+/// Where a field of a packed struct is: its first bit.
+#[derive(Debug, Clone)]
+pub struct PackedField {
+    pub offset: u16,
+    pub kind: FieldKind,
+}
+
+/// How a struct's fields share the bits of one register. Narrow ints and
+/// bools take only the bits their types need, and a struct field takes its
+/// own packing's bits, so a `Color` of four `u8`s takes 32 bits and a
+/// struct of two of them still fits.
+///
+/// Each field starts at a multiple of its alignment (its width, or the
+/// widest leaf of a struct field), so no leaf crosses a word. Fields are
+/// placed widest alignment first; bits no field uses are always zero.
+#[derive(Debug, Clone)]
+pub struct Packing {
+    /// In declaration order.
+    pub fields: Vec<PackedField>,
+    /// The bits from the first to the end of the last field.
+    pub bits: u16,
+    /// The widest leaf's width.
+    pub align: u16,
+}
+
+impl Packing {
+    /// The packing of a struct whose fields are `kinds`, or `None` if they
+    /// don't fit in [`INLINE_BITS`] or one is a struct that isn't packed.
+    pub fn new(kinds: Vec<FieldKind>) -> Option<Packing> {
+        if kinds.is_empty() {
+            return None;
+        }
+        let dims = kinds
+            .iter()
+            .map(|k| match k {
+                FieldKind::Leaf(leaf) => Some((leaf.width(), leaf.width())),
+                FieldKind::Struct(layout) => {
+                    let p = layout.packing.as_ref()?;
+                    Some((p.bits, p.align))
+                }
+            })
+            .collect::<Option<Vec<(u16, u16)>>>()?;
+        let mut order: Vec<usize> = (0..kinds.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(dims[i].1));
+        let mut offsets = vec![0; kinds.len()];
+        let mut end = 0u16;
+        for i in order {
+            let (size, align) = dims[i];
+            let at = end.next_multiple_of(align);
+            offsets[i] = at;
+            end = at + size;
+            if end > INLINE_BITS {
+                return None;
+            }
+        }
+        let align = dims.iter().map(|d| d.1).max().unwrap_or(1);
+        let fields = kinds
+            .into_iter()
+            .zip(offsets)
+            .map(|(kind, offset)| PackedField { offset, kind })
+            .collect();
+        Some(Packing {
+            fields,
+            bits: end,
+            align,
+        })
+    }
+}
+
+// Layouts already live for the process lifetime. Each is registered once,
+// under the registry's lock; reading one back takes two atomic loads, so
+// workers that print or compare values never contend.
+const CHUNK: usize = 1024;
+type Chunk = [AtomicPtr<Layout>; CHUNK];
+static INLINE_CHUNKS: [AtomicPtr<Chunk>; 4096] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; 4096];
+static INLINE_COUNT: Mutex<u32> = Mutex::new(0);
 
 impl Layout {
-    pub(crate) fn inline_id(&'static self) -> u32 {
+    pub fn inline_id(&'static self) -> u32 {
         *self.inline_id.get_or_init(|| {
-            let mut layouts = INLINE_LAYOUTS.lock().unwrap();
-            let id = u32::try_from(layouts.len()).expect("too many inline layouts");
-            layouts.push(self);
+            let mut count = INLINE_COUNT.lock().unwrap();
+            let id = *count;
+            let (chunk, slot) = (id as usize / CHUNK, id as usize % CHUNK);
+            assert!(chunk < INLINE_CHUNKS.len(), "too many inline layouts");
+            let mut ptr = INLINE_CHUNKS[chunk].load(Acquire);
+            if ptr.is_null() {
+                let fresh: Box<Chunk> =
+                    Box::new([const { AtomicPtr::new(std::ptr::null_mut()) }; CHUNK]);
+                ptr = Box::into_raw(fresh);
+                INLINE_CHUNKS[chunk].store(ptr, Release);
+            }
+            // SAFETY: chunks are never freed.
+            let slots: &Chunk = unsafe { &*ptr };
+            slots[slot].store(self as *const Layout as *mut Layout, Release);
+            *count += 1;
             id
         })
     }
 
     pub(crate) fn from_inline_id(id: u32) -> &'static Layout {
-        INLINE_LAYOUTS.lock().unwrap()[id as usize]
+        let (chunk, slot) = (id as usize / CHUNK, id as usize % CHUNK);
+        let ptr = INLINE_CHUNKS[chunk].load(Acquire);
+        // SAFETY: an id is only handed out after its slot is stored, and
+        // values carrying it are published to other threads after that.
+        unsafe { &*(*ptr)[slot].load(Acquire) }
     }
 
     /// The layout `layout`, kept for as long as the program runs, for the

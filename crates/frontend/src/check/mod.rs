@@ -282,7 +282,7 @@ pub enum TryOn {
 pub struct Types {
     operands: HashMap<SpanKey, OperandType>,
     ints: HashMap<SpanKey, IntKind>,
-    fields: HashMap<SpanKey, u16>,
+    fields: HashMap<SpanKey, (u16, Option<Id>)>,
     tries: HashMap<SpanKey, TryOn>,
     functions: HashMap<SpanKey, Id>,
     for_iters: HashMap<SpanKey, Id>,
@@ -316,10 +316,16 @@ impl Types {
     /// The index, in declaration order, of the field that the field access
     /// `e` reads.
     pub fn field(&self, e: &Expr) -> u16 {
-        *self
-            .fields
+        self.fields
             .get(&key(e.span))
             .expect("the type checker records the field of every field access")
+            .0
+    }
+
+    /// The struct whose field the field access `e` reads; `None` for a
+    /// tuple's.
+    pub fn field_struct(&self, e: &Expr) -> Option<&Id> {
+        self.fields.get(&key(e.span))?.1.as_ref()
     }
 
     /// Whether the `?` expression `e` is applied to an `Option` or a `Result`.
@@ -492,7 +498,7 @@ pub struct Checker {
     /// checking is done.
     int_literals: Vec<(Span, i128, Ty)>,
     /// The field index of each field access.
-    fields: HashMap<SpanKey, u16>,
+    fields: HashMap<SpanKey, (u16, Option<Id>)>,
     /// What each `?` is applied to.
     tries: HashMap<SpanKey, TryOn>,
     /// The function each method call or associated function refers to.

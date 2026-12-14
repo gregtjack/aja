@@ -38,7 +38,12 @@ impl Plan {
         unpack(heap, &mut self.steps.iter(), &mut words.iter())
     }
 
-    pub(crate) fn load(parts: Vec<ResultPart>) -> Option<&'static Self> {
+    /// A struct result is made with the program's layout for it, among
+    /// `layouts`, so that it is packed as the program expects.
+    pub(crate) fn load(
+        parts: Vec<ResultPart>,
+        layouts: &[&'static Layout],
+    ) -> Option<&'static Self> {
         if parts.is_empty() {
             return None;
         }
@@ -50,12 +55,21 @@ impl Plan {
                     words += 1;
                     Step::Scalar(tag)
                 }
-                ResultPart::Struct { name, fields } => Step::Struct(Box::leak(Box::new(Layout {
-                    name,
-                    tag: 0,
-                    fields: Some(fields.into_iter().map(Into::into).collect()),
-                    inline_id: Default::default(),
-                }))),
+                ResultPart::Struct { name, fields } => {
+                    let fields: Vec<_> = fields.into_iter().map(Into::into).collect();
+                    let known = layouts
+                        .iter()
+                        .find(|l| l.name == name && l.fields.as_ref() == Some(&fields));
+                    Step::Struct(known.copied().unwrap_or_else(|| {
+                        Box::leak(Box::new(Layout {
+                            name,
+                            tag: 0,
+                            fields: Some(fields),
+                            packing: None,
+                            inline_id: Default::default(),
+                        }))
+                    }))
+                }
             })
             .collect();
         Some(Box::leak(Box::new(Self { steps, words })))
@@ -98,7 +112,8 @@ fn pack(heap: &Heap, args: &[Value], words: &mut SmallVec<[Word; 16]>) -> Result
             Value::Inline(shape, bits) => {
                 // The bridge uses the same 64-bit payloads, including
                 // zero-extended booleans and the original float bits.
-                words.extend(bits[..shape.fields(bits).len()].iter().map(|&u| Word { u }));
+                let fields: SmallVec<[Value; 8]> = shape.fields(bits).collect();
+                pack(heap, &fields, words)?;
                 continue;
             }
             Value::Data(gc) => {
