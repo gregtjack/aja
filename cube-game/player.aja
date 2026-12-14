@@ -1,7 +1,9 @@
 import std::math::{sin, cos};
 import std::raylib;
 import std::raylib::{Vector3, vec3};
-import world::{Cell, cell, Grid, AIR};
+import blocks;
+import blocks::{AIR};
+import world::{Cell, cell, Grid};
 
 // A position or direction in the world, in double precision: far from the
 // spawn point an f32 would round positions to visible steps. Only offsets
@@ -37,13 +39,15 @@ fn upper(eye: Point) -> Cell {
     cell(voxel(eye.x + 0.28), voxel(eye.y + 0.18), voxel(eye.z + 0.28))
 }
 
+// Whether a player whose eye is here overlaps no solid block.
 fn clear(grid: Grid, eye: Point) -> bool {
+    let solids = blocks::solids();
     let a = lower(eye);
     let b = upper(eye);
     for x in a.x..(b.x + 1) {
         for z in a.z..(b.z + 1) {
             for y in a.y..(b.y + 1) {
-                if grid.block(cell(x, y, z)) != AIR { return false; }
+                if blocks::solid(solids, grid.block(cell(x, y, z))) { return false; }
             }
         }
     }

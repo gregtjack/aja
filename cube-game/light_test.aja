@@ -1,0 +1,184 @@
+import blocks;
+import light;
+import world;
+import world::{cell, Cell, Key, Grid, SIDE, HEIGHT};
+
+// The surface chunk at the origin and its neighbors in both layers, with no
+// blocks at all: zeroed packed columns are all air.
+fn open() -> Grid {
+    var grid = Grid::new();
+    for layer in 0..world::LAYERS {
+        for dz in -1..2 {
+            for dx in -1..2 {
+                let key = Key { x: dx * SIDE, y: world::BOTTOM + layer * HEIGHT, z: dz * SIDE };
+                grid = grid.install(key, List::repeat(0, (SIDE + 2) * (SIDE + 2) * 2));
+            }
+        }
+    }
+    grid
+}
+
+fn origin() -> Key { Key { x: 0, y: 0, z: 0 } }
+
+fn lamps(grid: Grid, key: Key) -> Array<int> { flood(grid, key).lamp }
+
+fn sky(grid: Grid, key: Key) -> Array<int> { flood(grid, key).sky }
+
+fn flood(grid: Grid, key: Key) -> light::Light {
+    light::flood(key, light::sources(grid, key), grid.loaded)
+}
+
+fn wall(grid: Grid, x: int, from: int, to: int) -> Grid {
+    var g = grid;
+    for y in from..to {
+        for z in from..to { g = g.edit(cell(x, y, z), blocks::ROCK); }
+    }
+    g
+}
+
+test "a chunk with no lamp in reach has no light" {
+    let grid = open().edit(cell(40, 8, 8), blocks::LAMP);
+    assert(light::sources(grid, origin()).is_empty());
+    assert(light::level(lamps(grid, origin()), cell(8, 8, 8)) == 0);
+}
+
+test "light fades one level per step through open air" {
+    let grid = open().edit(cell(8, 8, 8), blocks::LAMP);
+    let levels = lamps(grid, origin());
+    assert(light::level(levels, cell(8, 8, 8)) == light::LEVEL);
+    assert(light::level(levels, cell(9, 8, 8)) == 14);
+    assert(light::level(levels, cell(11, 10, 8)) == 10);
+    assert(light::level(levels, cell(8, 2, 8)) == 9);
+    // Fourteen steps away is the last lit cell.
+    assert(light::level(levels, cell(16, 8, 2)) == 1);
+    assert(light::level(levels, cell(16, 8, 1)) == 0);
+}
+
+test "solid blocks stop light, so a sealed lamp lights nothing outside" {
+    var grid = open().edit(cell(8, 8, 8), blocks::LAMP);
+    for step in [cell(1, 0, 0), cell(-1, 0, 0), cell(0, 1, 0), cell(0, -1, 0), cell(0, 0, 1), cell(0, 0, -1)] {
+        grid = grid.edit(cell(8 + step.x, 8 + step.y, 8 + step.z), blocks::ROCK);
+    }
+    let levels = lamps(grid, origin());
+    assert(light::level(levels, cell(8, 8, 8)) == light::LEVEL);
+    assert(light::level(levels, cell(9, 8, 8)) == 0);
+    assert(light::level(levels, cell(10, 9, 8)) == 0);
+}
+
+test "light bends around a wall the long way" {
+    // An 8 × 8 wall at x 6, from 5 to 12 in y and z, between a lamp and a
+    // cell four steps away. The shortest way round goes four past an edge
+    // and four back: twelve steps.
+    let grid = wall(open().edit(cell(4, 8, 8), blocks::LAMP), 6, 5, 13);
+    let levels = lamps(grid, origin());
+    assert(light::level(levels, cell(8, 8, 8)) == 3);
+    assert(light::level(levels, cell(5, 8, 8)) == 14);
+}
+
+test "light crosses chunk seams, and both sides agree" {
+    let grid = open().edit(cell(14, 8, 8), blocks::LAMP);
+    let east = Key { x: SIDE, y: 0, z: 0 };
+    let home = lamps(grid, origin());
+    let there = lamps(grid, east);
+    assert(light::level(there, cell(0, 8, 8)) == 13);
+    for z in 0..SIDE {
+        for y in 0..HEIGHT {
+            assert(light::level(home, cell(SIDE, y, z)) == light::level(there, cell(0, y, z)));
+            assert(light::level(home, cell(SIDE - 1, y, z)) == light::level(there, cell(-1, y, z)));
+        }
+    }
+    // Downwards into the layer below, too.
+    let below = Key { x: 0, y: -HEIGHT, z: 0 };
+    let lower = lamps(grid, below);
+    assert(light::level(lower, cell(14, HEIGHT - 1, 8)) == 6);
+}
+
+test "every lamp counts once, even in a chunk corner, and removing it forgets it" {
+    let corner = cell(SIDE - 1, HEIGHT - 1, SIDE - 1);
+    var grid = Grid::new().edit(corner, blocks::LAMP);
+    let all = grid.lights(cell(-40, -40, -40), cell(40, 40, 40));
+    assert(all.len() == 1);
+    assert(all[0].at == corner);
+    assert(all[0].level == blocks::get(blocks::LAMP).glow);
+    assert(grid.lights(cell(0, 0, 0), cell(SIDE - 2, HEIGHT - 1, SIDE - 1)).is_empty());
+    grid = grid.edit(corner, blocks::AIR);
+    assert(grid.lights(cell(-40, -40, -40), cell(40, 40, 40)).is_empty());
+}
+
+test "edits near a lamp reach chunks a whole range away" {
+    let key = Key { x: SIDE, y: 0, z: 0 };
+    assert(!world::affected(key, cell(SIDE - 3, 4, 4)));
+    assert(world::near(key, cell(SIDE - 3, 4, 4), light::RANGE));
+    assert(!world::near(key, cell(SIDE - 2 - light::RANGE - 1, 4, 4), light::RANGE));
+}
+
+// Generated terrain for the chunks around the origin, in both layers.
+fn terrain() -> Grid {
+    var grid = Grid::new();
+    for layer in 0..world::LAYERS {
+        for dz in -1..2 {
+            for dx in -1..2 {
+                grid = grid.load(Key { x: dx * SIDE, y: world::BOTTOM + layer * HEIGHT, z: dz * SIDE });
+            }
+        }
+    }
+    grid
+}
+
+fn below() -> Key { Key { x: 0, y: -HEIGHT, z: 0 } }
+
+test "open sky lights every cell in full, and nothing under the ground" {
+    let levels = sky(open(), origin());
+    assert(light::level(levels, cell(3, 0, 12)) == light::LEVEL);
+    assert(light::level(levels, cell(16, 16, -1)) == light::LEVEL);
+    let deep = sky(terrain(), below());
+    for y in 0..HEIGHT { assert(light::level(deep, cell(8, y, 8)) == 0); }
+}
+
+test "sunlight falls down a shaft in full, then fades along a tunnel and across a seam" {
+    var grid = terrain();
+    for y in -10..world::TOP { grid = grid.edit(cell(8, y, 8), blocks::AIR); }
+    for x in 9..19 { grid = grid.edit(cell(x, -10, 8), blocks::AIR); }
+    let shaft = sky(grid, below());
+    assert(light::level(shaft, cell(8, 6, 8)) == light::LEVEL);
+    assert(light::level(shaft, cell(9, 6, 8)) == 14);
+    assert(light::level(shaft, cell(15, 6, 8)) == 8);
+    // The tunnel crosses into the next chunk east.
+    let east = sky(grid, Key { x: SIDE, y: -HEIGHT, z: 0 });
+    assert(light::level(east, cell(0, 6, 8)) == 7);
+    assert(light::level(east, cell(2, 6, 8)) == 5);
+    assert(light::level(east, cell(-1, 6, 8)) == light::level(shaft, cell(15, 6, 8)));
+    // The rock around the tunnel stays dark.
+    assert(light::level(shaft, cell(12, 4, 8)) == 0);
+}
+
+test "a sealed pocket underground is dark at any hour" {
+    let grid = terrain().edit(cell(8, -14, 2), blocks::AIR);
+    assert(light::level(sky(grid, below()), cell(8, 2, 2)) == 0);
+}
+
+test "sunlight reaches under an overhang from its edges" {
+    var grid = open();
+    for z in 6..11 {
+        for x in 6..11 { grid = grid.edit(cell(x, 12, z), blocks::ROCK); }
+    }
+    let levels = sky(grid, origin());
+    assert(light::level(levels, cell(8, 11, 8)) == 12);
+    assert(light::level(levels, cell(8, 0, 8)) == 12);
+    assert(light::level(levels, cell(6, 11, 6)) == 14);
+    assert(light::level(levels, cell(8, 13, 8)) == light::LEVEL);
+}
+
+test "a dimmer light reaches less far, and the brighter of two wins" {
+    // A lamp at level 15 and, five steps away, a light at level 6 made by
+    // hand, as a future dimmer block would give.
+    let grid = open();
+    let lamps = [world::Glow { at: cell(2, 8, 8), level: light::LEVEL }, world::Glow { at: cell(12, 8, 8), level: 6 }];
+    let levels = light::flood(origin(), lamps, grid.loaded).lamp;
+    assert(light::level(levels, cell(12, 8, 8)) == 6);
+    assert(light::level(levels, cell(13, 8, 8)) == 5);
+    // Nine steps from the bright lamp gives 6; one from the dim one, 5.
+    assert(light::level(levels, cell(11, 8, 8)) == 6);
+    assert(light::level(levels, cell(12, 8, 14)) == 0);
+    assert(light::level(levels, cell(2, 8, 14)) == 9);
+}

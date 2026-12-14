@@ -22,7 +22,7 @@ also works.
 | Left Shift | Descend in flight |
 | Hold Left Ctrl | Fly 3× faster, including ascent and descent |
 | Left / right mouse | Remove / place a block |
-| 1–7 or scroll wheel | Select grass, clay, rock, sand, wood, pine or gold foliage |
+| 1–8 or scroll wheel | Select grass, clay, rock, sand, wood, pine or gold foliage, or a lamp |
 | Esc | Pause: frees the cursor and opens a menu to resume, change settings or quit |
 
 Aim at a block within eight units. The outline marks the target; placing adds
@@ -73,7 +73,10 @@ from 18:00 to 06:00, ten minutes each. Sunrise and sunset blend over the
 game hour either side of 06:00 and 18:00, about 50 seconds each. The sky,
 the fog it fades into and the terrain and clouds all follow the clock. The
 sun crosses from east to west, the moon follows the opposite path, and the
-block outline turns pale at night so it stays visible. The clock stops while
+block outline turns pale at night so it stays visible. Nights are dark: the
+terrain gets only faint moonlight, so nearby ground is hard to make out
+without a lamp, and underground is dark at any hour (see below), while the sky and clouds stay bright enough to show the
+skyline. The clock stops while
 the game is paused, and **Time** in Settings sets it. `sky.aja` holds the
 clock and colors. The sky's color depends on the height of the view direction,
 not the position on screen, so the horizon glow stays on the horizon when you
@@ -81,6 +84,37 @@ look up or down. A large cube around the camera draws the background, and the
 terrain's fog uses the same color function, so distant chunks fade into the
 sky directly behind them. Both shaders get their colors from
 uniforms each frame.
+
+## Light and lamps
+
+`light.aja` floods two kinds of light through the air, each from level 15
+down to 0. Both lose one level per step, so they reach 14 blocks. They spread
+around corners and through doorways and stop at solid blocks.
+
+- **Sky light** is full in every cell open to the sky straight above, so it
+  falls down a shaft undimmed. From there it fades sideways and downwards,
+  under overhangs and tree crowns and a few blocks into a tunnel. Deep
+  underground, or in a sealed room, it is dark by day as well as by night.
+  The time of day sets its color and strength.
+- **Lamp light** comes from slot 8. A lamp glows and lights its surroundings
+  in warm, gently flickering light that is the same day and night, so it
+  lights caves too. Where lamps overlap, each cell takes the brightest.
+
+The mesher averages the light of the open cells around each vertex, as it
+does for ambient occlusion, so light fades smoothly across faces. Both levels
+ride in the vertex's texture coordinates, which the untextured terrain
+doesn't otherwise use, and the shader dims each by a fifth per level.
+Lamplight takes over wherever it is brighter than sky light, so lamps barely
+show in daylight and light up the night and the ground below. Where neither
+reaches, only the faintest glow remains.
+
+Light is part of each chunk's mesh, and each chunk is built with the blocks
+of the chunks next to it, so light crosses seams and layers. Blocks generated
+for an unloaded neighbor are kept for that neighbor's other neighbors, until
+an edit could have changed them. Any edit can change light up to 14 blocks
+away, so it rebuilds every chunk that close, starting with the chunk holding
+the edit. Only edits place lamps, so the sparse edit maps already record
+every one, including those in unloaded chunks.
 
 ## Sound
 
@@ -102,8 +136,8 @@ covers y 0..15, and a second layer underneath covers y −16..−1, extending th
 stone down a full chunk. The bottom layer at y −16 is permanent. A one-block
 border on every side samples neighboring terrain and tree crowns so face
 culling and ambient occlusion agree across seams, including between vertically
-stacked chunks. Each column, with its top and bottom apron, packs 18 block IDs
-into one integer to reduce garbage collection pauses. Only edited cells need
+stacked chunks. Each column, with its top and bottom apron, packs 18 four-bit
+block IDs into two integers to reduce garbage collection pauses. Only edited cells need
 to be remembered once a chunk leaves the active area.
 
 `stream.aja` keeps a window of chunks centered on the player's chunk: 29 × 29
@@ -131,17 +165,49 @@ the four side planes and the near plane through the eye, so the boxes are
 tested in the same player-relative coordinates the models are drawn in.
 
 `mesh.aja` uploads only exposed faces and bakes ambient occlusion into vertex
-colors. Vertices carry a position and a color only, 16 bytes each: the fog
-shader needs no normals or texture coordinates, so none are stored or
-uploaded.
-Edits refresh affected chunks, including diagonal neighbors.
-`player.aja` handles movement, collisions and grid ray traversal. `main.aja`
-connects those pieces to Raylib and draws the HUD.
+colors. Vertices carry a position, a color and their sky and lamp light as
+texture coordinates, 24 bytes each: the fog shader needs no normals, so none
+are stored or uploaded.
+`player.aja` handles movement, collisions and grid ray traversal.
+
+## Code layout
+
+| File | Holds |
+| --- | --- |
+| `main.aja` | Opens the window and audio device and paces frames |
+| `game.aja` | The game's state, `Game`, and each frame: `update` (input, time, movement, edits) then `draw` (world, HUD, menus) |
+| `blocks.aja` | Every block kind: ID, name, color, solidity, light, sound, and the hotbar |
+| `world.aja` | Terrain generation, packed chunk storage and edits |
+| `stream.aja` | Which chunks are loaded, building them in tasks, uploading and drawing them |
+| `light.aja` | Sky and lamp light flooding |
+| `mesh.aja` | Chunk triangles, ambient occlusion and per-vertex light |
+| `player.aja` | Movement, collision and picking the block under the crosshair |
+| `hud.aja` | Crosshair, hotbar, controls and the FPS panel |
+| `menu.aja` | The pause menu and settings |
+| `sky.aja`, `sounds.aja`, `frustum.aja`, `frametime.aja` | Day and night, sound, view culling, frame timing |
+
+### Adding a block
+
+Give it the next ID in `blocks.aja` (up to 15), add its row to `all()`, and
+add it to `hotbar()` to let the player place it. That's all: meshing,
+collision, light, sound and the HUD read the table. A block with `glow`
+lights its surroundings like a lamp. Only edits may place glowing blocks,
+since `Grid::lights` finds them in the edit maps. To have terrain generate a
+block, add it in `world.aja`'s `kind_at` or `tree`.
+
+### Adding to the game
+
+New per-frame behavior goes in `Game::update` as a step that takes and
+returns a `Game`, like `walk` and `interact`. New state goes in `Game`'s
+fields. New overlays go in `hud.aja`, drawn from `Game::draw`. Changing
+blocks goes through `Scene::edit`, which records the edit and relights and
+rebuilds every chunk it touches.
 
 Run terrain and edit persistence tests without a graphical session:
 
 ```sh
 target/release/aja test cube-game/world_test.aja
+target/release/aja test cube-game/light_test.aja
 target/release/aja test cube-game/frustum_test.aja
 target/release/aja test cube-game/sky_test.aja
 target/release/aja test cube-game/frametime.aja

@@ -1,10 +1,15 @@
 import std::raylib;
-import std::raylib::{Color, Model, Vector3, vec3, rgb};
-import world::{Cell, cell, sample, SIDE, HEIGHT, AIR};
+import std::raylib::{Color, Model, Vector2, Vector3, vec2, vec3};
+import blocks;
+import blocks::{Block};
+import world::{Cell, cell, sample, SIDE, HEIGHT};
+import light;
 
-pub fn palette() -> List<Color> {
-    [raylib::BLANK, rgb(149, 201, 93), rgb(202, 115, 79), rgb(137, 149, 173),
-        rgb(255, 217, 148), rgb(151, 89, 59), rgb(45, 163, 119), rgb(255, 166, 53)]
+// A chunk's blocks, with the solid kinds from `blocks::solids`.
+struct View { grid: List<int>, solids: int }
+
+impl View {
+    fn solid(self, p: Cell) -> bool { blocks::solid(self.solids, sample(self.grid, p)) }
 }
 
 // Corners are numbered by their x, y, z bits. Wind faces outwards.
@@ -19,9 +24,12 @@ fn faces() -> List<Face> {
      Face { step: cell(0, 0, -1), corners: [0, 2, 3, 1], light: -0.32 }]
 }
 
-// Sample the two sides and diagonal in the air layer just outside the face.
-// The normal axis has no offset; the other two point towards this corner.
-fn occlusion(grid: List<int>, outside: Cell, d: Cell, corner: int) -> int {
+// The cells around one corner of a face, in the air layer just outside it:
+// the cell over the face itself, its two sides and the diagonal. The normal
+// axis has no offset; the other two point towards this corner.
+struct Corner { outside: Cell, a: Cell, b: Cell, diagonal: Cell }
+
+fn around(outside: Cell, d: Cell, corner: int) -> Corner {
     let x = outside.x;
     let y = outside.y;
     let z = outside.z;
@@ -30,12 +38,43 @@ fn occlusion(grid: List<int>, outside: Cell, d: Cell, corner: int) -> int {
     let dz = if d.z == 0 { (corner >> 2) * 2 - 1 } else { 0 };
     let a = if dx != 0 { cell(x + dx, y, z) } else { cell(x, y + dy, z) };
     let b = if dz != 0 { cell(x, y, z + dz) } else { cell(x, y + dy, z) };
-    let side1 = sample(grid, a) != AIR;
-    let side2 = sample(grid, b) != AIR;
+    Corner { outside, a, b, diagonal: cell(x + dx, y + dy, z + dz) }
+}
+
+fn occlusion(v: View, c: Corner) -> int {
+    let side1 = v.solid(c.a);
+    let side2 = v.solid(c.b);
     // Two walls close off the corner even when the diagonal is empty.
     if side1 && side2 { return 3; }
-    let diagonal = sample(grid, cell(x + dx, y + dy, z + dz)) != AIR;
+    let diagonal = v.solid(c.diagonal);
     (if side1 || side2 { 1 } else { 0 }) + (if diagonal { 1 } else { 0 })
+}
+
+// One light channel at a corner: the mean level of the open cells around
+// it, so light fades smoothly across faces instead of block by block. Like
+// occlusion, two walls hide the diagonal. The mean is in twelfths of a
+// level, which is exact for one to four cells, so sums compare exactly.
+const PARTS: int = 12;
+fn glow(v: View, levels: Array<int>, c: Corner) -> int {
+    if levels.is_empty() { return 0; }
+    var sum = light::level(levels, c.outside);
+    var count = 1;
+    let open1 = !v.solid(c.a);
+    let open2 = !v.solid(c.b);
+    if open1 { sum = sum + light::level(levels, c.a); count = count + 1; }
+    if open2 { sum = sum + light::level(levels, c.b); count = count + 1; }
+    if (open1 || open2) && !v.solid(c.diagonal) {
+        sum = sum + light::level(levels, c.diagonal);
+        count = count + 1;
+    }
+    sum * PARTS / count
+}
+
+// Sky and lamp light for the fog shader, each 0 to 1, as texture
+// coordinates: the terrain has no textures, so they are free to carry it.
+fn lit(sky: int, lamp: int) -> Vector2 {
+    let full = (PARTS * light::LEVEL).to_f32();
+    vec2(sky.to_f32() / full, lamp.to_f32() / full)
 }
 
 fn shaded(base: Color, shade: f32) -> Color {
@@ -47,7 +86,8 @@ fn shaded(base: Color, shade: f32) -> Color {
 // The fog shader needs no normals, so the mesh leaves them out. Every face
 // lies between heights `low` and `high`, which bound the chunk for culling.
 pub struct Geometry {
-    pub positions: Array<Vector3>, pub colors: Array<Color>, pub low: int, pub high: int,
+    pub positions: Array<Vector3>, pub colors: Array<Color>, pub light: Array<Vector2>,
+    pub low: int, pub high: int,
 }
 
 fn corner_at(p: Cell, corner: int) -> Vector3 {
@@ -58,13 +98,19 @@ fn corner_at(p: Cell, corner: int) -> Vector3 {
 }
 
 impl Geometry {
-    pub fn triangles(grid: List<int>, colors: List<Color>) -> Geometry {
+    // `levels` is the chunk's light, from `light::flood`, and `kinds` the
+    // block table, `blocks::all()`. Every block other than air is drawn as a
+    // cube, without the faces that touch a solid block.
+    pub fn triangles(grid: List<int>, kinds: List<Block>, levels: light::Light) -> Geometry {
+        let v = View { grid, solids: blocks::solids() };
         let sides = faces();
         let positions: Buffer<Vector3> = Buffer::new();
         let tints: Buffer<Color> = Buffer::new();
-        let add = fn(p: Vector3, color: Color) {
+        let lights: Buffer<Vector2> = Buffer::new();
+        let add = fn(p: Vector3, color: Color, l: Vector2) {
             positions.push(p);
             tints.push(color);
+            lights.push(l);
         };
         var low = HEIGHT;
         var high = 0;
@@ -73,64 +119,80 @@ impl Geometry {
                 for y in 0..HEIGHT {
                     let p = cell(x, y, z);
                     let kind = sample(grid, p);
-                    if kind == AIR { continue; }
+                    if kind == blocks::AIR { continue; }
+                    let block = kinds[kind];
                     for face in sides {
                         let d = face.step;
                         let outside = cell(x + d.x, y + d.y, z + d.z);
-                        if sample(grid, outside) != AIR { continue; }
+                        if v.solid(outside) { continue; }
                         low = low.min(y);
                         high = high.max(y + 1);
-                        let variation = ((x * 37 + z * 17 + y * 13) % 7 - 3).to_float() * 0.012;
-                        // Bake shade under overhangs and tree crowns into the mesh.
-                        var light = face.light + variation;
-                        if d.y == 1 {
-                            for above in (y + 2)..HEIGHT {
-                                if sample(grid, cell(x, above, z)) != AIR {
-                                    light = light - 0.21;
-                                    break;
-                                }
-                            }
-                        }
-                        let color = raylib::ColorBrightness(colors[kind], light.to_f32());
                         let corners = face.corners;
-                        let ao0 = occlusion(grid, outside, d, corners[0]);
-                        let ao1 = occlusion(grid, outside, d, corners[1]);
-                        let ao2 = occlusion(grid, outside, d, corners[2]);
-                        let ao3 = occlusion(grid, outside, d, corners[3]);
                         let a = corner_at(p, corners[0]);
                         let b = corner_at(p, corners[1]);
                         let c = corner_at(p, corners[2]);
                         let e = corner_at(p, corners[3]);
+                        // A glowing block shines evenly on every side, unshaded.
+                        if block.glow > 0 {
+                            let glowing = block.color;
+                            let full = lit(PARTS * light::LEVEL, PARTS * light::LEVEL);
+                            add(a, glowing, full); add(b, glowing, full); add(c, glowing, full);
+                            add(a, glowing, full); add(c, glowing, full); add(e, glowing, full);
+                            continue;
+                        }
+                        let variation = ((x * 37 + z * 17 + y * 13) % 7 - 3).to_float() * 0.012;
+                        let color = raylib::ColorBrightness(block.color, (face.light + variation).to_f32());
+                        let n0 = around(outside, d, corners[0]);
+                        let n1 = around(outside, d, corners[1]);
+                        let n2 = around(outside, d, corners[2]);
+                        let n3 = around(outside, d, corners[3]);
+                        let ao0 = occlusion(v, n0);
+                        let ao1 = occlusion(v, n1);
+                        let ao2 = occlusion(v, n2);
+                        let ao3 = occlusion(v, n3);
+                        let s0 = glow(v, levels.sky, n0);
+                        let s1 = glow(v, levels.sky, n1);
+                        let s2 = glow(v, levels.sky, n2);
+                        let s3 = glow(v, levels.sky, n3);
+                        let g0 = glow(v, levels.lamp, n0);
+                        let g1 = glow(v, levels.lamp, n1);
+                        let g2 = glow(v, levels.lamp, n2);
+                        let g3 = glow(v, levels.lamp, n3);
                         let ca = shaded(color, ao0.to_f32());
                         let cb = shaded(color, ao1.to_f32());
                         let cc = shaded(color, ao2.to_f32());
                         let ce = shaded(color, ao3.to_f32());
+                        let la = lit(s0, g0);
+                        let lb = lit(s1, g1);
+                        let lc = lit(s2, g2);
+                        let le = lit(s3, g3);
                         // A planar gradient gives the same result on either diagonal.
                         // Otherwise use the mean at the center so neither diagonal
-                        // stretches one corner's shade across the entire face.
-                        if ao0 + ao2 == ao1 + ao3 {
-                            add(a, ca); add(b, cb); add(c, cc);
-                            add(a, ca); add(c, cc); add(e, ce);
+                        // stretches one corner's shade, or light, across the face.
+                        if ao0 + ao2 == ao1 + ao3 && s0 + s2 == s1 + s3 && g0 + g2 == g1 + g3 {
+                            add(a, ca, la); add(b, cb, lb); add(c, cc, lc);
+                            add(a, ca, la); add(c, cc, lc); add(e, ce, le);
                         } else {
                             let mean = (ao0 + ao1 + ao2 + ao3).to_f32() * 0.25;
                             let mid = vec3((a.x + c.x) * 0.5, (a.y + c.y) * 0.5, (a.z + c.z) * 0.5);
                             let cm = shaded(color, mean);
-                            add(a, ca); add(b, cb); add(mid, cm);
-                            add(b, cb); add(c, cc); add(mid, cm);
-                            add(c, cc); add(e, ce); add(mid, cm);
-                            add(e, ce); add(a, ca); add(mid, cm);
+                            let lm = lit((s0 + s1 + s2 + s3) / 4, (g0 + g1 + g2 + g3) / 4);
+                            add(a, ca, la); add(b, cb, lb); add(mid, cm, lm);
+                            add(b, cb, lb); add(c, cc, lc); add(mid, cm, lm);
+                            add(c, cc, lc); add(e, ce, le); add(mid, cm, lm);
+                            add(e, ce, le); add(a, ca, la); add(mid, cm, lm);
                         }
                     }
                 }
             }
         }
-        Geometry { positions: positions.freeze(), colors: tints.freeze(), low, high }
+        Geometry { positions: positions.freeze(), colors: tints.freeze(), light: lights.freeze(), low, high }
     }
 
     // GPU resources belong to the render task. Each attribute array is copied
     // to the GPU in one call.
     pub fn upload(self, shader: raylib::Shader) -> Model {
-        let mesh = raylib::MeshFromArrays(self.positions, Array::from([]), Array::from([]), self.colors);
+        let mesh = raylib::MeshFromArrays(self.positions, Array::from([]), self.light, self.colors);
         let model = raylib::LoadModelFromMesh(mesh);
         assert(raylib::IsModelValid(model));
         assert(raylib::SetModelShader(model, shader));

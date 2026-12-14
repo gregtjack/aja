@@ -1,3 +1,4 @@
+import blocks;
 import world;
 import world::{cell, origin, sample, SIDE, HEIGHT};
 
@@ -11,12 +12,12 @@ test "negative coordinates belong to the chunk below them" {
 test "replacing packed blocks preserves every other height after reload" {
     let key = origin(3, 0, 5);
     var grid = world::Grid::new().load(key);
-    for y in 1..HEIGHT { grid = grid.edit(cell(3, y, 5), y % 8); }
-    grid = grid.edit(cell(3, 7, 5), world::AIR);
+    for y in 1..HEIGHT { grid = grid.edit(cell(3, y, 5), y % 9); }
+    grid = grid.edit(cell(3, 7, 5), blocks::AIR);
     grid = grid.unload(key).load(key);
-    assert(grid.block(cell(3, 0, 5)) == world::ROCK);
+    assert(grid.block(cell(3, 0, 5)) == blocks::ROCK);
     for y in 1..HEIGHT {
-        let expected = if y == 7 { world::AIR } else { y % 8 };
+        let expected = if y == 7 { blocks::AIR } else { y % 9 };
         assert(grid.block(cell(3, y, 5)) == expected);
     }
 }
@@ -43,17 +44,17 @@ test "corner edits survive eviction and reach diagonal neighbors loaded later" {
     var grid = world::Grid::new().load(key);
     let added = cell(-1, HEIGHT - 1, -1);
     let dug = cell(-1, 1, -1);
-    grid = grid.edit(added, world::GOLD);
-    grid = grid.edit(dug, world::AIR);
+    grid = grid.edit(added, blocks::GOLD);
+    grid = grid.edit(dug, blocks::AIR);
     grid = grid.unload(key);
     assert(grid.loaded.is_empty());
     grid = grid.load(origin(0, 0, 0));
     let diagonal = grid.loaded.get(origin(0, 0, 0)).unwrap_or([]);
-    assert(sample(diagonal, added) == world::GOLD);
-    assert(sample(diagonal, dug) == world::AIR);
+    assert(sample(diagonal, added) == blocks::GOLD);
+    assert(sample(diagonal, dug) == blocks::AIR);
     grid = grid.load(key);
-    assert(grid.block(added) == world::GOLD);
-    assert(grid.block(dug) == world::AIR);
+    assert(grid.block(added) == blocks::GOLD);
+    assert(grid.block(dug) == blocks::AIR);
 }
 
 test "chunks stream in by distance from the player, not by square ring" {
@@ -80,9 +81,9 @@ test "chunks stack vertically with a stone layer below the surface" {
     let below = origin(4, -1, 6);
     assert(below.y == -HEIGHT);
     var grid = world::Grid::new().load(top).load(below);
-    assert(grid.block(cell(4, -1, 6)) == world::ROCK);
-    assert(grid.block(cell(4, -HEIGHT, 6)) == world::ROCK);
-    assert(grid.block(cell(4, -HEIGHT - 1, 6)) == world::AIR);
+    assert(grid.block(cell(4, -1, 6)) == blocks::ROCK);
+    assert(grid.block(cell(4, -HEIGHT, 6)) == blocks::ROCK);
+    assert(grid.block(cell(4, -HEIGHT - 1, 6)) == blocks::AIR);
     // The vertical aprons agree across the seam between the two layers.
     let upper = grid.loaded.get(top).unwrap_or([]);
     let lower = grid.loaded.get(below).unwrap_or([]);
@@ -98,12 +99,22 @@ test "edits across a vertical seam reach both stacked chunks" {
     let top = origin(0, 0, 0);
     let below = origin(0, -HEIGHT, 0);
     var grid = world::Grid::new().load(top).load(below);
-    grid = grid.edit(cell(5, -1, 5), world::AIR);
-    assert(grid.block(cell(5, -1, 5)) == world::AIR);
+    grid = grid.edit(cell(5, -1, 5), blocks::AIR);
+    assert(grid.block(cell(5, -1, 5)) == blocks::AIR);
     let upper = grid.loaded.get(top).unwrap_or([]);
-    assert(sample(upper, cell(5, -1, 5)) == world::AIR);
+    assert(sample(upper, cell(5, -1, 5)) == blocks::AIR);
     grid = grid.unload(top).unload(below).load(top).load(below);
-    assert(grid.block(cell(5, -1, 5)) == world::AIR);
+    assert(grid.block(cell(5, -1, 5)) == blocks::AIR);
     let reloaded = grid.loaded.get(top).unwrap_or([]);
-    assert(sample(reloaded, cell(5, -1, 5)) == world::AIR);
+    assert(sample(reloaded, cell(5, -1, 5)) == blocks::AIR);
+}
+
+test "the block table covers every ID, and air alone is not solid" {
+    let kinds = blocks::all();
+    assert(kinds.len() <= blocks::KINDS);
+    assert(kinds[blocks::LAMP].name == "Lamp");
+    let solids = blocks::solids();
+    assert(!blocks::solid(solids, blocks::AIR));
+    for kind in 1..kinds.len() { assert(blocks::solid(solids, kind)); }
+    for kind in blocks::hotbar() { assert(kind > blocks::AIR && kind < kinds.len()); }
 }

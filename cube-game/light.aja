@@ -1,0 +1,216 @@
+// Light in two channels, each from 0 (dark) to `LEVEL`, that flood through
+// air and stop at solid blocks, so they bend around corners and fill rooms
+// but stay out of sealed ones.
+//
+// Sky light is full in every cell open to the sky straight above. From
+// there it fades by one level per step, sideways or down, so it reaches
+// under overhangs and a little way into tunnels, but deep underground it is
+// dark at any time of day. The shader scales it by the time of day's light.
+//
+// Lamp light starts at a glowing block's own level (see blocks.aja) in its
+// cell and fades by one level per step in every direction, and looks the
+// same day and night.
+//
+// Each chunk computes both for itself and its apron, from the blocks of its
+// neighbors, in the task that builds it.
+import std::collections::{Map};
+import blocks;
+import world;
+import world::{Cell, cell, Glow, Key, SIDE, HEIGHT};
+
+pub const LEVEL: int = 15;
+// The farthest either light gets from full, in steps. An edit changes light
+// at most this far away.
+pub const RANGE: int = LEVEL - 1;
+
+// Levels for a chunk and its one-block apron, 18 cells along each axis.
+// `lamp` is empty when no glowing block is in reach.
+pub struct Light { pub sky: Array<int>, pub lamp: Array<int> }
+
+fn index(p: Cell) -> int { ((p.z + 1) * (HEIGHT + 2) + p.y + 1) * (SIDE + 2) + p.x + 1 }
+
+// The level at `p`, relative to the chunk's origin and within its apron.
+pub fn level(levels: Array<int>, p: Cell) -> int {
+    if levels.is_empty() { 0 } else { levels[index(p)] }
+}
+
+// The glowing blocks that can light any part of the chunk at `key`, or its
+// apron, as edits record them.
+pub fn sources(grid: world::Grid, key: Key) -> List<Glow> {
+    let reach = 1 + RANGE;
+    grid.lights(cell(key.x - reach, key.y - reach, key.z - reach),
+        cell(key.x + SIDE - 1 + reach, key.y + HEIGHT - 1 + reach, key.z + SIDE - 1 + reach))
+}
+
+// The cells light can cross to reach a chunk and its apron, in world
+// coordinates: any cell on a path that still carries light there lies
+// within `RANGE` of it. The box always reaches one cell above the top
+// layer, to find the cells open to the sky. Everything higher is air, so no
+// path over a wall is shorter there. Below the bottom layer is permanent
+// rock. Columns are numbered `z * w + x` and cells `column * h + y`.
+struct Box { x0: int, y0: int, z0: int, w: int, h: int, d: int }
+
+impl Box {
+    fn around(key: Key) -> Box {
+        let y0 = (key.y - 1 - RANGE).max(world::BOTTOM);
+        Box { x0: key.x - 1 - RANGE, y0, z0: key.z - 1 - RANGE,
+            w: SIDE + 2 + 2 * RANGE, h: world::TOP - y0 + 1, d: SIDE + 2 + 2 * RANGE }
+    }
+
+    // Which cells of each column hold a block, as bit y. Missing chunks
+    // count as air. Each chunk is looked up once.
+    fn columns(self, around: Map<Key, List<int>>, solid: int) -> Buffer<int> {
+        let cols: Buffer<int> = Buffer::filled(0, self.w * self.d);
+        let first = world::origin(self.x0, 0, self.z0);
+        let last = world::origin(self.x0 + self.w - 1, 0, self.z0 + self.d - 1);
+        for layer in 0..world::LAYERS {
+            let ky = world::BOTTOM + layer * HEIGHT;
+            let up = ky - self.y0;
+            var kz = first.z;
+            while kz <= last.z {
+                var kx = first.x;
+                while kx <= last.x {
+                    match around.get(Key { x: kx, y: ky, z: kz }) {
+                        Some(data) => {
+                            let xa = (kx - self.x0).max(0);
+                            let xb = (kx + SIDE - self.x0).min(self.w);
+                            let za = (kz - self.z0).max(0);
+                            let zb = (kz + SIDE - self.z0).min(self.d);
+                            for z in za..zb {
+                                for x in xa..xb {
+                                    let bits = world::mask(data, self.x0 + x - kx, self.z0 + z - kz, solid);
+                                    let c = z * self.w + x;
+                                    cols.set(c, cols[c] | (if up >= 0 { bits << up } else { bits >> -up }));
+                                }
+                            }
+                        }
+                        None => {},
+                    };
+                    kx = kx + SIDE;
+                }
+                kz = kz + SIDE;
+            }
+        }
+        cols
+    }
+
+    // Spread light from the cells in `queue`, one level per step through
+    // open cells. When every source starts at the same level, the first
+    // visit to a cell comes from its nearest one and is its brightest;
+    // otherwise a brighter source that arrives later raises the cell and
+    // spreads from it again. With `open`, the lowest cell of each column
+    // open to the sky, cells from there up already have full light and are
+    // skipped.
+    fn spread(self, levels: Buffer<int>, queue: Buffer<int>, cols: Buffer<int>, open: Buffer<int>) {
+        let skip = !open.is_empty();
+        var head = 0;
+        while head < queue.len() {
+            let i = queue[head];
+            head = head + 1;
+            let next = levels[i] - 1;
+            if next <= 0 { continue; }
+            let y = i % self.h;
+            let c = i / self.h;
+            let x = c % self.w;
+            let z = c / self.w;
+            for step in 0..6 {
+                var nc = c;
+                var ny = y;
+                if step == 0 { if x + 1 >= self.w { continue; } nc = c + 1; }
+                else if step == 1 { if x == 0 { continue; } nc = c - 1; }
+                else if step == 2 { if z + 1 >= self.d { continue; } nc = c + self.w; }
+                else if step == 3 { if z == 0 { continue; } nc = c - self.w; }
+                else if step == 4 { if y + 1 >= self.h { continue; } ny = y + 1; }
+                else { if y == 0 { continue; } ny = y - 1; }
+                if ((cols[nc] >> ny) & 1) == 1 { continue; }
+                if skip && ny >= open[nc] { continue; }
+                let j = nc * self.h + ny;
+                if levels[j] >= next { continue; }
+                levels.set(j, next);
+                queue.push(j);
+            }
+        }
+    }
+
+    // Keep only the chunk at `key` and its apron. With `open`, cells from
+    // there up have full light.
+    fn crop(self, key: Key, levels: Buffer<int>, open: Buffer<int>) -> Array<int> {
+        let sky = !open.is_empty();
+        let out: Buffer<int> = Buffer::with_capacity((SIDE + 2) * (HEIGHT + 2) * (SIDE + 2));
+        for z in -1..(SIDE + 1) {
+            for y in -1..(HEIGHT + 1) {
+                let ly = key.y + y - self.y0;
+                for x in -1..(SIDE + 1) {
+                    let c = (key.z + z - self.z0) * self.w + key.x + x - self.x0;
+                    out.push(if ly < 0 || ly >= self.h { 0 }
+                        else if sky && ly >= open[c] { LEVEL }
+                        else { levels[c * self.h + ly] });
+                }
+            }
+        }
+        out.freeze()
+    }
+}
+
+// Light the chunk at `key` from glowing blocks `lamps` and the sky,
+// through the blocks of `around`: the chunk and its neighbors in every
+// layer.
+pub fn flood(key: Key, lamps: List<Glow>, around: Map<Key, List<int>>) -> Light {
+    let b = Box::around(key);
+    let cols = b.columns(around, blocks::solids());
+    let cells = b.w * b.h * b.d;
+
+    // Each column is open to the sky from above its highest block.
+    let open: Buffer<int> = Buffer::with_capacity(b.w * b.d);
+    for c in 0..(b.w * b.d) {
+        let bits = cols[c];
+        var y = b.h;
+        while y > 0 && ((bits >> (y - 1)) & 1) == 0 { y = y - 1; }
+        open.push(y);
+    }
+    // Sky light spreads out of the open cells beside covered air: the open
+    // part of a column below where its neighbor's opening starts.
+    let sky: Buffer<int> = Buffer::filled(0, cells);
+    let queue: Buffer<int> = Buffer::new();
+    for z in 0..b.d {
+        for x in 0..b.w {
+            let c = z * b.w + x;
+            for step in 0..4 {
+                let nx = x + if step == 0 { 1 } else if step == 1 { -1 } else { 0 };
+                let nz = z + if step == 2 { 1 } else if step == 3 { -1 } else { 0 };
+                if nx < 0 || nx >= b.w || nz < 0 || nz >= b.d { continue; }
+                let n = nz * b.w + nx;
+                for y in open[c]..open[n] {
+                    let i = c * b.h + y;
+                    if ((cols[n] >> y) & 1) == 0 && sky[i] != LEVEL {
+                        sky.set(i, LEVEL);
+                        queue.push(i);
+                    }
+                }
+            }
+        }
+    }
+    b.spread(sky, queue, cols, open);
+
+    var lamp: Array<int> = Array::from([]);
+    if !lamps.is_empty() {
+        let levels: Buffer<int> = Buffer::filled(0, cells);
+        let seeds: Buffer<int> = Buffer::new();
+        for g in lamps {
+            let x = g.at.x - b.x0;
+            let y = g.at.y - b.y0;
+            let z = g.at.z - b.z0;
+            let level = g.level.min(LEVEL);
+            if x >= 0 && x < b.w && y >= 0 && y < b.h && z >= 0 && z < b.d {
+                let i = (z * b.w + x) * b.h + y;
+                if levels[i] < level {
+                    levels.set(i, level);
+                    seeds.push(i);
+                }
+            }
+        }
+        b.spread(levels, seeds, cols, Buffer::new());
+        lamp = b.crop(key, levels, Buffer::new());
+    }
+    Light { sky: b.crop(key, sky, open), lamp }
+}

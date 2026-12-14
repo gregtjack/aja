@@ -4,6 +4,7 @@
 import std::math;
 import std::raylib;
 import std::raylib::{Color, Model, Shader, Vector3, vec3, rgb};
+import player::{Point};
 
 // Real seconds for one full day and night.
 pub const CYCLE: float = 1200.0;
@@ -65,8 +66,14 @@ pub fn unit(c: Color) -> Vector3 {
 }
 
 // Colors for one moment. `top` and `bottom` are the sky gradient, which the
-// fog fades into; `light` multiplies terrain and cloud colors.
-pub struct Sky { pub top: Color, pub bottom: Color, pub light: Color, pub sun: Vector3, pub day: float, pub warm: float }
+// fog fades into; `light` multiplies terrain colors and `glow` cloud colors.
+// At night the terrain gets only faint moonlight, so without a lamp the
+// ground near you is hard to make out. Clouds, lit from above and seen
+// against the sky, keep more.
+pub struct Sky {
+    pub top: Color, pub bottom: Color, pub light: Color, pub glow: Color, pub sun: Vector3,
+    pub day: float, pub warm: float,
+}
 
 impl Sky {
     pub fn at(hours: float) -> Sky {
@@ -76,14 +83,16 @@ impl Sky {
         let w = warm.to_f32();
         let top = raylib::ColorLerp(raylib::ColorLerp(rgb(8, 12, 30), rgb(95, 185, 241), d), rgb(64, 82, 150), w * 0.7);
         let bottom = raylib::ColorLerp(raylib::ColorLerp(rgb(28, 36, 66), rgb(228, 239, 242), d), rgb(255, 146, 84), w * 0.85);
-        let light = raylib::ColorLerp(raylib::ColorLerp(rgb(70, 80, 125), raylib::WHITE, d), rgb(255, 190, 150), w * 0.5);
+        let dusk = rgb(255, 190, 150);
+        let light = raylib::ColorLerp(raylib::ColorLerp(rgb(16, 20, 40), raylib::WHITE, d), dusk, w * 0.5);
+        let glow = raylib::ColorLerp(raylib::ColorLerp(rgb(70, 80, 125), raylib::WHITE, d), dusk, w * 0.5);
         // East (+x) at sunrise, overhead at noon, west at sunset, tilted south.
         let a = math::PI * (hours - 6.0) / 12.0;
         let x = math::cos(a);
         let y = math::sin(a);
         let z = 0.35;
         let n = (x * x + y * y + z * z).sqrt();
-        Sky { top, bottom, light, sun: vec3((x / n).to_f32(), (y / n).to_f32(), (z / n).to_f32()), day, warm }
+        Sky { top, bottom, light, glow, sun: vec3((x / n).to_f32(), (y / n).to_f32(), (z / n).to_f32()), day, warm }
     }
 
     // The sun and moon, as distant spheres in the camera's coordinates. Each is
@@ -150,5 +159,24 @@ void main() \{
     pub fn unload(self) {
         raylib::UnloadModel(self.model);
         raylib::UnloadShader(self.shader);
+    }
+}
+
+// A loose grid of flat clouds around the eye, in the camera's coordinates.
+// They take `light`, the time of day's `glow`, so they shine at sunset and
+// dim at night.
+pub fn clouds(eye: Point, light: Color) {
+    let base = raylib::ColorTint(rgb(236, 246, 255), light);
+    let cx = (eye.x / 24.0).floor().to_int();
+    let cz = (eye.z / 24.0).floor().to_int();
+    for row in (cz - 2)..(cz + 3) {
+        for col in (cx - 2)..(cx + 3) {
+            let x = (col * 24 + ((row * 13) & 15)).to_float() - eye.x;
+            let z = (row * 24 + ((col * 7) & 15)).to_float() - eye.z;
+            let y = 25.0 + ((row + col) & 3).to_float() * 2.0 - eye.y;
+            let at = Point::new(x, y, z).near();
+            raylib::DrawCube(at, 10.0, 1.6, 4.0, base);
+            raylib::DrawCube(vec3(at.x + 1.0, at.y + 1.0, at.z), 5.0, 2.0, 3.8, light);
+        }
     }
 }

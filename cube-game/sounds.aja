@@ -5,18 +5,13 @@ import std::math;
 import std::random;
 import std::raylib;
 import std::raylib::{Sound};
-import world;
+import blocks;
 
 const RATE: int = 22050;
 
-// Materials sound soft (soil, sand and foliage), woody or stony.
-const SOFT: int = 0;
-const WOODY: int = 1;
-const STONY: int = 2;
-
-pub fn material(kind: int) -> int {
-    if kind == world::ROCK { STONY } else if kind == world::WOOD { WOODY } else { SOFT }
-}
+// Each block sounds soft, woody or stony (`blocks::SOFT` and so on), which
+// indexes the lists of effects below.
+pub fn material(kind: int) -> int { blocks::get(kind).sound }
 
 fn sound(samples: Buffer<f32>) -> Sound { raylib::LoadSoundFromSamples(samples.freeze(), RATE.to_i32()) }
 

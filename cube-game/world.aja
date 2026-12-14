@@ -1,5 +1,7 @@
 import std::math;
 import std::collections::{Map};
+import blocks;
+import blocks::{AIR, GRASS, CLAY, ROCK, SAND, WOOD, PINE, GOLD};
 
 pub const SIDE: int = 16;
 pub const HEIGHT: int = 16;
@@ -7,14 +9,6 @@ pub const HEIGHT: int = 16;
 pub const LAYERS: int = 2;
 pub const BOTTOM: int = -(LAYERS - 1) * HEIGHT;
 pub const TOP: int = HEIGHT;
-pub const AIR: int = 0;
-pub const GRASS: int = 1;
-pub const CLAY: int = 2;
-pub const ROCK: int = 3;
-pub const SAND: int = 4;
-pub const WOOD: int = 5;
-pub const PINE: int = 6;
-pub const GOLD: int = 7;
 
 pub struct Cell { pub x: int, pub y: int, pub z: int }
 pub fn cell(x: int, y: int, z: int) -> Cell { Cell { x, y, z } }
@@ -59,24 +53,56 @@ fn padded(p: Cell) -> bool {
     p.x >= -1 && p.x <= SIDE && p.z >= -1 && p.z <= SIDE && p.y >= -1 && p.y <= HEIGHT
 }
 
-// Eight block types fit in three bits. A full column, including its vertical
-// apron, occupies one integer instead of eighteen separately traced entries.
-const BITS: int = 3;
-const MASK: int = 7;
+// Sixteen block types fit in four bits. A column, including its vertical
+// apron, packs its 18 blocks into two integers of nine blocks each instead
+// of eighteen separately traced entries.
+const BITS: int = 4;
+const MASK: int = 15;
 const PACKED: int = HEIGHT + 2;
+const HALF: int = 9;
 fn column(p: Cell) -> int { (p.z + 1) * (SIDE + 2) + p.x + 1 }
 fn slot(p: Cell) -> int { column(p) * PACKED + p.y + 1 }
+// The integer holding slot `i`, and the bit where its block starts.
+fn word(i: int) -> int { i / PACKED * 2 + i % PACKED / HALF }
+fn shift(i: int) -> int { i % PACKED % HALF * BITS }
+// The cell of slot `i`, relative to its chunk's origin.
+fn unslot(i: int) -> Cell {
+    let col = i / PACKED;
+    cell(col % (SIDE + 2) - 1, i % PACKED - 1, col / (SIDE + 2) - 1)
+}
 
 fn replace(data: List<int>, i: int, kind: int) -> List<int> {
-    let col = i / PACKED;
-    let shift = i % PACKED * BITS;
-    let previous = (data[col] >> shift) & MASK;
-    data.set(col, data[col] ^ ((previous ^ kind) << shift))
+    let w = word(i);
+    let previous = (data[w] >> shift(i)) & MASK;
+    data.set(w, data[w] ^ ((previous ^ kind) << shift(i)))
 }
 
 pub fn sample(data: List<int>, p: Cell) -> int {
-    if padded(p) { (data[column(p)] >> ((p.y + 1) * BITS)) & MASK } else { AIR }
+    if padded(p) {
+        let i = slot(p);
+        (data[word(i)] >> shift(i)) & MASK
+    } else { AIR }
 }
+
+// Which cells of the column at (x, z), relative to the chunk's origin, hold
+// one of `kinds` (bit `kind` set for each, as `blocks::solids` gives), as
+// bit y for y from 0 to HEIGHT - 1: one read of each packed integer instead
+// of one lookup a cell.
+pub fn mask(data: List<int>, x: int, z: int, kinds: int) -> int {
+    let col = column(cell(x, 0, z));
+    var bits = 0;
+    // The first integer starts with the apron cell below y 0.
+    var packed = data[col * 2] >> BITS;
+    for y in 0..HEIGHT {
+        if y == HALF - 1 { packed = data[col * 2 + 1]; }
+        if ((kinds >> (packed & MASK)) & 1) == 1 { bits = bits | (1 << y); }
+        packed = packed >> BITS;
+    }
+    bits
+}
+
+// A block that gives off light, and how much.
+pub struct Glow { pub at: Cell, pub level: int }
 
 fn put(data: List<int>, p: Cell, kind: int) -> List<int> {
     if padded(p) { replace(data, slot(p), kind) } else { data }
@@ -150,12 +176,14 @@ fn generate(key: Key) -> List<int> {
             let distance = bank(key.x + x, key.z + z);
             let h = surface(key.x + x, key.z + z, distance);
             let trail = distance < 1.35;
-            var blocks = 0;
+            var low = 0;
+            var high = 0;
             for y in -1..(HEIGHT + 1) {
-                let kind = kind_at(key.y + y, h, trail);
-                blocks = blocks | (kind << ((y + 1) * BITS));
+                let i = y + 1;
+                let kind = kind_at(key.y + y, h, trail) << shift(i);
+                if i < HALF { low = low | kind; } else { high = high | kind; }
             }
-            grid = grid.push(blocks);
+            grid = grid.push(low).push(high);
         }
     }
     // Include roots up to two cells beyond the apron for crossing canopies.
@@ -184,8 +212,16 @@ pub fn terrain(key: Key, edits: Map<int, int>) -> List<int> {
     data
 }
 
-pub fn affected(key: Key, p: Cell) -> bool {
-    padded(cell(p.x - key.x, p.y - key.y, p.z - key.z))
+pub fn affected(key: Key, p: Cell) -> bool { near(key, p, 0) }
+
+// Whether `p` lies within `reach` blocks, along every axis, of the chunk at
+// `key` and its apron.
+pub fn near(key: Key, p: Cell, reach: int) -> bool {
+    let x = p.x - key.x;
+    let y = p.y - key.y;
+    let z = p.z - key.z;
+    x >= -1 - reach && x <= SIDE + reach && z >= -1 - reach && z <= SIDE + reach
+        && y >= -1 - reach && y <= HEIGHT + reach
 }
 
 impl Grid {
@@ -213,6 +249,37 @@ impl Grid {
             Some(data) => sample(data, cell(p.x - key.x, p.y - key.y, p.z - key.z)),
             None => AIR,
         }
+    }
+
+    // The glowing blocks from `lo` to `hi`, inclusive, in world coordinates.
+    // Only edits place them, so the sparse edit maps hold every one,
+    // including those in unloaded chunks. Each counts once, from its own
+    // chunk. Terrain generation must not place glowing blocks, or this would
+    // miss them.
+    pub fn lights(self, lo: Cell, hi: Cell) -> List<Glow> {
+        let kinds = blocks::all();
+        var found: List<Glow> = [];
+        let first = origin(lo.x, lo.y, lo.z);
+        let last = origin(hi.x, hi.y, hi.z);
+        for kz in (first.z / SIDE)..(last.z / SIDE + 1) {
+            for ky in (first.y / HEIGHT)..(last.y / HEIGHT + 1) {
+                for kx in (first.x / SIDE)..(last.x / SIDE + 1) {
+                    let key = Key { x: kx * SIDE, y: ky * HEIGHT, z: kz * SIDE };
+                    for (i, kind) in self.changes(key) {
+                        let level = kinds[kind].glow;
+                        if level == 0 { continue; }
+                        let q = unslot(i);
+                        let inside = q.x >= 0 && q.x < SIDE && q.y >= 0 && q.y < HEIGHT && q.z >= 0 && q.z < SIDE;
+                        let p = cell(key.x + q.x, key.y + q.y, key.z + q.z);
+                        if inside && p.x >= lo.x && p.x <= hi.x && p.y >= lo.y && p.y <= hi.y
+                            && p.z >= lo.z && p.z <= hi.z {
+                            found = found.push(Glow { at: p, level });
+                        }
+                    }
+                }
+            }
+        }
+        found
     }
 
     // Record sparse changes in every affected apron, including unloaded ones.

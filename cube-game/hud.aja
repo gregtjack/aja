@@ -1,0 +1,150 @@
+// The heads-up display drawn over the world: crosshair, hotbar, controls
+// and the FPS panel, with the state the hotbar and FPS panel keep.
+import std::raylib;
+import std::raylib::{Color, Vector2, vec2, rgb, rgba, DrawRectangle, DrawText};
+import blocks;
+import blocks::{Block};
+import frametime;
+import frametime::{Frames};
+import menu::{Counter};
+
+const SAMPLES: int = 50;
+
+fn ink() -> Color { rgba(26, 34, 54, 205) }
+
+// Frame timing for the FPS panel, refreshed every 0.2 seconds. `timing` is
+// the slowest and 99th-percentile frame of the last couple of seconds.
+// `history` holds the slowest frame of each sample, in microseconds, and
+// `next` is the oldest. `frames` have completed since `start`.
+pub struct Stats {
+    label: str, timing: str, history: List<int>, next: int, times: Frames, frames: int, start: float,
+}
+
+impl Stats {
+    pub fn new(now: float) -> Stats {
+        Stats { label: "-- FPS", timing: "max -- p99 -- ms", history: List::repeat(0, SAMPLES), next: 0,
+            times: Frames::new(), frames: 0, start: now }
+    }
+
+    // Count a completed frame of `seconds`, unless `counting` is false, as
+    // on a frame that skipped play, and refresh the readouts when a sample
+    // is due at `now`.
+    pub fn record(self, seconds: float, now: float, counting: bool) -> Stats {
+        let s = if counting { Stats { frames: self.frames + 1, times: self.times.record(seconds), ..self } }
+            else { self };
+        if now - s.start < 0.2 { return s; }
+        let fps = (s.frames.to_float() / (now - s.start)).round().to_int();
+        let t = s.times;
+        Stats {
+            label: "{fps} FPS",
+            timing: "max {frametime::ms(t.percentile(1.0))} p99 {frametime::ms(t.percentile(0.99))} ms",
+            history: s.history.set(s.next, t.window_worst()),
+            times: t.next_window(),
+            next: (s.next + 1) % SAMPLES,
+            start: now,
+            frames: 0,
+        }
+    }
+
+    // The top-right panel, as `counter` asks. The graph shows the slowest
+    // frame of each sample, taller for slower, against `target` FPS, and
+    // `chunks` how many were drawn of those loaded.
+    pub fn draw(self, counter: Counter, chunks: str, target: int) {
+        let graph = match counter { Counter::Off => { return; }, Counter::Fps => false, Counter::Graph => true };
+        let x = raylib::GetScreenWidth() - 180;
+        DrawRectangle(x, 16, 164, if graph { 132 } else { 56 }, ink());
+        DrawText(self.label, x + 82 - raylib::MeasureText(self.label, 20) / 2, 24, 20, raylib::WHITE);
+        DrawText(self.timing, x + 82 - raylib::MeasureText(self.timing, 16) / 2, 48, 16, rgb(200, 210, 230));
+        if !graph { return; }
+
+        // Fixed scale: the middle guide is the target frame time and the top
+        // is twice it, so a bar past the middle is a frame that was late.
+        let guide = rgba(255, 255, 255, 80);
+        DrawRectangle(x + 32, 72, 100, 1, guide);
+        DrawRectangle(x + 32, 92, 100, 1, guide);
+        let green = rgb(120, 234, 177);
+        let amber = rgb(255, 193, 100);
+        let budget = 1_000_000 / target;
+        for i in 0..SAMPLES {
+            let worst = self.history[(self.next + i) % SAMPLES];
+            let h = (worst * 20 / budget).min(40).to_i32();
+            if h > 0 {
+                DrawRectangle(x + 32 + i.to_i32() * 2, 112 - h, 2, h, if h > 30 { amber } else { green });
+            }
+        }
+        DrawText(chunks, x + 82 - raylib::MeasureText(chunks, 16) / 2, 122, 16, rgb(255, 228, 157));
+    }
+}
+
+// The blocks the player can place, `blocks::hotbar()`, and which is in hand.
+pub struct Hotbar { pub slots: List<int>, index: int }
+
+impl Hotbar {
+    pub fn new() -> Hotbar { Hotbar { slots: blocks::hotbar(), index: 0 } }
+
+    pub fn selected(self) -> int { self.slots[self.index] }
+
+    // Choose with the scroll wheel, wrapping at either end, or keys 1 to 9.
+    pub fn update(self) -> Hotbar {
+        let n = self.slots.len();
+        let wheel = raylib::GetMouseWheelMove();
+        var index = self.index;
+        if wheel > 0.0 { index = (index + n - 1) % n; }
+        if wheel < 0.0 { index = (index + 1) % n; }
+        for i in 0..n.min(9) {
+            if raylib::IsKeyPressed(raylib::KEY_ONE + i.to_i32()) { index = i; }
+        }
+        Hotbar { index, ..self }
+    }
+
+    // A row of slots along the bottom; glowing blocks have a halo.
+    pub fn draw(self, kinds: List<Block>) {
+        let n = self.slots.len();
+        let cx = raylib::GetScreenWidth() / 2;
+        let y = raylib::GetScreenHeight() - 51;
+        for i in 0..n {
+            let x = cx + (i * 2 - (n - 1)).to_i32() * 27;
+            if i == self.index { DrawRectangle(x - 26, y - 26, 52, 52, rgb(255, 242, 182)); }
+            DrawRectangle(x - 23, y - 23, 46, 46, ink());
+            let block = kinds[self.slots[i]];
+            if block.glow > 0 { raylib::DrawCircle(x, y, 21.0, rgba(255, 200, 120, 70)); }
+            icon(x.to_f32(), y.to_f32(), block.color);
+        }
+    }
+}
+
+fn quad(a: Vector2, b: Vector2, c: Vector2, d: Vector2, color: Color) {
+    raylib::DrawTriangle(a, b, c, color);
+    raylib::DrawTriangle(a, c, d, color);
+}
+
+// A small cube in three shades, as a hotbar slot shows a block.
+fn icon(x: f32, y: f32, color: Color) {
+    let l = vec2(x - 13.0, y - 7.0);
+    let r = vec2(x + 13.0, y - 7.0);
+    let mid = vec2(x, y);
+    let bottom = vec2(x, y + 15.0);
+    quad(l, mid, r, vec2(x, y - 14.0), raylib::ColorBrightness(color, 0.16));
+    quad(l, vec2(x - 13.0, y + 8.0), bottom, mid, color);
+    quad(mid, bottom, vec2(x + 13.0, y + 8.0), r, raylib::ColorBrightness(color, -0.28));
+}
+
+pub fn crosshair() {
+    let cx = raylib::GetScreenWidth() / 2;
+    let cy = raylib::GetScreenHeight() / 2;
+    DrawRectangle(cx - 9, cy - 2, 18, 4, ink());
+    DrawRectangle(cx - 2, cy - 9, 4, 18, ink());
+    DrawRectangle(cx - 8, cy - 1, 16, 2, raylib::WHITE);
+    DrawRectangle(cx - 1, cy - 8, 2, 16, raylib::WHITE);
+}
+
+// The controls for walking or flying, top left.
+pub fn controls(flying: bool) {
+    DrawRectangle(16, 16, 304, if flying { 94 } else { 68 }, ink());
+    DrawText(if flying { "FLY   /   Space up   Shift down" } else { "WALK   /   Space to jump" }, 29, 28, 20, raylib::WHITE);
+    DrawText("F  switch    L/R  dig/build", 29, 54, 20, rgb(255, 228, 157));
+    if flying {
+        let boosting = raylib::IsKeyDown(raylib::KEY_LEFT_CONTROL);
+        DrawText("Left Ctrl   /   3x speed", 29, 80, 20, if boosting { rgb(120, 234, 177) } else { raylib::WHITE });
+    }
+}

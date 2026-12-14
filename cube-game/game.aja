@@ -1,0 +1,196 @@
+// The game's state and what happens in a frame. Each frame `update` reads
+// input and moves the world on, then `draw` renders it and runs the menus,
+// which are drawn and clicked in the same pass.
+import std::raylib;
+import std::raylib::{rgb, vec3};
+import std::task::{Scope};
+import blocks;
+import blocks::{Block};
+import frustum::{Frustum};
+import hud;
+import hud::{Hotbar, Stats};
+import menu;
+import menu::{Choice, Settings};
+import player;
+import player::{Hit, Player, Point};
+import sky;
+import sky::{Sky, Dome};
+import sounds::{Sounds};
+import stream::{Scene};
+import world;
+
+const FOVY: float = 68.0;
+
+// Play, or one of the menus over the paused game. Paused, the cursor is
+// free and the world keeps streaming, but the player neither moves nor
+// edits, and the clock stands still.
+pub enum Mode { Playing, Paused, Configuring }
+
+// `hours` is the time of day in game hours. `stride` is the distance walked
+// since the last footstep. `ready` is false on the first frame of play,
+// whose mouse delta can jump by half the window as the cursor is captured.
+// `hit` is the block under the crosshair, found by `update`.
+pub struct Game {
+    pub settings: Settings, scene: Scene, player: Player, hotbar: Hotbar, kinds: List<Block>,
+    sfx: Sounds, dome: Dome, stats: Stats, hours: float, stride: float, mode: Mode, ready: bool,
+    hit: Option<Hit>, pub quit: bool,
+}
+
+impl Game {
+    // Call after the window and audio device are open. Waits for the
+    // terrain around the spawn point.
+    pub fn new(scope: Scope) -> Game {
+        let settings = Settings::new();
+        let p = Player::new();
+        raylib::SetMasterVolume((settings.volume.to_float() / 100.0).to_f32());
+        Game {
+            scene: Scene::new(scope, p.eye, settings.radius, settings.fog),
+            settings, player: p, hotbar: Hotbar::new(), kinds: blocks::all(), sfx: Sounds::new(),
+            dome: Dome::new(), stats: Stats::new(raylib::GetTime()), hours: sky::START, stride: 0.0,
+            mode: Mode::Playing, ready: false, hit: None, quit: false,
+        }
+    }
+
+    fn playing(self) -> bool { match self.mode { Mode::Playing => true, _ => false } }
+
+    // Seconds per frame at the Max FPS setting.
+    pub fn period(self) -> float { 1.0 / self.settings.fps.to_float() }
+
+    // Esc opens the pause menu, backs out of settings, or resumes. G steps
+    // through the FPS counter setting without opening the menu.
+    fn keys(self) -> Game {
+        var g = self;
+        if raylib::IsKeyPressed(raylib::KEY_ESCAPE) {
+            g = match g.mode {
+                Mode::Configuring => Game { mode: Mode::Paused, ..g },
+                Mode::Paused => g.resume(),
+                Mode::Playing => {
+                    raylib::EnableCursor();
+                    Game { mode: Mode::Paused, ..g }
+                }
+            };
+        }
+        if raylib::IsKeyPressed(raylib::KEY_G) {
+            g = Game { settings: Settings { counter: g.settings.counter.next(), ..g.settings }, ..g };
+        }
+        g
+    }
+
+    fn resume(self) -> Game {
+        raylib::DisableCursor();
+        Game { mode: Mode::Playing, ready: false, ..self }
+    }
+
+    // Input, time, movement, streaming and edits for one frame.
+    pub fn update(self) -> Game {
+        var g = self.keys();
+        let frame = raylib::GetFrameTime().to_float();
+        // Count completed frames against real time, before the physics clamp.
+        g = Game { stats: g.stats.record(frame, raylib::GetTime(), g.ready), ..g };
+        let dt = frame.min(0.033);
+        if g.playing() {
+            let hours = sky::advance(g.hours, frame);
+            g = Game { hours, sfx: g.sfx.ambience(dt, Sky::at(hours).day), ..g };
+            if g.ready { g = g.walk(dt); }
+            g = Game { hotbar: g.hotbar.update(), ..g };
+        }
+        g = Game { ready: true, scene: g.scene.advance(g.player.eye), ..g };
+        let hit = player::pick(g.scene.grid, g.player.eye, g.player.direction());
+        g = Game { hit, ..g };
+        if g.playing() { g = g.interact(); }
+        g
+    }
+
+    // Move the player, with footsteps and landings.
+    fn walk(self, dt: float) -> Game {
+        let before = self.player;
+        let p = before.moved(self.scene.grid, dt, self.settings.fly.to_float());
+        if p.grounded && !before.grounded && before.velocity < -6.0 { self.sfx.land(-before.velocity); }
+        var stride = self.stride;
+        if p.grounded && !p.flying {
+            let dx = p.eye.x - before.eye.x;
+            let dz = p.eye.z - before.eye.z;
+            stride = stride + (dx * dx + dz * dz).sqrt();
+            if stride >= 1.7 {
+                stride = 0.0;
+                let under = self.scene.grid.block(world::cell(p.eye.x.floor().to_int(),
+                    (p.eye.y - 1.7).floor().to_int(), p.eye.z.floor().to_int()));
+                self.sfx.step(under);
+            }
+        }
+        Game { player: p, stride, ..self }
+    }
+
+    // Dig with the left button and place the block in hand with the right,
+    // within the world's height and never inside the player.
+    fn interact(self) -> Game {
+        let h = match self.hit { Some(h) => h, None => { return self; } };
+        let dig = raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_LEFT);
+        let place = raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_RIGHT);
+        if !dig && !place { return self; }
+        let at = if dig { h.target } else { h.adjacent };
+        if at.y <= world::BOTTOM || at.y >= world::TOP || self.player.eye.overlaps(at) { return self; }
+        let kind = if dig { blocks::AIR } else { self.hotbar.selected() };
+        if dig { self.sfx.dig(self.scene.grid.block(at)); } else { self.sfx.place(kind); }
+        Game { scene: self.scene.edit(at, kind), ..self }
+    }
+
+    // Render the frame, between BeginDrawing and EndDrawing, then run any
+    // menu: menus act on clicks as they draw.
+    pub fn draw(self) -> Game {
+        let lit = Sky::at(self.hours);
+        self.scene.lighting(lit, raylib::GetTime());
+        let eye = self.player.eye;
+        let d = self.player.direction();
+        raylib::ClearBackground(lit.top);
+        raylib::BeginMode3D(raylib::camera3d(vec3(0.0, 0.0, 0.0), d.near(), FOVY.to_f32()));
+        self.dome.draw(lit);
+        lit.draw();
+        sky::clouds(eye, lit.glow);
+        let aspect = raylib::GetScreenWidth().to_float() / raylib::GetScreenHeight().to_float();
+        let drawn = self.scene.draw(eye, Frustum::new(d.x, d.y, d.z, FOVY, aspect),
+            self.settings.wire, self.settings.boundaries);
+        match self.hit {
+            Some(h) => {
+                let t = h.target;
+                let center = Point::new(t.x.to_float() + 0.5 - eye.x,
+                    t.y.to_float() + 0.5 - eye.y, t.z.to_float() + 0.5 - eye.z).near();
+                // Dark by day, pale by night, so the outline always shows.
+                let ink = raylib::ColorLerp(rgb(230, 236, 255), rgb(42, 39, 58), lit.day.to_f32());
+                raylib::DrawCubeWires(center, 1.006, 1.006, 1.006, ink);
+            }
+            None => {},
+        };
+        raylib::EndMode3D();
+        hud::crosshair();
+        self.hotbar.draw(self.kinds);
+        // hud::controls(self.player.flying);
+        self.stats.draw(self.settings.counter, "{drawn} / {self.scene.count()}", self.settings.fps);
+        self.menus()
+    }
+
+    fn menus(self) -> Game {
+        match self.mode {
+            Mode::Playing => self,
+            Mode::Paused => match menu::pause_menu() {
+                Choice::Resume => self.resume(),
+                Choice::Configure => Game { mode: Mode::Configuring, ..self },
+                Choice::Quit => Game { quit: true, ..self },
+                Choice::Stay => self,
+            },
+            Mode::Configuring => {
+                // Changes apply at once, so their effect shows behind the menu.
+                let page = self.settings.page(self.hours);
+                let s = page.settings;
+                raylib::SetMasterVolume((s.volume.to_float() / 100.0).to_f32());
+                Game { settings: s, hours: page.hours, scene: self.scene.configure(self.player.eye, s.radius, s.fog),
+                    mode: if page.back { Mode::Paused } else { Mode::Configuring }, ..self }
+            }
+        }
+    }
+
+    pub fn close(self) {
+        self.scene.close();
+        self.dome.unload();
+    }
+}

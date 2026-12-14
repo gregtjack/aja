@@ -1,8 +1,12 @@
 import std::raylib;
-import std::raylib::{Model, Color, Shader, rgb};
+import std::raylib::{Model, Shader, rgb};
+import blocks;
+import blocks::{Block};
 import std::collections::{Map};
+import std::math;
 import std::task::{Scope, Task};
 import frustum::{Frustum};
+import light;
 import mesh;
 import player::{Point};
 import sky;
@@ -17,27 +21,51 @@ fn horizon(radius: int) -> int { radius * SIDE - SIDE / 2 }
 
 // `low` and `high` are the heights its faces lie between.
 struct Tile { key: Key, model: Model, low: int, high: int }
-struct Job { key: Key, edits: Map<int, int>, existing: Option<List<int>> }
-struct Built { key: Key, data: List<int>, geometry: mesh::Geometry }
+// A chunk's blocks if loaded, else the edits to generate them from.
+struct Snapshot { key: Key, edits: Map<int, int>, existing: Option<List<int>> }
+// `lamps` are the glowing blocks in reach of the chunk, and `around` the
+// neighbors that light crosses to reach it. `version` counts the edits
+// made before it.
+struct Job { chunk: Snapshot, lamps: List<world::Glow>, around: List<Snapshot>, version: int }
+// The blocks of a neighbor that a build had to generate, to keep for later
+// builds.
+struct Spare { key: Key, data: List<int> }
+struct Built { key: Key, data: List<int>, geometry: mesh::Geometry, spares: List<Spare>, version: int }
 // A chunk being built, by a task of its own.
 struct Active { key: Key, build: Task<Built> }
 // How many chunks are built at once.
 const BUILDERS: int = 4;
 // `radius` is the render distance in chunks: the window is 2 × radius + 1
 // chunks wide. Without `fog`, distant chunks are drawn at full color.
-// `active` is in the order the builds started, nearest first.
+// `active` is in the order the builds started, nearest first. `spare` holds
+// blocks generated for chunks that aren't loaded but border ones being
+// built: each borders several, and light needs its neighbors' blocks.
+// `version` counts edits, so blocks generated before one are never kept.
 pub struct Scene {
     pub grid: Grid, center: Key, tiles: List<Tile>, pending: List<Key>,
-    dirty: List<Key>, active: List<Active>, scope: Scope, colors: List<Color>, shader: Shader,
-    radius: int, fog: bool,
+    dirty: List<Key>, active: List<Active>, scope: Scope, kinds: List<Block>, shader: Shader,
+    radius: int, fog: bool, spare: Map<Key, List<int>>, version: int,
 }
 
-fn build(job: Job, colors: List<Color>) -> Built {
-    let data = match job.existing {
-        Some(blocks) => blocks,
-        None => world::terrain(job.key, job.edits),
-    };
-    Built { key: job.key, data, geometry: mesh::Geometry::triangles(data, colors) }
+fn contents(b: Snapshot) -> List<int> {
+    match b.existing {
+        Some(data) => data,
+        None => world::terrain(b.key, b.edits),
+    }
+}
+
+fn build(job: Job, kinds: List<Block>) -> Built {
+    let key = job.chunk.key;
+    let data = contents(job.chunk);
+    var around: Map<Key, List<int>> = Map::new().insert(key, data);
+    var spares: List<Spare> = [];
+    for b in job.around {
+        let made = contents(b);
+        if b.existing.is_none() { spares = spares.push(Spare { key: b.key, data: made }); }
+        around = around.insert(b.key, made);
+    }
+    let levels = light::flood(key, job.lamps, around);
+    Built { key, data, geometry: mesh::Geometry::triangles(data, kinds, levels), spares, version: job.version }
 }
 
 fn without<T>(list: List<T>, i: int) -> List<T> {
@@ -54,28 +82,46 @@ fn shader() -> Shader {
     let vs = "#version 330
 in vec3 vertexPosition;
 in vec4 vertexColor;
+in vec2 vertexTexCoord;
 uniform mat4 mvp;
 uniform mat4 matModel;
 out vec4 tint;
+out vec2 levels;
 out vec3 offset;
 void main() \{
     vec4 p = vec4(vertexPosition, 1.0);
     gl_Position = mvp * p;
     offset = (matModel * p).xyz;
     tint = vertexColor;
+    levels = vertexTexCoord;
 }";
     let fs = "#version 330
 in vec4 tint;
+in vec2 levels;
 in vec3 offset;
 uniform float horizon;
 uniform float fogOn;
 {sky::glsl()}
 uniform vec3 light;
+uniform float flicker;
 out vec4 finalColor;
+// `levels` holds sky and lamp light, each 1 at full. Each level light falls
+// dims it by a fifth, as it thins out with distance, reaching 0 at the last
+// level. Sky light takes the time of day's color. Warm lamplight takes over
+// where it is brighter, so lamps barely show in daylight and light up the
+// night and the ground below. Only the faintest glow reaches where neither
+// does.
+const vec3 lampColor = vec3(1.0, 0.84, 0.58);
+const vec3 darkness = vec3(0.012, 0.014, 0.022);
+float fade(float level) \{
+    return level > 0.0 ? (pow(0.8, 15.0 * (1.0 - level)) - 0.035) / 0.965 : 0.0;
+}
 void main() \{
     float haze = fogOn * smoothstep(horizon * 0.48, horizon, length(offset.xz));
     vec3 sky = skyColor(offset);
-    finalColor = mix(vec4(tint.rgb * light, tint.a), vec4(sky, 1.0), haze);
+    vec3 warm = lampColor * fade(levels.y) * flicker;
+    vec3 lit = max(max(light * fade(levels.x), darkness), warm) + warm * 0.3;
+    finalColor = mix(vec4(tint.rgb * lit, 1.0), vec4(sky, 1.0), haze);
 }";
     let shader = raylib::LoadShaderFromMemory(vs, fs);
     assert(raylib::IsShaderValid(shader));
@@ -87,10 +133,11 @@ fn center(eye: Point) -> Key {
 }
 
 impl Scene {
-    pub fn new(scope: Scope, eye: Point, colors: List<Color>, radius: int, fog: bool) -> Scene {
+    pub fn new(scope: Scope, eye: Point, radius: int, fog: bool) -> Scene {
         let home = center(eye);
         var s = Scene { grid: Grid::new(), center: home, tiles: [], pending: [],
-            dirty: [], active: [], scope, colors, shader: shader(), radius, fog }.schedule(eye);
+            dirty: [], active: [], scope, kinds: blocks::all(), shader: shader(), radius, fog, spare: Map::new(),
+            version: 0 }.schedule(eye);
         s.uniforms();
         // Wait only for the spawn area, nearest first. The remaining rings
         // stream during play.
@@ -112,10 +159,13 @@ impl Scene {
         raylib::SetShaderFloat(self.shader, raylib::GetShaderLocation(self.shader, "fogOn"), if self.fog { 1.0 } else { 0.0 });
     }
 
-    // Light the terrain and fade it into the sky for the time of day.
-    pub fn lighting(self, at: Sky) {
+    // Light the terrain and fade it into the sky for the time of day. Lamps
+    // flicker gently, like flames, over `seconds` of real time.
+    pub fn lighting(self, at: Sky, seconds: float) {
         at.colors(self.shader);
         raylib::SetShaderVec3(self.shader, raylib::GetShaderLocation(self.shader, "light"), sky::unit(at.light));
+        let flicker = 0.95 + 0.03 * math::sin(seconds * 9.1) + 0.02 * math::sin(seconds * 23.7 + 1.3);
+        raylib::SetShaderFloat(self.shader, raylib::GetShaderLocation(self.shader, "flicker"), flicker.to_f32());
     }
 
     fn schedule(self, eye: Point) -> Scene {
@@ -146,7 +196,12 @@ impl Scene {
             }
         }
         let pending = world::by_distance(missing, eye.x, eye.z);
-        Scene { grid, center: home, tiles: keep, pending, dirty, ..self }
+        // Spare blocks are needed only one chunk past the window.
+        var spare: Map<Key, List<int>> = Map::new();
+        for (key, data) in self.spare {
+            if nearby(key, home, radius + 1) { spare = spare.insert(key, data); }
+        }
+        Scene { grid, center: home, tiles: keep, pending, dirty, spare, ..self }
     }
 
     // Build up to `BUILDERS` chunks at once, each in a task of its own, from a
@@ -181,14 +236,44 @@ impl Scene {
         }
     }
 
+    fn snapshot(self, key: Key) -> Snapshot {
+        let existing = match self.grid.loaded.get(key) {
+            Some(data) => Some(data),
+            None => self.spare.get(key),
+        };
+        Snapshot { key, edits: self.grid.changes(key), existing }
+    }
+
+    // Light reaches less than a chunk past the apron, so only the chunks
+    // next to this one, in every layer, can hold blocks in its way.
     fn spawn(self, key: Key) -> Active {
-        let job = Job { key, edits: self.grid.changes(key), existing: self.grid.loaded.get(key) };
-        let colors = self.colors;
-        Active { key, build: self.scope.spawn(fn() { build(job, colors) }) }
+        var around: List<Snapshot> = [];
+        for layer in 0..world::LAYERS {
+            let y = world::BOTTOM + layer * world::HEIGHT;
+            for dz in -1..2 {
+                for dx in -1..2 {
+                    let k = Key { x: key.x + dx * SIDE, y, z: key.z + dz * SIDE };
+                    if k != key { around = around.push(self.snapshot(k)); }
+                }
+            }
+        }
+        let job = Job { chunk: self.snapshot(key), lamps: light::sources(self.grid, key), around,
+            version: self.version };
+        let kinds = self.kinds;
+        Active { key, build: self.scope.spawn(fn() { build(job, kinds) }) }
     }
 
     // Take a finished build, which is no longer in `self.active`.
-    fn accept(self, result: Built) -> Scene {
+    fn accept(self, built: Built) -> Scene {
+        // Blocks generated before the latest edit may predate it.
+        var spare = self.spare;
+        if built.version == self.version {
+            for s in built.spares { spare = spare.insert(s.key, s.data); }
+        }
+        Scene { spare, ..self }.install(built)
+    }
+
+    fn install(self, result: Built) -> Scene {
         let key = result.key;
         // An edit may have invalidated the snapshot, or travel made it obsolete.
         if !nearby(key, self.center, self.radius) || self.dirty.contains(key) { return self; }
@@ -223,18 +308,35 @@ impl Scene {
         current.request()
     }
 
+    // An edit changes the chunks whose aprons hold it, and can change sky or
+    // lamp light up to `RANGE` blocks away, so every chunk that close is
+    // relit too.
     pub fn edit(self, p: world::Cell, kind: int) -> Scene {
+        let reach = light::RANGE;
         let grid = self.grid.edit(p, kind);
+        var spare: Map<Key, List<int>> = Map::new();
+        for (key, data) in self.spare {
+            if !world::affected(key, p) { spare = spare.insert(key, data); }
+        }
+        var keys: List<Key> = [];
+        for tile in self.tiles { keys = keys.push(tile.key); }
+        for a in self.active { keys = keys.push(a.key); }
+        // `start_one` takes dirty chunks from the end, so the chunks holding
+        // the block go last and rebuild before those that only change light.
         var dirty = self.dirty;
-        for tile in self.tiles {
-            if world::affected(tile.key, p) && !dirty.contains(tile.key) {
-                dirty = dirty.push(tile.key);
+        for key in keys {
+            if world::near(key, p, reach) && !world::affected(key, p) && !dirty.contains(key) {
+                dirty = dirty.push(key);
             }
         }
-        for a in self.active {
-            if world::affected(a.key, p) && !dirty.contains(a.key) { dirty = dirty.push(a.key); }
+        for key in keys {
+            if world::affected(key, p) {
+                let i = dirty.index_of(key).unwrap_or(-1);
+                if i >= 0 { dirty = without(dirty, i); }
+                dirty = dirty.push(key);
+            }
         }
-        Scene { grid, dirty, ..self }.request()
+        Scene { grid, dirty, spare, version: self.version + 1, ..self }.request()
     }
 
     // Change the render distance or fog. A smaller window evicts chunks now; a
