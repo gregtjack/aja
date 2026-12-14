@@ -292,8 +292,11 @@ fn area(s: Shape) -> int {
 - In the head of an `if`, `while`, or `match`, a struct literal needs
   parentheses: `if p == (Point { x: 0, y: 0 }) { ... }`, as in Rust.
 
-The checker for these lives in `crates/frontend/src/check/data.rs`. In the VM, struct and
-enum values are immutable heap objects: a tag, and the values they hold.
+The checker for these lives in `crates/frontend/src/check/data.rs`. Both the VM
+and compiled programs store a struct inline when it has one to three fields
+holding integers, floats or booleans. A `Point { x, y, z }` of floats fits
+in one 32-byte value, including in a list, without a separate heap object.
+Other structs and enums use immutable heap objects.
 
 ### Generics
 
@@ -704,7 +707,7 @@ aja run -I "$rl/include" -L "$rl/lib" -lraylib examples/raylib/main.aja
 
 - Arguments and results can be numbers or `bool`. Use `i32` for a typical
   C `int`; Aja `int` is signed 64-bit. Omit the result for C `void`.
-- A `str` argument is copied to a NUL-terminated `const char *`, valid only
+- A `str` argument is borrowed as a NUL-terminated `const char *`, valid only
   during the call. Embedded NUL bytes are a runtime error.
 - Structs can be passed and returned by value. Match the C typedef and
   field names. The bridge copies fields by name in both directions, so
@@ -968,7 +971,7 @@ implementation fails the tests and stops the VM at startup. Built-ins named
 
 The standard library is written in Aja (`crates/frontend/src/stdlib/`), built into the
 binary, and imported like any module, by paths starting with `std`. So far
-it has `std::channel`, `std::collections`, `std::env`, `std::io`, `std::fs`, `std::http`, `std::net`, `std::raylib`, `std::task`, `std::testing`, and `std::time`.
+it has `std::channel`, `std::collections`, `std::env`, `std::io`, `std::fs`, `std::http`, `std::math`, `std::net`, `std::random`, `std::raylib`, `std::task`, `std::testing`, and `std::time`.
 
 #### `std::channel`
 
@@ -997,6 +1000,7 @@ fn main() {
 | `new(capacity)` | `(Sender<T>, Receiver<T>)`: a channel holding up to `capacity` values |
 | `tx.send(value)` | `Result<void, Closed<T>>`: waits while the channel is full; fails, giving the value back in `Closed { value }`, if it is closed |
 | `rx.recv()` | `Option<T>`: the oldest value, waiting for one; `None` once the channel is closed and empty |
+| `rx.try_recv()` | `Option<T>`: the oldest ready value, or `None` immediately if empty, even if still open |
 | `for v in rx` | Each value as it arrives, until the channel is closed and empty |
 | `tx.close()` | Nothing more will be sent; receivers get what is left, then `None` |
 
@@ -1271,6 +1275,34 @@ fn main() -> Result<void, io::Error> {
   it can't read with `InvalidData`. There is no TLS, so no `https://`.
 - Bodies are text, which must be UTF-8, until there is a bytes type.
 
+#### `std::math`
+
+Floating-point functions and constants. Angles are in radians. No C headers
+or extra linker flags are needed.
+
+```aja
+import std::math;
+
+fn main() {
+    let angle = math::radians(30.0);
+    let x = 10.0 * math::cos(angle);
+    let y = 10.0 * math::sin(angle);
+    println(math::hypot(x, y));              // radius
+    println(math::degrees(math::atan2(y, x))); // angle in degrees
+}
+```
+
+| `std::math` | Names |
+|---|---|
+| Constants | `PI`, `TAU` (2π), `E`, `SQRT_2` |
+| Angles | `radians(degrees)`, `degrees(radians)` |
+| Trigonometry | `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2(y, x)`, `sinh`, `cosh`, `tanh` |
+| Roots and powers | `sqrt`, `cbrt`, `hypot(x, y)`, `pow(base, exponent)`, `exp` |
+| Logarithms | `ln`, `log(x, base)`, `log2`, `log10` |
+| Magnitude and rounding | `abs`, `floor`, `ceil`, `round` (halves away from zero), `trunc` (toward zero) |
+| Bounds | `min(a, b)`, `max(a, b)`, `clamp(x, low, high)` |
+| Linear interpolation | `lerp(a, b, t)` gives `a` at 0, `b` at 1, and extrapolates outside that interval |
+
 #### `std::net`
 
 ```rust
@@ -1336,6 +1368,32 @@ fn main() -> Result<void, io::Error> {
   did arrive stays to be read. Connecting has no timeout yet.
 - Sockets stay open until closed, or until the program ends. See
   [plans/net.md](plans/net.md) for what comes next.
+
+#### `std::random`
+
+```aja
+import std::random;
+
+fn main() {
+    random::seed(42);  // omit for a different sequence on each run
+    let die = random::int(1, 7);
+    let deck = random::shuffle(["ace", "king", "queen"]);
+    println(die, deck, random::choice(deck));
+}
+```
+
+| `std::random` | Does |
+|---|---|
+| `seed(value: int)` | Restart the program's pseudorandom sequence. |
+| `int(low: int, high: int) -> int` | Choose uniformly from `low..high`, **excluding** `high`. Stops the program if `low >= high`. |
+| `float() -> float` | A value from 0.0 inclusive to 1.0 exclusive. |
+| `bool() -> bool` | Equally likely to be `true` or `false`. |
+| `choice<T>(items: List<T>) -> Option<T>` | Choose a position uniformly, or return `None` for an empty list. |
+| `shuffle<T>(items: List<T>) -> List<T>` | Return a shuffled list, leaving the original intact. |
+
+The VM and compiled programs use SplitMix64. The same seed and call order
+give the same sequence. Tasks share one stream, so scheduling can affect
+which task gets each draw. Use it for games and simulations, not secrets.
 
 #### `std::raylib`
 
@@ -1677,7 +1735,7 @@ closures see each other's assignments. The compiler finds these variables in
 a pass over each function before compiling it. A closure that calls itself
 through its `let` captures itself, filled in as soon as it is made.
 
-Closures, cells, struct and enum values, and strings live on a garbage-collected heap (`crates/runtime/src/heap.rs`). The
+Closures, cells, boxed structs, enums, and strings live on a garbage-collected heap (`crates/runtime/src/heap.rs`). The
 collector is a precise mark-and-sweep: it starts from the registers in use,
 the globals, and the call frames, marks every object reachable from them, and
 frees the rest, so cycles (such as a closure that calls itself through a
@@ -1705,7 +1763,7 @@ with `Eq`, `Hash`, and `Ord` bounds; ordering with `<` and `compare` on any `Ord
 `Result`, and `Ordering` in the prelude, and `?`; methods and associated functions in `impl` blocks;
 sorting and searching lists;
 modules, with `import` and `pub`; `test` blocks, run by `aja test`; a language server (`aja lsp`); the start of the standard library
-(`std::channel`, `std::collections`, `std::env`, `std::io`, `std::fs`, `std::http`, `std::net`, `std::raylib`, `std::task`, `std::testing`, `std::time`); template strings, and methods on strings and
+(`std::channel`, `std::collections`, `std::env`, `std::io`, `std::fs`, `std::http`, `std::math`, `std::net`, `std::random`, `std::raylib`, `std::task`, `std::testing`, `std::time`); template strings, and methods on strings and
 numbers; static type checking with inference inside function bodies; built-ins (`print`, `clock`, `sleep`,
 `assert`); a REPL; parser, type checker, and VM unit tests.
 

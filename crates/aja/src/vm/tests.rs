@@ -969,6 +969,37 @@ fn long_lists_are_compared_and_shown_without_deep_recursion() {
 }
 
 #[test]
+fn scalar_structs_live_in_registers_and_lists_without_heap_handles() {
+    let (vm, result) = run_vm(
+        "struct Point { x: float, y: float, z: float }
+         fn point(x: float) -> Point { Point { x, y: -2.0, z: 3.0 } }
+         fn main() -> List<Point> {
+             let a = point(1.0);
+             let b = Point { x: 4.0, ..a };
+             assert(a.x == 1.0 && b.x == 4.0);
+             assert(point(-0.0) == point(0.0));
+             let nan = point((-1.0).sqrt());
+             assert(nan != nan);
+             [a, b]
+         }",
+    );
+    let Value::List(list) = result.unwrap() else {
+        panic!()
+    };
+    for point in vm.heap.list(list).iter() {
+        assert!(point.handle().is_none());
+    }
+    assert_eq!(
+        vm.heap.display(vm.heap.list(list).get(0).unwrap()),
+        "Point { x: 1.0, y: -2.0, z: 3.0 }"
+    );
+    assert!(matches!(
+        run("struct Box<T> { item: T } fn main() -> Box<str> { Box { item: \"keep\" } }").unwrap(),
+        Value::Data(_)
+    ));
+}
+
+#[test]
 fn struct_and_enum_values_are_collected() {
     // Nothing a program builds outlives it; only the top-level functions
     // stay, as in a program that builds nothing.
@@ -2959,6 +2990,14 @@ fn sorted_keys_need_ord() {
 }
 
 #[test]
+fn random_int_rejects_empty_ranges() {
+    for high in [1, 2] {
+        let src = format!("import std::random; fn main() {{ println(random::int(2, {high})); }}");
+        assert!(std_failure(&src, false).contains("random::int requires low < high"));
+    }
+}
+
+#[test]
 fn durations_show_in_their_largest_unit() {
     assert_eq!(
         std_value(
@@ -3821,6 +3860,23 @@ fn what_a_task_can_be_given_and_give_back() {
     .unzip();
     assert_eq!(outputs, ["50003 500\n", "50003 500\n"]);
     assert_eq!(values, ["2", "2"]);
+}
+
+#[test]
+fn try_recv_returns_without_waiting_and_drains_closed_channels() {
+    let src = "import std::channel;
+               fn main() -> bool {
+                   let (tx, rx) = channel::new(2);
+                   assert(rx.try_recv().is_none());
+                   let _ = tx.send(7);
+                   let _ = tx.send(8);
+                   assert(rx.try_recv() == Some(7));
+                   tx.close();
+                   rx.try_recv() == Some(8) && rx.try_recv().is_none()
+               }";
+    for (_, value) in std_output(src) {
+        assert_eq!(value, "true");
+    }
 }
 
 #[test]

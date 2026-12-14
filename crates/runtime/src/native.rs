@@ -6,7 +6,7 @@ use std::{
     cell::RefCell,
     fs,
     io::{self, BufRead, Read, Write},
-    sync::OnceLock,
+    sync::{atomic::Ordering::Relaxed, OnceLock},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -420,7 +420,55 @@ pub fn str_value(heap: &mut Heap, s: String) -> Result<Value, String> {
             MAX_STR_LEN
         ));
     }
-    Ok(Value::Str(heap.alloc_str(s.into_boxed_str())))
+    Ok(Value::Str(heap.alloc_str(s)))
+}
+
+// SplitMix64. Only advancing the state needs to be atomic; each worker
+// mixes its own draw independently.
+fn random_word(heap: &Heap) -> u64 {
+    const STEP: u64 = 0x9e3779b97f4a7c15;
+    let mut x = heap
+        .random_state()
+        .fetch_add(STEP, Relaxed)
+        .wrapping_add(STEP);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+fn random_int(heap: &mut Heap, args: &[Value]) -> Result<Value, String> {
+    let [Value::Int(low), Value::Int(high)] = args else {
+        return Err(bad_args("random::int", args));
+    };
+    if low >= high {
+        return Err("random::int requires low < high".into());
+    }
+    let width = high.abs_diff(*low);
+    // Reject the first 2^64 % width words so every residue is equally likely.
+    let skip = width.wrapping_neg() % width;
+    loop {
+        let x = random_word(heap);
+        if x >= skip {
+            return Ok(Value::Int(low.wrapping_add_unsigned(x % width)));
+        }
+    }
+}
+
+macro_rules! math {
+    ($name:ident) => {
+        (concat!("std::math::", stringify!($name)), |_, args| {
+            float_op(stringify!($name), args, f64::$name)
+        })
+    };
+    ($name:ident, $op:ident) => {
+        (
+            concat!("std::math::", stringify!($name)),
+            |_, args| match args {
+                [Value::Float(a), Value::Float(b)] => Ok(Value::Float(a.$op(*b))),
+                _ => Err(bad_args(stringify!($name), args)),
+            },
+        )
+    };
 }
 
 /// The functions the VM implements, by name: the built-ins, and the
@@ -525,6 +573,45 @@ static NATIVES: &[(&str, NativeFn)] = &[
         };
         record(heap.blocking(|| flush(*fd)));
         Ok(Value::Void)
+    }),
+    // ---- Math and random numbers -------------------------------------------
+    math!(sin),
+    math!(cos),
+    math!(tan),
+    math!(asin),
+    math!(acos),
+    math!(atan),
+    math!(atan2, atan2),
+    math!(sinh),
+    math!(cosh),
+    math!(tanh),
+    math!(sqrt),
+    math!(cbrt),
+    math!(hypot, hypot),
+    math!(pow, powf),
+    math!(exp),
+    math!(ln),
+    math!(log, log),
+    math!(log2),
+    math!(log10),
+    math!(abs),
+    math!(floor),
+    math!(ceil),
+    math!(round),
+    math!(trunc),
+    ("std::random::seed", |heap, args| {
+        let [Value::Int(seed)] = args else {
+            return Err(bad_args("random::seed", args));
+        };
+        heap.random_state().store(*seed as u64, Relaxed);
+        Ok(Value::Void)
+    }),
+    ("std::random::int", random_int),
+    ("std::random::float", |heap, _| {
+        // Exactly 53 random bits: conversion to f64 cannot round up to 1.
+        Ok(Value::Float(
+            (random_word(heap) >> 11) as f64 / (1u64 << 53) as f64,
+        ))
     }),
     // ---- Channels (`std::channel`) -------------------------------------------
     // A channel's receiving end is the same channel as its sending end.

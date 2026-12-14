@@ -113,6 +113,7 @@ fn c_bindings_use_the_header_abi_and_work_through_modules() {
 typedef struct { unsigned char r, g, b, a; } Color;
 static Color saved;
 static void save(Color c) { saved = c; }
+static _Bool same_bytes(const char *a, const char *b) { return a == b; }
 static _Bool matches(const char *s, int x, float y, _Bool z) {
     return strcmp(s, "café") == 0 && x == -7 && y == 1.5f && z &&
         saved.r == 255 && saved.g == 2 && saved.b == 3 && saved.a == 128;
@@ -132,6 +133,7 @@ static _Bool wide(const char *first, Color a, Color b, const char *middle,
         r#"
 struct Color { a: u8, r: u8, g: u8, b: u8 }
 extern "sample.h" fn save(c: Color);
+extern "sample.h" fn same_bytes(a: str, b: str) -> bool;
 pub extern "sample.h" fn matches(s: str, x: i32, y: float, z: bool) -> bool;
 pub extern "sample.h" fn high() -> u64;
 pub extern "sample.h" fn low(x: u64) -> i32;
@@ -139,6 +141,11 @@ extern "sample.h" fn wide(first: str, a: Color, b: Color, middle: str, c: Color,
 pub fn init() {
     let color = Color { r: 255, g: 2, b: 3, a: 128 };
     save(color);
+    let label = "café";
+    assert(same_bytes(label, label));
+    let compare = same_bytes;
+    let dynamic = label + "!";
+    assert(compare(dynamic, dynamic));
     // Exercise stack-passed ABI arguments, then the word-array fallback.
     assert(wide("one", color, color, "two", color, color, "three"));
     let indirect = wide;
@@ -189,6 +196,9 @@ static Table table(Row r) { return (Table){ .c.b = r }; }
 static Row lookup(Table t) { return t.c.b; }
 static double sum(Row r) { return r.valid ? r.x + r.y : 0; }
 static double twice(Row r) { return 2*sum(r); }
+typedef struct { int64_t x; uint64_t y; _Bool ok; } Key;
+typedef struct { Key a, b; } Pair;
+static Key choose_key(Pair p, Key fallback) { return p.a.ok ? p.b : fallback; }
 "#,
     )
     .unwrap();
@@ -197,6 +207,9 @@ static double twice(Row r) { return 2*sum(r); }
 struct Row { x: float, y: i32, valid: bool, z: u64 }
 struct Block { a: Row, b: Row, c: Row }
 struct Table { a: Block, b: Block, c: Block }
+struct Key { x: int, y: u64, ok: bool }
+struct Pair { a: Key, b: Key }
+extern "types.h" fn choose_key(p: Pair, fallback: Key) -> Key;
 extern "types.h" fn row(x: float, y: i32, ok: bool, z: u64) -> Row;
 extern "types.h" fn table(r: Row) -> Table;
 extern "types.h" fn lookup(t: Table) -> Row;
@@ -212,6 +225,12 @@ fn main() {
     assert(apply(twice, other) == 4.5);
     let direct = row(1.0, 1, false, 0);
     assert(sum(direct) == 0.0);
+    let a = Key { x: -7, y: 18446744073709551615, ok: true };
+    let b = Key { x: 42, y: 0, ok: false };
+    let pair = Pair { a, b };
+    assert(choose_key(pair, a) == b);
+    let indirect = choose_key;
+    assert(indirect(Pair { a: b, b }, a) == a);
 }
 "#,
     );
@@ -386,6 +405,52 @@ fn same_as_vm(file: &Path, dir: &Dir, args: &[&str], input: &str) {
         "{} compiled (left) and on the VM (right)",
         file.display()
     );
+}
+
+#[test]
+fn math_and_seeded_random_work_on_both_backends() {
+    let dir = Dir::new("math-random");
+    let file = dir.program(
+        r#"
+import std::math;
+import std::random;
+
+fn main() {
+    assert(math::sin(math::radians(90.0)) == 1.0);
+    assert(math::cos(math::TAU) == 1.0);
+    assert((math::degrees(math::atan2(1.0, -1.0)) - 135.0).abs() < 0.000001);
+    assert(math::hypot(3.0, 4.0) == 5.0);
+    assert(math::pow(2.0, 3.0) == 8.0);
+    assert(math::sqrt(-1.0).is_nan());
+    assert(math::lerp(-4.0, 4.0, 0.25) == -2.0);
+    let empty: List<int> = [];
+    assert(random::choice(empty) == None);
+    assert(random::choice(["one"]) == Some("one"));
+    let cards = [1, 2, 3, 4, 5, 6];
+    random::seed(-42);
+    let deck = random::shuffle(cards);
+    assert(deck.sort() == cards);
+    random::seed(-42);
+    assert(random::shuffle(cards) == deck);
+    println(deck, random::bool(), random::float());
+    for i in 0..100 {
+        let n = random::int(-3, 4);
+        assert(n >= -3 && n < 4);
+        let x = random::float();
+        assert(x >= 0.0 && x < 1.0);
+    }
+    println(random::int(-9223372036854775808, 9223372036854775807));
+}
+"#,
+    );
+    let vm = aja().arg(&file).output().unwrap();
+    assert!(
+        vm.status.success(),
+        "{}",
+        String::from_utf8_lossy(&vm.stderr)
+    );
+    let native = Command::new(build(&file, &dir)).output().unwrap();
+    assert_eq!(outcome(&native), outcome(&vm));
 }
 
 /// The examples that print nothing that depends on how long they took or

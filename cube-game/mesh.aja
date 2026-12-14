@@ -1,0 +1,115 @@
+import std::raylib;
+import std::raylib::{Color, Model, Vertex, vec2, vec3, rgb};
+import world::{Cell, cell, sample, SIDE, HEIGHT, AIR};
+
+pub fn palette() -> List<Color> {
+    [raylib::BLANK, rgb(149, 201, 93), rgb(202, 115, 79), rgb(137, 149, 173),
+        rgb(255, 217, 148), rgb(151, 89, 59), rgb(45, 163, 119), rgb(255, 166, 53)]
+}
+
+// Corners are numbered by their x, y, z bits. Wind faces outwards.
+struct Face { step: Cell, corners: List<int>, light: float }
+
+fn faces() -> List<Face> {
+    [Face { step: cell(1, 0, 0), corners: [1, 3, 7, 5], light: -0.26 },
+     Face { step: cell(-1, 0, 0), corners: [0, 4, 6, 2], light: -0.10 },
+     Face { step: cell(0, 1, 0), corners: [2, 6, 7, 3], light: 0.06 },
+     Face { step: cell(0, -1, 0), corners: [0, 1, 5, 4], light: -0.42 },
+     Face { step: cell(0, 0, 1), corners: [4, 5, 7, 6], light: -0.15 },
+     Face { step: cell(0, 0, -1), corners: [0, 2, 3, 1], light: -0.32 }]
+}
+
+// Sample the two sides and diagonal in the air layer just outside the face.
+// The normal axis has no offset; the other two point towards this corner.
+fn occlusion(grid: List<int>, outside: Cell, d: Cell, corner: int) -> int {
+    let x = outside.x;
+    let y = outside.y;
+    let z = outside.z;
+    let dx = if d.x == 0 { (corner & 1) * 2 - 1 } else { 0 };
+    let dy = if d.y == 0 { (corner & 2) - 1 } else { 0 };
+    let dz = if d.z == 0 { (corner >> 2) * 2 - 1 } else { 0 };
+    let a = if dx != 0 { cell(x + dx, y, z) } else { cell(x, y + dy, z) };
+    let b = if dz != 0 { cell(x, y, z + dz) } else { cell(x, y + dy, z) };
+    let side1 = sample(grid, a) != AIR;
+    let side2 = sample(grid, b) != AIR;
+    // Two walls close off the corner even when the diagonal is empty.
+    if side1 && side2 { return 3; }
+    let diagonal = sample(grid, cell(x + dx, y + dy, z + dz)) != AIR;
+    (if side1 || side2 { 1 } else { 0 }) + (if diagonal { 1 } else { 0 })
+}
+
+fn shaded(base: Color, shade: float) -> Color {
+    if shade == 0.0 { base } else { raylib::ColorBrightness(base, -0.15 * shade) }
+}
+
+fn vertex(p: Cell, d: Cell, corner: int, base: Color, shade: int) -> Vertex {
+    let x = p.x + (corner & 1);
+    let y = p.y + ((corner >> 1) & 1);
+    let z = p.z + (corner >> 2);
+    let color = shaded(base, shade.to_float());
+    Vertex { position: vec3(x.to_float(), y.to_float(), z.to_float()),
+        normal: vec3(d.x.to_float(), d.y.to_float(), d.z.to_float()), uv: vec2(0.0, 0.0), color }
+}
+
+pub fn triangles(grid: List<int>, colors: List<Color>) -> List<Vertex> {
+    let sides = faces();
+    var vertices: List<Vertex> = [];
+    for z in 0..SIDE {
+        for x in 0..SIDE {
+            for y in 0..HEIGHT {
+                let p = cell(x, y, z);
+                let kind = sample(grid, p);
+                if kind == AIR { continue; }
+                for face in sides {
+                    let d = face.step;
+                    let outside = cell(x + d.x, y + d.y, z + d.z);
+                    if sample(grid, outside) != AIR { continue; }
+                    let variation = ((x * 37 + z * 17 + y * 13) % 7 - 3).to_float() * 0.012;
+                    // Bake shade under overhangs and tree crowns into the mesh.
+                    var light = face.light + variation;
+                    if d.y == 1 {
+                        for above in (y + 2)..HEIGHT {
+                            if sample(grid, cell(x, above, z)) != AIR {
+                                light = light - 0.21;
+                                break;
+                            }
+                        }
+                    }
+                    let color = raylib::ColorBrightness(colors[kind], light);
+                    let corners = face.corners;
+                    let ao0 = occlusion(grid, outside, d, corners[0]);
+                    let ao1 = occlusion(grid, outside, d, corners[1]);
+                    let ao2 = occlusion(grid, outside, d, corners[2]);
+                    let ao3 = occlusion(grid, outside, d, corners[3]);
+                    let a = vertex(p, d, corners[0], color, ao0);
+                    let b = vertex(p, d, corners[1], color, ao1);
+                    let c = vertex(p, d, corners[2], color, ao2);
+                    let e = vertex(p, d, corners[3], color, ao3);
+                    // A planar gradient gives the same result on either diagonal.
+                    // Otherwise use the mean at the center so neither diagonal
+                    // stretches one corner's shade across the entire face.
+                    vertices = if ao0 + ao2 == ao1 + ao3 {
+                        vertices.push(a).push(b).push(c).push(a).push(c).push(e)
+                    } else {
+                        let mean = (ao0 + ao1 + ao2 + ao3).to_float() * 0.25;
+                        let center = vec3((a.position.x + c.position.x) * 0.5,
+                            (a.position.y + c.position.y) * 0.5,
+                            (a.position.z + c.position.z) * 0.5);
+                        let mid = Vertex { position: center, color: shaded(color, mean), ..a };
+                        vertices.push(a).push(b).push(mid).push(b).push(c).push(mid)
+                            .push(c).push(e).push(mid).push(e).push(a).push(mid)
+                    };
+                }
+            }
+        }
+    }
+    vertices
+}
+
+// GPU resources belong to the render task.
+pub fn upload(vertices: List<Vertex>, shader: raylib::Shader) -> Model {
+    let model = raylib::LoadModelFromMesh(raylib::MeshFromTriangles(vertices));
+    assert(raylib::IsModelValid(model));
+    assert(raylib::SetModelShader(model, shader));
+    model
+}

@@ -310,7 +310,7 @@ pub fn channel_op(table: &Table, tasks: &mut impl Tasks, f: Intrinsic, args: &[V
                     native::set_status(native::OK, String::new());
                     Outcome::Value(v)
                 }
-                None if c.closed => {
+                None if c.closed || matches!(args[1], Value::Bool(false)) => {
                     native::set_status(native::END_OF_INPUT, String::new());
                     Outcome::Value(Value::Void)
                 }

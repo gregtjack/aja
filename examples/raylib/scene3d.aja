@@ -2,14 +2,12 @@
 import std::raylib;
 import std::raylib::{vec3, BoundingBox};
 
-extern "math.h" fn sin(angle: float) -> float;
-extern "math.h" fn cos(angle: float) -> float;
+import std::math::{sin, cos};
 
 fn main() {
     raylib::SetConfigFlags(raylib::FLAG_MSAA_4X_HINT);
     raylib::InitWindow(960, 640, "Aja | Ripple field");
     defer raylib::CloseWindow();
-    raylib::SetTargetFPS(160);
 
     let night = raylib::rgb(13, 19, 35);
     let deep = raylib::rgb(49, 55, 157);
@@ -21,7 +19,16 @@ fn main() {
     var phase = 0.0;
     var paused = false;
 
+    let period = 1.0 / 120.0;
+    var deadline = raylib::GetTime();
     while !raylib::WindowShouldClose() {
+        // Keep a fixed schedule so a late wakeup shortens the next wait.
+        // After a long stall, restart instead of rendering a burst of frames.
+        deadline = deadline + period;
+        let now = raylib::GetTime();
+        if deadline > now { raylib::WaitTime(deadline - now); }
+        else if now - deadline >= period { deadline = now; }
+
         if raylib::IsKeyPressed(raylib::KEY_SPACE) { paused = !paused; }
         if !paused { phase = phase + raylib::GetFrameTime() * 2.5; }
         if raylib::IsMouseButtonDown(raylib::MOUSE_BUTTON_LEFT) {

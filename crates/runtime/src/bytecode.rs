@@ -9,7 +9,11 @@
 //! adds ints or floats, so the compiler emits `AddI` or `AddF` and the VM never
 //! inspects operand types to choose what to do.
 
-use std::{collections::HashMap, fmt, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use crate::ast::{Id, Span};
 
@@ -419,9 +423,29 @@ pub struct Layout {
     pub tag: u32,
     /// A struct's field names; `None` for a variant, whose values are positional.
     pub fields: Option<Vec<Id>>,
+    /// Only needed by inline values, which have room for an index but not
+    /// a pointer. The index is local to this process, never serialized.
+    pub inline_id: OnceLock<u32>,
 }
 
+// Layouts already live for the process lifetime. Register each once; field
+// access and comparisons never need the registry, only printing does.
+static INLINE_LAYOUTS: Mutex<Vec<&'static Layout>> = Mutex::new(Vec::new());
+
 impl Layout {
+    pub(crate) fn inline_id(&'static self) -> u32 {
+        *self.inline_id.get_or_init(|| {
+            let mut layouts = INLINE_LAYOUTS.lock().unwrap();
+            let id = u32::try_from(layouts.len()).expect("too many inline layouts");
+            layouts.push(self);
+            id
+        })
+    }
+
+    pub(crate) fn from_inline_id(id: u32) -> &'static Layout {
+        INLINE_LAYOUTS.lock().unwrap()[id as usize]
+    }
+
     /// The layout `layout`, kept for as long as the program runs, for the
     /// values made with it to point at. Values don't count references to
     /// their layout: every allocation on every thread would change the one

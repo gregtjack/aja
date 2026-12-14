@@ -1,7 +1,7 @@
 //! The VM's garbage-collected heap.
 //!
-//! Every value that isn't a plain scalar (closures, the cells that hold
-//! captured variables, struct and enum values, and strings) lives here and is
+//! Values that aren't scalars or inline structs (closures, the cells that hold
+//! captured variables, boxed structs, enums, and strings) live here and are
 //! referred to by a [`Gc`] handle. The collector is a precise, non-moving mark-and-sweep: the VM
 //! knows exactly where every value is (registers, globals, call frames), so
 //! it marks everything reachable from those roots and frees the rest,
@@ -33,12 +33,12 @@ use std::{
     cell::{Cell, UnsafeCell},
     cmp::Ordering,
     collections::HashSet,
-    hash::{DefaultHasher, Hash, Hasher},
+    hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState},
     ops::Deref,
     ptr::NonNull,
     sync::{
-        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering::Relaxed},
-        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     },
 };
 
@@ -69,6 +69,19 @@ pub struct Closure {
     pub upvalues: Box<[Value]>,
 }
 
+/// Both Aja and C borrow the same immutable bytes. Only strings passed to
+/// C need to be checked for interior NULs, once across all workers.
+struct HeapString {
+    terminated: Box<str>,
+    has_nul: OnceLock<bool>,
+}
+
+impl HeapString {
+    fn text(&self) -> &str {
+        &self.terminated[..self.terminated.len() - 1]
+    }
+}
+
 enum Obj {
     Closure(Closure),
     /// A captured variable.
@@ -76,7 +89,7 @@ enum Obj {
     /// A struct or enum value. Its fields never change after it is made.
     Data(&'static Layout, Box<[Value]>),
     /// A string. Its contents never change after it is made.
-    Str(Box<str>),
+    Str(HeapString),
     /// A list. It never changes after it is made, but shares parts with
     /// the lists made from it.
     List(List),
@@ -156,7 +169,7 @@ impl Obj {
                 Obj::Closure(c) => c.upvalues.len() * size_of::<Value>(),
                 Obj::Cell(_) => 0,
                 Obj::Data(_, fields) => fields.len() * size_of::<Value>(),
-                Obj::Str(s) => s.len(),
+                Obj::Str(s) => s.terminated.len(),
                 Obj::List(l) => l.unshared_bytes(),
                 Obj::Map(m) | Obj::Set(m) => m.unshared_bytes(),
                 Obj::SortedMap(t) | Obj::SortedSet(t) => t.unshared_bytes(),
@@ -329,11 +342,23 @@ impl Table {
         }
     }
 
-    pub fn str(&self, gc: Gc) -> &str {
+    fn string(&self, gc: Gc) -> &HeapString {
         match self.get(gc) {
             Obj::Str(s) => s,
             _ => panic!("internal error: object {gc} is not a string"),
         }
+    }
+
+    pub fn str(&self, gc: Gc) -> &str {
+        self.string(gc).text()
+    }
+
+    pub(crate) fn c_string(&self, gc: Gc) -> Result<*const std::ffi::c_char, String> {
+        let s = self.string(gc);
+        if *s.has_nul.get_or_init(|| s.text().as_bytes().contains(&0)) {
+            return Err("a C string cannot contain a NUL byte".into());
+        }
+        Ok(s.terminated.as_ptr().cast())
     }
 
     pub fn list(&self, gc: Gc) -> &List {
@@ -379,6 +404,11 @@ impl Table {
         let mut work = vec![(a.clone(), b.clone())];
         while let Some((a, b)) = work.pop() {
             let same = match (&a, &b) {
+                (Value::Inline(x, a), Value::Inline(y, b)) => {
+                    // Preserve NaN and signed-zero semantics.
+                    work.extend(x.fields(a).zip(y.fields(b)));
+                    true
+                }
                 (Value::Data(x), Value::Data(y)) => {
                     let ((lx, fx), (ly, fy)) = (self.data(*x), self.data(*y));
                     if lx.tag != ly.tag {
@@ -472,6 +502,15 @@ impl Table {
                 Work::Values(a, b) => (a, b),
             };
             let order = match (&a, &b) {
+                (Value::Inline(x, a), Value::Inline(y, b)) => {
+                    work.extend(
+                        x.fields(a)
+                            .zip(y.fields(b))
+                            .rev()
+                            .map(|(x, y)| Work::Values(x, y)),
+                    );
+                    Ordering::Equal
+                }
                 (Value::Data(x), Value::Data(y)) if x == y => Ordering::Equal,
                 (Value::Data(x), Value::Data(y)) => {
                     let ((lx, fx), (ly, fy)) = (self.data(*x), self.data(*y));
@@ -560,6 +599,11 @@ impl Table {
                     h.write_u8(3);
                     self.str(*gc).hash(&mut h);
                 }
+                Value::Inline(shape, words) => {
+                    h.write_u8(4);
+                    h.write_u32(0); // Struct tag, as for boxed data.
+                    work.extend(shape.fields(words).rev());
+                }
                 Value::Data(gc) => {
                     let (layout, fields) = self.data(*gc);
                     h.write_u8(4);
@@ -634,6 +678,22 @@ impl Table {
                     Value::Str(gc) if quote => format!("{:?}", self.str(*gc)),
                     Value::Cell(gc) => {
                         stack.push(Item::Value(self.cell(*gc), quote));
+                        continue;
+                    }
+                    Value::Inline(shape, words) => {
+                        let layout = shape.layout();
+                        out.push_str(&layout.name);
+                        out.push_str(" { ");
+                        let names = layout.fields.as_ref().unwrap();
+                        for (i, field) in shape.fields(words).enumerate() {
+                            if i > 0 {
+                                out.push_str(", ");
+                            }
+                            out.push_str(&names[i]);
+                            out.push_str(": ");
+                            out.push_str(&self.show(&field, true));
+                        }
+                        out.push_str(" }");
                         continue;
                     }
                     Value::Data(gc) => {
@@ -748,6 +808,8 @@ impl Table {
 /// What the views of a heap share: the objects, and which slots are free.
 struct Store {
     table: Table,
+    /// One random stream per program, even when tasks migrate between workers.
+    random: AtomicU64,
     slots: Mutex<Slots>,
     /// The bytes the objects that survived the last collection use, plus
     /// the [`Obj::size`] of each object allocated since, as the views have
@@ -828,6 +890,7 @@ impl Heap {
         let table = Table::reserve();
         let store = Arc::new(Store {
             table,
+            random: AtomicU64::new(RandomState::new().hash_one(0_u64)),
             slots: Mutex::new(Slots {
                 len: 0,
                 usable: 0,
@@ -839,6 +902,10 @@ impl Heap {
             live: AtomicIsize::new(0),
         });
         Heap::view(store, false)
+    }
+
+    pub(crate) fn random_state(&self) -> &AtomicU64 {
+        &self.store.random
     }
 
     fn view(store: Arc<Store>, stress: bool) -> Heap {
@@ -946,9 +1013,14 @@ impl Heap {
     }
 
     /// A new string. Longer than [`MAX_STR_LEN`] is the caller's error to report.
-    pub fn alloc_str(&mut self, s: Box<str>) -> Gc {
+    pub fn alloc_str(&mut self, mut s: String) -> Gc {
         debug_assert!(s.len() <= MAX_STR_LEN);
-        self.alloc(Obj::Str(s))
+        s.reserve_exact(1);
+        s.push('\0');
+        self.alloc(Obj::Str(HeapString {
+            terminated: s.into_boxed_str(),
+            has_nul: OnceLock::new(),
+        }))
     }
 
     pub fn alloc_list(&mut self, list: List) -> Gc {
@@ -1255,13 +1327,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn c_strings_borrow_the_aja_bytes() {
+        let mut heap = Heap::new();
+        for text in ["", "héllo"] {
+            let gc = heap.alloc_str(text.into());
+            let ptr = heap.c_string(gc).unwrap();
+            assert_eq!(ptr, heap.str(gc).as_ptr().cast());
+            assert_eq!(ptr, heap.c_string(gc).unwrap());
+            assert_eq!(
+                unsafe { std::ffi::CStr::from_ptr(ptr) }.to_bytes(),
+                text.as_bytes()
+            );
+        }
+        let gc = heap.alloc_str("a\0".into());
+        assert_eq!(heap.str(gc), "a\0");
+        assert!(heap.c_string(gc).is_err());
+    }
+
+    #[test]
     fn objects_stay_where_they_are_as_the_heap_grows() {
         let mut heap = Heap::new();
         let first = heap.alloc_str("first".into());
         let reader: Table = *heap;
         let at: *const str = reader.str(first);
         for i in 0..3 * GROWTH {
-            heap.alloc_str(i.to_string().into());
+            heap.alloc_str(i.to_string());
         }
         assert!(std::ptr::eq(at, reader.str(first)));
         assert_eq!(reader.str(first), "first");
@@ -1274,8 +1364,8 @@ mod tests {
         let mut b = a.share();
         let mut made = Vec::new();
         for i in 0..3 * TAKE {
-            made.push((a.alloc_str(format!("a{i}").into()), format!("a{i}")));
-            made.push((b.alloc_str(format!("b{i}").into()), format!("b{i}")));
+            made.push((a.alloc_str(format!("a{i}")), format!("a{i}")));
+            made.push((b.alloc_str(format!("b{i}")), format!("b{i}")));
         }
         let mut handles: Vec<Gc> = made.iter().map(|(gc, _)| *gc).collect();
         handles.sort_unstable_by_key(|gc| gc.0);

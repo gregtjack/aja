@@ -237,6 +237,7 @@ impl Compiler {
                     name: name.to_string(),
                     tag: 0,
                     fields: Some(fields.clone()),
+                    inline_id: Default::default(),
                 });
                 self.data
                     .insert(name.clone(), DataDef::Struct { layout, fields });
@@ -251,6 +252,7 @@ impl Compiler {
                             name: prelude::variant_display(name, &v.name),
                             tag: tag as u32,
                             fields: None,
+                            inline_id: Default::default(),
                         });
                         (v.name.clone(), layout)
                     })
@@ -273,6 +275,7 @@ impl Compiler {
                     name: String::new(),
                     tag: 0,
                     fields: None,
+                    inline_id: Default::default(),
                 })
             })
             .clone()

@@ -1,0 +1,47 @@
+// Floating-point math. Angles are in radians.
+//     import std::math;
+//     let height = math::sin(math::PI / 2.0);
+
+pub const PI: float = 3.141592653589793;
+pub const TAU: float = 6.283185307179586;
+pub const E: float = 2.718281828459045;
+pub const SQRT_2: float = 1.4142135623730951;
+
+pub fn radians(degrees: float) -> float { degrees * (PI / 180.0) }
+pub fn degrees(radians: float) -> float { radians * (180.0 / PI) }
+
+pub native fn sin(x: float) -> float;
+pub native fn cos(x: float) -> float;
+pub native fn tan(x: float) -> float;
+pub native fn asin(x: float) -> float;
+pub native fn acos(x: float) -> float;
+pub native fn atan(x: float) -> float;
+// The angle of (x, y) from the positive x axis, in -PI..=PI.
+pub native fn atan2(y: float, x: float) -> float;
+pub native fn sinh(x: float) -> float;
+pub native fn cosh(x: float) -> float;
+pub native fn tanh(x: float) -> float;
+
+pub native fn sqrt(x: float) -> float;
+pub native fn cbrt(x: float) -> float;
+pub native fn hypot(x: float, y: float) -> float;
+pub native fn pow(base: float, exponent: float) -> float;
+pub native fn exp(x: float) -> float;
+pub native fn ln(x: float) -> float;
+pub native fn log(x: float, base: float) -> float;
+pub native fn log2(x: float) -> float;
+pub native fn log10(x: float) -> float;
+
+pub native fn abs(x: float) -> float;
+pub native fn floor(x: float) -> float;
+pub native fn ceil(x: float) -> float;
+pub native fn round(x: float) -> float;
+pub native fn trunc(x: float) -> float;
+pub fn min(a: float, b: float) -> float { a.min(b) }
+pub fn max(a: float, b: float) -> float { a.max(b) }
+pub fn clamp(x: float, low: float, high: float) -> float { x.max(low).min(high) }
+
+// Linear interpolation. Values of t outside 0..=1 extrapolate.
+pub fn lerp(a: float, b: float, t: float) -> float {
+    if t == 0.0 { a } else if t == 1.0 { b } else { (1.0 - t) * a + t * b }
+}

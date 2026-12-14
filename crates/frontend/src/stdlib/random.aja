@@ -1,0 +1,31 @@
+// Pseudorandom values for games and simulations. Tasks share one stream.
+//     import std::random;
+//     let die = random::int(1, 7);
+
+// Reset the stream. The same seed and call order reproduce the same draws.
+pub native fn seed(value: int);
+
+// Uniform in low..high (high excluded). Requires low < high.
+pub native fn int(low: int, high: int) -> int;
+
+// Uniform in [0, 1).
+pub native fn float() -> float;
+
+pub fn bool() -> bool { float() < 0.5 }
+
+// Pick a list element uniformly, or None for an empty list.
+pub fn choice<T>(items: List<T>) -> Option<T> {
+    if items.is_empty() { None } else { Some(items[int(0, items.len())]) }
+}
+
+// Fisher-Yates: choose each remaining position once, from back to front.
+pub fn shuffle<T>(items: List<T>) -> List<T> {
+    var result = items;
+    var n = items.len();
+    while n > 1 {
+        let j = int(0, n);
+        n = n - 1;
+        if j != n { result = result.set(n, result[j]).set(j, result[n]); }
+    }
+    result
+}

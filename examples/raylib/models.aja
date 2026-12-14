@@ -2,8 +2,7 @@
 import std::raylib;
 import std::raylib::{vec2, vec3, Vertex, Model};
 
-extern "math.h" fn sin(angle: float) -> float;
-extern "math.h" fn cos(angle: float) -> float;
+import std::math::{sin, cos, TAU};
 
 fn vertex(x: float, z: float, color: raylib::Color) -> Vertex {
     Vertex {
@@ -18,8 +17,8 @@ fn disk() -> Model {
     let rim = raylib::rgb(18, 22, 47);
     var vertices: List<Vertex> = [];
     for i in 0..48 {
-        let a = i.to_float() * 6.283185307 / 48.0;
-        let b = (i + 1).to_float() * 6.283185307 / 48.0;
+        let a = i.to_float() * TAU / 48.0;
+        let b = (i + 1).to_float() * TAU / 48.0;
         vertices = vertices.push(center)
             .push(vertex(3.0 * sin(a), 3.0 * cos(a), rim))
             .push(vertex(3.0 * sin(b), 3.0 * cos(b), rim));
@@ -61,7 +60,7 @@ fn main() {
         raylib::ClearBackground(raylib::rgb(10, 12, 28));
         raylib::BeginMode3D(camera);
         raylib::DrawModel(stage, origin, 1.0, raylib::WHITE);
-        let pos = vec3(0.0, 1.1 + 0.12 * sin(time * 6.283185307), 0.0);
+        let pos = vec3(0.0, 1.1 + 0.12 * sin(time * TAU), 0.0);
         raylib::DrawModelEx(butterfly, pos, vec3(0.0, 1.0, 0.0), 15.0 * sin(time),
             vec3(1.0, 1.0, 1.0), raylib::WHITE);
         raylib::EndMode3D();

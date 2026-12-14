@@ -1,0 +1,55 @@
+import world;
+import world::{cell, origin, sample, SIDE, HEIGHT};
+
+test "negative coordinates belong to the chunk below them" {
+    assert(origin(-1, -SIDE) == world::Key { x: -SIDE, z: -SIDE });
+    assert(origin(-SIDE - 1, 0).x == -2 * SIDE);
+}
+
+test "replacing packed blocks preserves every other height after reload" {
+    let key = origin(3, 5);
+    var grid = world::load(world::empty(), key);
+    for y in 1..HEIGHT { grid = world::edit(grid, cell(3, y, 5), y % 8); }
+    grid = world::edit(grid, cell(3, 7, 5), world::AIR);
+    grid = world::load(world::unload(grid, key), key);
+    assert(world::block(grid, cell(3, 0, 5)) == world::ROCK);
+    for y in 1..HEIGHT {
+        let expected = if y == 7 { world::AIR } else { y % 8 };
+        assert(world::block(grid, cell(3, y, 5)) == expected);
+    }
+}
+
+test "neighboring chunks agree on both sides of their shared boundaries" {
+    var grid = world::empty();
+    for z in -1..2 {
+        for x in -1..2 { grid = world::load(grid, origin(x * SIDE, z * SIDE)); }
+    }
+    let middle = grid.loaded.get(origin(0, 0)).unwrap_or([]);
+    for z in -1..(SIDE + 1) {
+        for x in -1..(SIDE + 1) {
+            if x >= 0 && x < SIDE && z >= 0 && z < SIDE { continue; }
+            for y in 0..HEIGHT {
+                let p = cell(x, y, z);
+                assert(sample(middle, p) == world::block(grid, p));
+            }
+        }
+    }
+}
+
+test "corner edits survive eviction and reach diagonal neighbors loaded later" {
+    let key = origin(-1, -1);
+    var grid = world::load(world::empty(), key);
+    let added = cell(-1, HEIGHT - 1, -1);
+    let dug = cell(-1, 1, -1);
+    grid = world::edit(grid, added, world::GOLD);
+    grid = world::edit(grid, dug, world::AIR);
+    grid = world::unload(grid, key);
+    assert(grid.loaded.is_empty());
+    grid = world::load(grid, origin(0, 0));
+    let diagonal = grid.loaded.get(origin(0, 0)).unwrap_or([]);
+    assert(sample(diagonal, added) == world::GOLD);
+    assert(sample(diagonal, dug) == world::AIR);
+    grid = world::load(grid, key);
+    assert(world::block(grid, added) == world::GOLD);
+    assert(world::block(grid, dug) == world::AIR);
+}

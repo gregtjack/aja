@@ -1,0 +1,121 @@
+import std::math::{sin, cos};
+import std::raylib;
+import std::raylib::{Vector3, vec3};
+import world::{Cell, cell, block, Grid, HEIGHT, AIR};
+
+pub struct Player {
+    pub eye: Vector3, pub yaw: float, pub pitch: float,
+    velocity: float, grounded: bool, pub flying: bool,
+}
+
+pub fn start() -> Player {
+    Player { eye: vec3(18.5, 4.62, 28.5), yaw: -0.44, pitch: -0.24,
+        velocity: 0.0, grounded: true, flying: false }
+}
+
+pub fn direction(p: Player) -> Vector3 {
+    vec3(sin(p.yaw) * cos(p.pitch), sin(p.pitch), -cos(p.yaw) * cos(p.pitch))
+}
+
+fn voxel(x: float) -> int { x.floor().to_int() }
+
+fn lower(eye: Vector3) -> Cell {
+    cell(voxel(eye.x - 0.28), voxel(eye.y - 1.62), voxel(eye.z - 0.28))
+}
+
+fn upper(eye: Vector3) -> Cell {
+    cell(voxel(eye.x + 0.28), voxel(eye.y + 0.18), voxel(eye.z + 0.28))
+}
+
+pub fn overlaps(eye: Vector3, p: Cell) -> bool {
+    let a = lower(eye);
+    let b = upper(eye);
+    p.x >= a.x && p.x <= b.x && p.y >= a.y && p.y <= b.y && p.z >= a.z && p.z <= b.z
+}
+
+fn clear(grid: Grid, eye: Vector3) -> bool {
+    let a = lower(eye);
+    let b = upper(eye);
+    if eye.y > HEIGHT.to_float() + 6.0 {
+        return false;
+    }
+    for x in a.x..(b.x + 1) {
+        for z in a.z..(b.z + 1) {
+            for y in a.y..(b.y + 1) {
+                if block(grid, cell(x, y, z)) != AIR { return false; }
+            }
+        }
+    }
+    true
+}
+
+fn key(code: i32) -> float { if raylib::IsKeyDown(code) { 1.0 } else { 0.0 } }
+
+pub fn move_player(grid: Grid, p: Player, dt: float) -> Player {
+    let mouse = raylib::GetMouseDelta();
+    let yaw = p.yaw + mouse.x * 0.0026;
+    let pitch = (p.pitch - mouse.y * 0.0026).max(-1.54).min(1.54);
+    let flying = p.flying != raylib::IsKeyPressed(raylib::KEY_F);
+    let forward = key(raylib::KEY_W) - key(raylib::KEY_S);
+    let right = key(raylib::KEY_D) - key(raylib::KEY_A);
+    let speed = if !flying { 5.0 }
+        else if raylib::IsKeyDown(raylib::KEY_LEFT_CONTROL) { 24.0 }
+        else { 8.0 };
+    let distance = speed * dt / (forward * forward + right * right).sqrt().max(1.0);
+    let dx = (forward * sin(yaw) + right * cos(yaw)) * distance;
+    let dz = (right * sin(yaw) - forward * cos(yaw)) * distance;
+    var velocity = if flying { (key(raylib::KEY_SPACE) - key(raylib::KEY_LEFT_SHIFT)) * speed }
+        else if p.flying { 0.0 }
+        else if p.grounded && raylib::IsKeyPressed(raylib::KEY_SPACE) { 8.4 }
+        else { (p.velocity - 23.0 * dt).max(-20.0) };
+
+    // Resolve axes separately so walking into an edge slides along it.
+    var eye = p.eye;
+    let x = vec3(eye.x + dx, eye.y, eye.z);
+    if clear(grid, x) { eye = x; }
+    let z = vec3(eye.x, eye.y, eye.z + dz);
+    if clear(grid, z) { eye = z; }
+    let y = vec3(eye.x, eye.y + velocity * dt, eye.z);
+    var grounded = false;
+    if clear(grid, y) { eye = y; }
+    else {
+        grounded = velocity < 0.0;
+        if grounded { eye = vec3(eye.x, (eye.y - 1.62).floor() + 1.62001, eye.z); }
+        velocity = 0.0;
+    }
+    Player { eye, yaw, pitch, velocity, grounded, flying }
+}
+
+pub struct Hit { pub target: Cell, pub adjacent: Cell }
+
+fn step(d: float) -> int { if d < 0.0 { -1 } else { 1 } }
+fn stride(d: float) -> float { if d == 0.0 { 1000.0 } else { 1.0 / d.abs() } }
+fn first(x: float, d: float) -> float {
+    if d == 0.0 { return 1000.0; }
+    let part = x - x.floor();
+    if d < 0.0 { part / -d } else { (1.0 - part) / d }
+}
+
+// Grid traversal: cross the closest voxel boundary, remembering the air
+// cell on the other side of the face for placement.
+pub fn pick(grid: Grid, eye: Vector3, d: Vector3) -> Option<Hit> {
+    var p = cell(voxel(eye.x), voxel(eye.y), voxel(eye.z));
+    var x = first(eye.x, d.x);
+    var y = first(eye.y, d.y);
+    var z = first(eye.z, d.z);
+    while x.min(y).min(z) <= 8.0 {
+        let adjacent = p;
+        if x <= y && x <= z {
+            p = cell(p.x + step(d.x), p.y, p.z);
+            x = x + stride(d.x);
+        } else if y <= z {
+            p = cell(p.x, p.y + step(d.y), p.z);
+            y = y + stride(d.y);
+        } else {
+            p = cell(p.x, p.y, p.z + step(d.z));
+            z = z + stride(d.z);
+        }
+        if block(grid, p) != AIR { return Some(Hit { target: p, adjacent }); }
+    }
+    None
+}

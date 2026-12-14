@@ -514,9 +514,9 @@ pub struct Worker {
     /// Its place in [`Runtime::seats`].
     seat: usize,
     heap: Heap,
-    // Direct C calls cannot yield between preparing the first string and
-    // releasing the last one. The allocated bytes stay put as owners move.
-    c_strings: smallvec::SmallVec<[std::ffi::CString; 2]>,
+    /// Direct C calls consume all fields of a scalar leaf before asking
+    /// for the next struct. Boxed parents retain their own field arrays.
+    c_scalars: [Value; 3],
     /// The running task's stack, and the task.
     stack: Stack,
     task: TaskId,
@@ -1298,13 +1298,20 @@ pub unsafe extern "C" fn aja_rt_safepoint(cx: *mut Context, top: *const Value, f
     safepoint(cx, top, flags as i64 & layout::IN_DEFERRED != 0)
 }
 
-/// A direct C call can borrow the field array until the next safepoint.
+/// Borrow fields until the next field request or safepoint.
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_c_fields(cx: *mut Context, obj: *const Value) -> *const Value {
-    let Value::Data(gc) = &*obj else {
-        internal_error("Data", &*obj)
-    };
-    worker(cx).heap.data(*gc).1.as_ptr()
+    let w = worker(cx);
+    match &*obj {
+        Value::Data(gc) => w.heap.data(*gc).1.as_ptr(),
+        Value::Inline(shape, words) => {
+            for (slot, value) in w.c_scalars.iter_mut().zip(shape.fields(words)) {
+                *slot = value;
+            }
+            w.c_scalars.as_ptr()
+        }
+        _ => internal_error("Data", &*obj),
+    }
 }
 
 #[no_mangle]
@@ -1313,23 +1320,13 @@ pub unsafe extern "C" fn aja_rt_c_string(cx: *mut Context, obj: *const Value) ->
         internal_error("Str", &*obj)
     };
     let w = worker(cx);
-    match crate::foreign::c_string(&w.heap, *gc) {
-        Ok(s) => {
-            let ptr = s.as_ptr();
-            w.c_strings.push(s);
-            ptr
-        }
+    match w.heap.c_string(*gc) {
+        Ok(ptr) => ptr,
         Err(message) => {
-            w.c_strings.clear();
             w.fail(message);
             std::ptr::null()
         }
     }
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn aja_rt_c_strings_done(cx: *mut Context) {
-    worker(cx).c_strings.clear();
 }
 
 /// Reconstruct a direct C call's struct result and root it before collecting.
@@ -1637,9 +1634,14 @@ pub unsafe extern "C" fn aja_rt_new_data(
     top: *const Value,
 ) {
     let w = worker(cx);
-    let fields: Box<[Value]> = std::slice::from_raw_parts(start, count as usize).into();
-    w.collect_if_wanted(fields.len() * size_of::<Value>(), top);
     let layout = w.runtime.layouts[layout as usize];
+    let fields = std::slice::from_raw_parts(start, count as usize);
+    if let Some(value) = Value::inline(layout, fields) {
+        dst.write(value);
+        return;
+    }
+    let fields: Box<[Value]> = fields.into();
+    w.collect_if_wanted(fields.len() * size_of::<Value>(), top);
     dst.write(Value::Data(w.heap.alloc_data(layout, fields)));
 }
 
@@ -1689,10 +1691,7 @@ pub unsafe extern "C" fn aja_rt_get_field(
     obj: *const Value,
     index: u64,
 ) {
-    let Value::Data(data) = &*obj else {
-        internal_error("Data", &*obj);
-    };
-    dst.write(worker(cx).heap.data(*data).1[index as usize].clone());
+    dst.write((*obj).field(&worker(cx).heap, index as usize));
 }
 
 /// Whether the enum value in `obj` is the variant numbered `tag`: 1 or 0.
@@ -1726,7 +1725,9 @@ pub unsafe extern "C" fn aja_rt_add_str(
         w.fail(message);
         return 1;
     }
-    let s = [a, b].concat().into_boxed_str();
+    let mut s = String::with_capacity(a.len() + b.len() + 1);
+    s.push_str(a);
+    s.push_str(b);
     // The operands are still in their registers.
     w.collect_if_wanted(s.len(), top);
     dst.write(Value::Str(w.heap.alloc_str(s)));
@@ -1902,7 +1903,7 @@ unsafe fn run(
                 runtime: rt,
                 seat,
                 heap: view,
-                c_strings: Default::default(),
+                c_scalars: [const { Value::Void }; 3],
                 stack: Stack::default(),
                 task: 0,
                 locked: None,
@@ -2208,7 +2209,7 @@ fn load(meta: Meta, code: &[usize], enter: Enter, threads: usize) -> (Runtime, H
         if n >= literals.len() {
             literals.resize(n + 1, Value::Void);
         }
-        literals[n] = Value::Str(heap.alloc_str(s.into_boxed_str()));
+        literals[n] = Value::Str(heap.alloc_str(s));
     }
 
     let layouts = meta
@@ -2218,6 +2219,7 @@ fn load(meta: Meta, code: &[usize], enter: Enter, threads: usize) -> (Runtime, H
             Layout::pin(&Arc::new(Layout {
                 name: l.name,
                 tag: l.tag,
+                inline_id: Default::default(),
                 fields: l
                     .fields
                     .map(|fields| fields.into_iter().map(Id::from).collect()),

@@ -81,7 +81,17 @@ impl<T> Receiver<T> {
     // The next value, waiting for one, or `None` once the channel is closed
     // and every value sent has been received.
     pub fn recv(self) -> Option<T> {
-        let value = take(self);
+        self.receive(true)
+    }
+
+    // Take a value if one is ready, or None without waiting. An empty
+    // channel gives None whether or not its sender has closed it.
+    pub fn try_recv(self) -> Option<T> {
+        self.receive(false)
+    }
+
+    fn receive(self, wait: bool) -> Option<T> {
+        let value = take(self, wait);
         if native::status() == 0 {
             Some(value)
         } else {
@@ -107,6 +117,5 @@ native fn receiver<T>(tx: Sender<T>) -> Receiver<T>;
 // Send `value` on `tx`. The status is 1 if the channel is closed.
 native fn put<T>(tx: Sender<T>, value: T);
 
-// The next value from `rx`. The status is 1 if the channel is closed and
-// empty, and then the value is meaningless.
-native fn take<T>(rx: Receiver<T>) -> T;
+// Status 1 means no value was available and the return value is unused.
+native fn take<T>(rx: Receiver<T>, wait: bool) -> T;

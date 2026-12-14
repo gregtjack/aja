@@ -1,0 +1,192 @@
+// From the project root: cargo run --release -p aja -- run -lraylib cube-game/main.aja
+import std::raylib;
+import std::task;
+import std::time;
+import std::time::{Duration};
+import std::raylib::{Color, Vector2, vec2, vec3, rgb, rgba, DrawRectangle, DrawText};
+import world;
+import mesh;
+import player;
+import stream;
+
+extern "raylib.h" fn SetTraceLogLevel(level: i32);
+const LOG_WARNING: i32 = 4;
+
+const TARGET_FPS: int = 120;
+const SAMPLES: int = 50;
+
+fn draw_fps(label: str, graph: bool, history: List<int>, next: int) {
+    let x = raylib::GetScreenWidth() - 140;
+    DrawRectangle(x, 16, 124, if graph { 86 } else { 36 }, rgba(26, 34, 54, 205));
+    DrawText(label, x + 62 - raylib::MeasureText(label, 20) / 2, 24, 20, raylib::WHITE);
+    if !graph { return; }
+
+    // Fixed scale: the top is the target and the middle guide is half of it.
+    let guide = rgba(255, 255, 255, 80);
+    DrawRectangle(x + 12, 52, 100, 1, guide);
+    DrawRectangle(x + 12, 72, 100, 1, guide);
+    let green = rgb(120, 234, 177);
+    let amber = rgb(255, 193, 100);
+    for i in 0..SAMPLES {
+        let fps = history[(next + i) % SAMPLES];
+        let h = (fps * 40 / TARGET_FPS).min(40).to_i32();
+        if h > 0 {
+            DrawRectangle(x + 12 + i.to_i32() * 2, 92 - h, 2, h, if h < 20 { amber } else { green });
+        }
+    }
+}
+
+fn quad(a: Vector2, b: Vector2, c: Vector2, d: Vector2, color: Color) {
+    raylib::DrawTriangle(a, b, c, color);
+    raylib::DrawTriangle(a, c, d, color);
+}
+
+fn icon(x: float, y: float, color: Color) {
+    let l = vec2(x - 13.0, y - 7.0);
+    let r = vec2(x + 13.0, y - 7.0);
+    let mid = vec2(x, y);
+    let bottom = vec2(x, y + 15.0);
+    quad(l, mid, r, vec2(x, y - 14.0), raylib::ColorBrightness(color, 0.16));
+    quad(l, vec2(x - 13.0, y + 8.0), bottom, mid, color);
+    quad(mid, bottom, vec2(x + 13.0, y + 8.0), r, raylib::ColorBrightness(color, -0.28));
+}
+
+fn hud(colors: List<Color>, selected: int, flying: bool) {
+    let cx = raylib::GetScreenWidth() / 2;
+    let cy = raylib::GetScreenHeight() / 2;
+    let ink = rgba(26, 34, 54, 205);
+    DrawRectangle(cx - 9, cy - 2, 18, 4, ink);
+    DrawRectangle(cx - 2, cy - 9, 4, 18, ink);
+    DrawRectangle(cx - 8, cy - 1, 16, 2, raylib::WHITE);
+    DrawRectangle(cx - 1, cy - 8, 2, 16, raylib::WHITE);
+    let y = raylib::GetScreenHeight() - 51;
+    for i in 1..colors.len() {
+        let x = cx + (i.to_i32() - 4) * 54;
+        if i == selected { DrawRectangle(x - 26, y - 26, 52, 52, rgb(255, 242, 182)); }
+        DrawRectangle(x - 23, y - 23, 46, 46, ink);
+        icon(x.to_float(), y.to_float(), colors[i]);
+    }
+    DrawRectangle(16, 16, 304, if flying { 94 } else { 68 }, ink);
+    DrawText(if flying { "FLY   /   Space up   Shift down" } else { "WALK   /   Space to jump" }, 29, 28, 20, raylib::WHITE);
+    DrawText("F  switch    L/R  dig/build", 29, 54, 20, rgb(255, 228, 157));
+    if flying {
+        let boosting = raylib::IsKeyDown(raylib::KEY_LEFT_CONTROL);
+        DrawText("Left Ctrl   /   3x speed", 29, 80, 20, if boosting { rgb(120, 234, 177) } else { raylib::WHITE });
+    }
+}
+
+fn clouds(eye: raylib::Vector3) {
+    let cx = (eye.x / 24.0).floor().to_int();
+    let cz = (eye.z / 24.0).floor().to_int();
+    for row in (cz - 2)..(cz + 3) {
+        for col in (cx - 2)..(cx + 3) {
+            let x = (col * 24 + ((row * 13) & 15)).to_float() - eye.x;
+            let z = (row * 24 + ((col * 7) & 15)).to_float() - eye.z;
+            let y = 25.0 + ((row + col) & 3).to_float() * 2.0 - eye.y;
+            raylib::DrawCube(vec3(x, y, z), 10.0, 1.6, 4.0, rgb(236, 246, 255));
+            raylib::DrawCube(vec3(x + 1.0, y + 1.0, z), 5.0, 2.0, 3.8, raylib::WHITE);
+        }
+    }
+}
+
+fn main() {
+    task::scope(fn(scope) { play(scope); });
+}
+
+fn play(scope: task::Scope) {
+    // Streaming otherwise prints several GPU upload/unload messages per tile.
+    SetTraceLogLevel(LOG_WARNING);
+    raylib::SetConfigFlags(raylib::FLAG_MSAA_4X_HINT | raylib::FLAG_WINDOW_RESIZABLE);
+    raylib::InitWindow(1152, 720, "Sunvale | Cube Game");
+    defer raylib::CloseWindow();
+    raylib::SetWindowMinSize(480, 320);
+    let colors = mesh::palette();
+    var selected = world::GRASS;
+    var p = player::start();
+    var scene = stream::start(scope, p.eye, colors);
+    raylib::DisableCursor();
+    defer raylib::EnableCursor();
+    var ready = false;
+    var graph = false;
+    var history = List::repeat(0, SAMPLES);
+    var next = 0;
+    var label = "-- FPS";
+    var frames = 0;
+    var start = raylib::GetTime();
+    let period = 1.0 / TARGET_FPS.to_float();
+    var deadline = start;
+
+    while !raylib::WindowShouldClose() {
+        if raylib::IsKeyPressed(raylib::KEY_G) { graph = !graph; }
+        // Count completed frames against real time, before the physics clamp.
+        if ready { frames = frames + 1; }
+        let now = raylib::GetTime();
+        if now - start >= 0.2 {
+            let fps = (frames.to_float() / (now - start)).round().to_int();
+            label = "{fps} FPS";
+            history = history.set(next, fps);
+            next = (next + 1) % SAMPLES;
+            start = now;
+            frames = 0;
+        }
+        let dt = raylib::GetFrameTime().min(0.033);
+        // Capturing the cursor can report a full half-window mouse delta.
+        if ready { p = player::move_player(scene.grid, p, dt); }
+        ready = true;
+        let d = player::direction(p);
+        let eye = p.eye;
+        scene = stream::advance(scene, eye);
+        let camera = raylib::camera3d(vec3(0.0, 0.0, 0.0), d, 68.0);
+        let count = colors.len() - 1;
+        let wheel = raylib::GetMouseWheelMove();
+        if wheel > 0.0 { selected = (selected + count - 2) % count + 1; }
+        if wheel < 0.0 { selected = selected % count + 1; }
+        for i in 1..colors.len() {
+            if raylib::IsKeyPressed(raylib::KEY_ZERO + i.to_i32()) { selected = i; }
+        }
+
+        let hit = player::pick(scene.grid, eye, d);
+        match hit {
+            Some(h) => {
+                let dig = raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_LEFT);
+                let place = raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_RIGHT);
+                let at = if dig { h.target } else { h.adjacent };
+                if (dig || place) && at.y > 0 && at.y < world::HEIGHT && !player::overlaps(eye, at) {
+                    scene = stream::edit(scene, at, if dig { world::AIR } else { selected });
+                }
+            }
+            None => {},
+        };
+
+        raylib::BeginDrawing();
+        raylib::ClearBackground(raylib::SKYBLUE);
+        raylib::DrawRectangleGradientV(0, 0, raylib::GetScreenWidth(), raylib::GetScreenHeight(),
+            rgb(95, 185, 241), rgb(249, 246, 218));
+        raylib::BeginMode3D(camera);
+        clouds(eye);
+        stream::draw(scene, eye);
+        match hit {
+            Some(h) => {
+                let t = h.target;
+                let center = vec3(t.x.to_float() + 0.5 - eye.x, t.y.to_float() + 0.5 - eye.y,
+                    t.z.to_float() + 0.5 - eye.z);
+                raylib::DrawCubeWires(center, 1.006, 1.006, 1.006, rgb(42, 39, 58));
+            }
+            None => {},
+        };
+        raylib::EndMode3D();
+        hud(colors, selected, p.flying);
+        draw_fps(label, graph, history, next);
+        // Pace presentation, not the start of simulation. Chunk uploads and
+        // drawing consume the budget before we yield spare time to generation.
+        deadline = deadline + period;
+        let spare = deadline - raylib::GetTime();
+        if spare > 0.0 {
+            if spare > 0.001 { time::sleep_for(Duration::from_secs_float(spare - 0.001)); }
+            let remaining = deadline - raylib::GetTime();
+            if remaining > 0.0 { raylib::WaitTime(remaining); }
+        } else if spare <= -period { deadline = raylib::GetTime(); }
+        raylib::EndDrawing();
+    }
+    stream::close(scene);
+}

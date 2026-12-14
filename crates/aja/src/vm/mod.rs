@@ -5,7 +5,7 @@
 //! recursion in Aja can't overflow the VM's own stack: the call stack can grow
 //! until it uses [`DEFAULT_STACK_LIMIT`] bytes. Tail calls reuse their frame,
 //! so tail recursion runs in constant space. Closures, captured variables,
-//! struct and enum values, and strings live on a garbage-collected [`heap`].
+//! boxed structs, enums, and strings live on a garbage-collected [`heap`].
 //!
 //! The VM runs tasks, green threads that take turns on the VM's thread (see
 //! [`scheduler`]). Each has its own frames and registers, and so its own
@@ -335,7 +335,9 @@ impl Vm {
             }
             // Clear the slot first, so a literal it held before can be freed.
             self.literals[n] = Value::Void;
-            let gc = self.alloc_str(s.clone());
+            let mut literal = String::with_capacity(s.len() + 1);
+            literal.push_str(s);
+            let gc = self.alloc_str(literal);
             self.literals[n] = Value::Str(gc);
         }
     }
@@ -389,7 +391,7 @@ impl Vm {
         self.heap.alloc_list(list)
     }
 
-    fn alloc_str(&mut self, s: Box<str>) -> Gc {
+    fn alloc_str(&mut self, s: String) -> Gc {
         if self.heap.wants_collection(s.len()) {
             self.collect_garbage_with(Vec::new());
         }
@@ -765,10 +767,13 @@ impl Vm {
                     count,
                 } => {
                     let from = base + start as usize;
-                    let fields: Box<[Value]> = self.stack.regs[from..from + count as usize].into();
+                    let fields = &self.stack.regs[from..from + count as usize];
                     let layout = proto.layouts[layout as usize];
-                    let data = self.alloc_data(layout, fields);
-                    reg!(dst) = Value::Data(data);
+                    let value = match Value::inline(layout, fields) {
+                        Some(value) => value,
+                        None => Value::Data(self.alloc_data(layout, fields.into())),
+                    };
+                    reg!(dst) = value;
                 }
                 Op::NewList { dst, start, count } => {
                     let from = base + start as usize;
@@ -790,7 +795,7 @@ impl Vm {
                     }
                 }
                 Op::GetField { dst, obj, index } => {
-                    let v = self.heap.data(get!(Data, obj)).1[index as usize].clone();
+                    let v = reg!(obj).field(&self.heap, index as usize);
                     reg!(dst) = v;
                 }
                 Op::TestTag { dst, obj, tag } => {
@@ -886,7 +891,9 @@ impl Vm {
                             a.len() + b.len()
                         ));
                     }
-                    let s = [a, b].concat().into_boxed_str();
+                    let mut s = String::with_capacity(a.len() + b.len() + 1);
+                    s.push_str(a);
+                    s.push_str(b);
                     // The operands are still in their registers, so a
                     // collection here keeps them.
                     let gc = self.alloc_str(s);

@@ -1,0 +1,192 @@
+import std::raylib;
+import std::raylib::{Model, Color, Shader, Vector3, vec3};
+import std::channel;
+import std::channel::{Sender, Receiver};
+import std::collections::{Map};
+import std::task::{Scope};
+import mesh;
+import world;
+import world::{Grid, Key, SIDE};
+
+const RADIUS: int = 16;
+
+struct Tile { key: Key, model: Model }
+struct Job { key: Key, edits: Map<int, int>, existing: Option<List<int>> }
+struct Built { key: Key, data: List<int>, vertices: List<raylib::Vertex> }
+pub struct Scene {
+    pub grid: Grid, center: Key, tiles: List<Tile>, pending: List<Key>,
+    dirty: List<Key>, active: Option<Key>, jobs: Sender<Job>, results: Receiver<Built>, shader: Shader,
+}
+
+fn generate(jobs: Receiver<Job>, results: Sender<Built>, colors: List<Color>) {
+    for job in jobs {
+        let data = match job.existing {
+            Some(blocks) => blocks,
+            None => world::terrain(job.key, job.edits),
+        };
+        let vertices = mesh::triangles(data, colors);
+        let _ = results.send(Built { key: job.key, data, vertices });
+    }
+    results.close();
+}
+
+fn nearby(key: Key, home: Key) -> bool {
+    (key.x - home.x).abs().max((key.z - home.z).abs()) <= SIDE * RADIUS
+}
+
+// Models and the camera use player-relative coordinates. Only small offsets
+// cross Raylib's 32-bit float boundary, even far from the spawn point.
+fn fog() -> Shader {
+    let vs = "#version 330
+in vec3 vertexPosition;
+in vec4 vertexColor;
+uniform mat4 mvp;
+uniform mat4 matModel;
+out vec4 tint;
+out vec2 offsetXZ;
+out vec2 clipYW;
+void main() \{
+    vec4 p = vec4(vertexPosition, 1.0);
+    gl_Position = mvp * p;
+    clipYW = gl_Position.yw;
+    offsetXZ = (matModel * p).xz;
+    tint = vertexColor;
+}";
+    let fs = "#version 330
+in vec4 tint;
+in vec2 offsetXZ;
+in vec2 clipYW;
+uniform float horizon;
+out vec4 finalColor;
+void main() \{
+    float haze = smoothstep(horizon * 0.48, horizon, length(offsetXZ));
+    float height = 0.5 + 0.5 * clipYW.x / clipYW.y;
+    vec3 sky = mix(vec3(249, 246, 218), vec3(95, 185, 241), height) / 255.0;
+    finalColor = mix(tint, vec4(sky, 1.0), haze);
+}";
+    let shader = raylib::LoadShaderFromMemory(vs, fs);
+    assert(raylib::IsShaderValid(shader));
+    // Leave half a chunk of headroom for the next strip to finish loading.
+    raylib::SetShaderFloat(shader, raylib::GetShaderLocation(shader, "horizon"), (RADIUS * SIDE - SIDE / 2).to_float());
+    shader
+}
+
+fn center(eye: Vector3) -> Key { world::origin(eye.x.floor().to_int(), eye.z.floor().to_int()) }
+
+fn schedule(s: Scene, home: Key) -> Scene {
+    var grid = s.grid;
+    var keep: List<Tile> = [];
+    for tile in s.tiles {
+        if !nearby(tile.key, home) {
+            raylib::UnloadModel(tile.model);
+            grid = world::unload(grid, tile.key);
+        } else { keep = keep.push(tile); }
+    }
+    // Pop nearest first. Recompute the queue on direction changes, so it
+    // never contains obsolete requests or duplicate GPU models.
+    let dirty = s.dirty.filter(fn(key) { nearby(key, home) });
+    var pending: List<Key> = [];
+    for ring in 0..(RADIUS + 1) {
+        let r = RADIUS - ring;
+        for dz in -r..(r + 1) {
+            for dx in -r..(r + 1) {
+                if dx.abs().max(dz.abs()) != r { continue; }
+                let key = Key { x: home.x + dx * SIDE, z: home.z + dz * SIDE };
+                if !grid.loaded.contains_key(key) && s.active != Some(key) && !dirty.contains(key) {
+                    pending = pending.push(key);
+                }
+            }
+        }
+    }
+    Scene { grid, center: home, tiles: keep, pending, dirty, ..s }
+}
+
+// Exactly one outstanding job. Each channel has room for it, so sending
+// cannot stall rendering, and closing with a result in flight is safe.
+fn request(s: Scene) -> Scene {
+    if s.active.is_some() { return s; }
+    let urgent = !s.dirty.is_empty();
+    let queue = if urgent { s.dirty } else { s.pending };
+    if queue.is_empty() { return s; }
+    let key = queue[queue.len() - 1];
+    let job = Job { key, edits: world::changes(s.grid, key), existing: s.grid.loaded.get(key) };
+    assert(s.jobs.send(job).is_ok());
+    let rest = queue.drop_last();
+    if urgent { Scene { active: Some(key), dirty: rest, ..s } }
+    else { Scene { active: Some(key), pending: rest, ..s } }
+}
+
+fn accept(s: Scene, result: Built) -> Scene {
+    let key = result.key;
+    // An edit may have invalidated the snapshot, or travel made it obsolete.
+    if !nearby(key, s.center) || s.dirty.contains(key) { return Scene { active: None, ..s }; }
+    let tile = Tile { key, model: mesh::upload(result.vertices, s.shader) };
+    if s.grid.loaded.contains_key(key) {
+        for i in 0..s.tiles.len() {
+            if s.tiles[i].key == key {
+                raylib::UnloadModel(s.tiles[i].model);
+                return Scene { tiles: s.tiles.set(i, tile), active: None, ..s };
+            }
+        }
+    }
+    let grid = world::install(s.grid, key, result.data);
+    Scene { grid, tiles: s.tiles.push(tile), active: None, ..s }
+}
+
+pub fn start(scope: Scope, eye: Vector3, colors: List<Color>) -> Scene {
+    let (jobs, queue): (Sender<Job>, Receiver<Job>) = channel::new(1);
+    let (out, results): (Sender<Built>, Receiver<Built>) = channel::new(1);
+    scope.spawn(fn() { generate(queue, out, colors); });
+    let home = center(eye);
+    var s = schedule(Scene { grid: world::empty(), center: home, tiles: [], pending: [],
+        dirty: [], active: None, jobs, results, shader: fog() }, home);
+    // Wait only for the spawn area. The remaining rings stream during play.
+    while !s.pending.is_empty() && s.tiles.len() < 25 {
+        s = request(s);
+        match results.recv() {
+            Some(result) => { s = accept(s, result); }
+            None => { assert(false); }
+        };
+    }
+    request(s)
+}
+
+pub fn advance(s: Scene, eye: Vector3) -> Scene {
+    let home = center(eye);
+    let current = if home != s.center { schedule(s, home) } else { s };
+    if current.active.is_none() { return request(current); }
+    match current.results.try_recv() {
+        Some(result) => request(accept(current, result)),
+        None => current,
+    }
+}
+
+pub fn edit(s: Scene, p: world::Cell, kind: int) -> Scene {
+    let grid = world::edit(s.grid, p, kind);
+    var dirty = s.dirty;
+    for tile in s.tiles {
+        if world::affected(tile.key, p) && !dirty.contains(tile.key) {
+            dirty = dirty.push(tile.key);
+        }
+    }
+    match s.active {
+        Some(key) => {
+            if world::affected(key, p) && !dirty.contains(key) { dirty = dirty.push(key); }
+        }
+        None => {},
+    };
+    request(Scene { grid, dirty, ..s })
+}
+
+pub fn draw(s: Scene, eye: Vector3) {
+    for tile in s.tiles {
+        let at = vec3(tile.key.x.to_float() - eye.x, -eye.y, tile.key.z.to_float() - eye.z);
+        raylib::DrawModel(tile.model, at, 1.0, raylib::WHITE);
+    }
+}
+
+pub fn close(s: Scene) {
+    s.jobs.close();
+    for tile in s.tiles { raylib::UnloadModel(tile.model); }
+    raylib::UnloadShader(s.shader);
+}

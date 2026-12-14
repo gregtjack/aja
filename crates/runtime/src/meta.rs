@@ -144,7 +144,8 @@ impl Meta {
         let mut r = Reader(bytes);
         let meta = Meta {
             files: r.list(|r| (r.str(), r.str())),
-            literals: r.list(|r| (r.u32(), r.str())),
+            // Leave room for the heap string's trailing NUL.
+            literals: r.list(|r| (r.u32(), r.str_with_spare(1))),
             natives: r.list(|r| (r.u32(), r.str())),
             foreign: r.list(|r| {
                 (
@@ -247,10 +248,16 @@ impl Reader<'_> {
     }
 
     fn str(&mut self) -> String {
+        self.str_with_spare(0)
+    }
+
+    fn str_with_spare(&mut self, spare: usize) -> String {
         let len = self.u32() as usize;
         let (s, rest) = self.0.split_at(len);
         self.0 = rest;
-        String::from_utf8(s.to_vec()).expect("a string in the metadata is UTF-8")
+        let mut bytes = Vec::with_capacity(len + spare);
+        bytes.extend_from_slice(s);
+        String::from_utf8(bytes).expect("a string in the metadata is UTF-8")
     }
 
     fn list<T>(&mut self, mut each: impl FnMut(&mut Self) -> T) -> Vec<T> {

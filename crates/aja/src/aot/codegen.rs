@@ -271,7 +271,6 @@ struct Runtime {
     call: FuncId,
     c_fields: FuncId,
     c_string: FuncId,
-    c_strings_done: FuncId,
     c_result: FuncId,
     new_cell: FuncId,
     get_cell: FuncId,
@@ -313,7 +312,6 @@ impl Runtime {
             call: import("aja_rt_call", &[p, p, I64, p, I64, p], &[p])?,
             c_fields: import("aja_rt_c_fields", &[p, p], &[p])?,
             c_string: import("aja_rt_c_string", &[p, p], &[p])?,
-            c_strings_done: import("aja_rt_c_strings_done", &[p], &[])?,
             c_result: import("aja_rt_c_result", &[p, p, p, p], &[I64])?,
             new_cell: import("aja_rt_new_cell", &[p, p, p, p], &[])?,
             get_cell: import("aja_rt_get_cell", &[p, p, p], &[])?,
@@ -512,7 +510,6 @@ struct RuntimeRefs {
     call: FuncRef,
     c_fields: FuncRef,
     c_string: FuncRef,
-    c_strings_done: FuncRef,
     c_result: FuncRef,
     new_cell: FuncRef,
     get_cell: FuncRef,
@@ -592,7 +589,6 @@ impl<'a, 'b> FnCx<'a, 'b> {
             call: m.declare_func_in_func(r.call, func),
             c_fields: m.declare_func_in_func(r.c_fields, func),
             c_string: m.declare_func_in_func(r.c_string, func),
-            c_strings_done: m.declare_func_in_func(r.c_strings_done, func),
             c_result: m.declare_func_in_func(r.c_result, func),
             new_cell: m.declare_func_in_func(r.new_cell, func),
             get_cell: m.declare_func_in_func(r.get_cell, func),
@@ -1417,8 +1413,8 @@ impl<'a, 'b> FnCx<'a, 'b> {
         self.b.inst_results(call)[0]
     }
 
-    /// Read only the known payload of each argument. Field arrays and C
-    /// strings are borrowed only until the call, with no intervening GC.
+    /// Read each scalar leaf into SSA before requesting another field array:
+    /// inline leaves share scratch space. No GC occurs before the C call.
     fn c_args(&mut self, ip: u32, base: Value, inputs: &[Input], args: &mut Vec<Value>) {
         for (i, input) in inputs.iter().enumerate() {
             let offset = i as i32 * VALUE_SIZE;
@@ -1481,9 +1477,6 @@ impl<'a, 'b> FnCx<'a, 'b> {
         let window = self.addr(callee + 1);
         self.c_args(ip, window, &plan.args, &mut args);
         let call = self.b.ins().call(f, &args);
-        if plan.params.contains(&Kind::Str) {
-            self.b.ins().call(self.runtime.c_strings_done, &[self.rt]);
-        }
         match plan.result {
             Kind::Void => {
                 let tag = self.b.ins().iconst(I64, TAG_VOID);
