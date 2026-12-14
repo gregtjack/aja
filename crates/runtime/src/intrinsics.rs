@@ -8,7 +8,7 @@ use std::sync::Arc;
 use crate::ast::Span;
 
 use super::{
-    heap::{Gc, Heap},
+    heap::{Gc, Heap, Table},
     internal_error, native,
     scheduler::{Intrinsic, Outcome, Scheduler, TaskId, TaskStack, Wait},
     value::Value,
@@ -30,6 +30,11 @@ pub trait Host {
     /// The stack of a new task that will call `closure`, which takes no
     /// arguments.
     fn new_stack(&mut self, closure: Gc) -> Self::Stack;
+
+    /// Make what the globals reach old, before the first task is spawned:
+    /// every task reads them. Only a native program, whose tasks have heaps
+    /// of their own, needs to.
+    fn share_globals(&mut self) {}
 }
 
 /// Call the intrinsic `f` with `args` for the running task.
@@ -80,6 +85,9 @@ pub fn call<H: Host>(host: &mut H, f: Intrinsic, args: &[Value]) -> Outcome {
                         .to_string(),
                 );
             }
+            // The new task sees what the function reaches, and the globals.
+            heap.promote(&Value::Fn(f));
+            host.share_globals();
             // The scope and the function are still in their registers,
             // so a collection here keeps them.
             host.collect_if_wanted();
@@ -247,7 +255,14 @@ fn wake_receiver(
 
 /// Run `f`, which sends on, receives from, or closes a channel, for the
 /// running task: under the channel's lock, and nothing else's.
-pub fn channel_op(heap: &Heap, tasks: &mut impl Tasks, f: Intrinsic, args: &[Value]) -> Outcome {
+pub fn channel_op(
+    heap: &mut Heap,
+    tasks: &mut impl Tasks,
+    f: Intrinsic,
+    args: &[Value],
+) -> Outcome {
+    // The objects, to lock a channel in while the heap is written.
+    let table: Table = **heap;
     let arg = |i: usize| args[i].clone();
     match f {
         Intrinsic::Send => {
@@ -267,9 +282,12 @@ pub fn channel_op(heap: &Heap, tasks: &mut impl Tasks, f: Intrinsic, args: &[Val
                         .to_string(),
                 );
             }
+            // The receiver may be any task, so what the value reaches leaves
+            // this task's heap.
+            heap.promote(&value);
             let current = tasks.current();
             let new = value.handle();
-            let mut c = heap.lock_channel(ch);
+            let mut c = table.lock_channel(ch);
             if c.closed {
                 native::set_status(native::END_OF_INPUT, "the channel is closed".to_string());
                 return Outcome::Value(Value::Void);
@@ -277,7 +295,7 @@ pub fn channel_op(heap: &Heap, tasks: &mut impl Tasks, f: Intrinsic, args: &[Val
             native::set_status(native::OK, String::new());
             if c.buffer.len() < c.capacity {
                 c.buffer.push_back(value);
-                heap.remember_write(ch, None, new);
+                heap.shared_write(ch, None, new);
                 wake_receiver(tasks, &mut c.receivers);
                 Outcome::Value(Value::Void)
             } else {
@@ -285,7 +303,7 @@ pub fn channel_op(heap: &Heap, tasks: &mut impl Tasks, f: Intrinsic, args: &[Val
                 // receiver already waiting on a channel that holds none.
                 let n = tasks.waiting_for(Wait::Send(ch));
                 c.senders.push_back((current, n, value));
-                heap.remember_write(ch, None, new);
+                heap.shared_write(ch, None, new);
                 wake_receiver(tasks, &mut c.receivers);
                 Outcome::Wait
             }
@@ -295,7 +313,7 @@ pub fn channel_op(heap: &Heap, tasks: &mut impl Tasks, f: Intrinsic, args: &[Val
                 internal_error("Channel", &arg(0));
             };
             let current = tasks.current();
-            let c = &mut *heap.lock_channel(ch);
+            let c = &mut *table.lock_channel(ch);
             // The value of the first sender still waiting, whose wait this
             // ends, as its value is taken.
             let mut next_sent = || {
@@ -319,7 +337,7 @@ pub fn channel_op(heap: &Heap, tasks: &mut impl Tasks, f: Intrinsic, args: &[Val
             match got {
                 Some(v) => {
                     native::set_status(native::OK, String::new());
-                    heap.remember_write(ch, v.handle(), v.handle());
+                    heap.shared_write(ch, v.handle(), v.handle());
                     Outcome::Value(v)
                 }
                 None if c.closed || matches!(args[1], Value::Bool(false)) => {
@@ -337,7 +355,7 @@ pub fn channel_op(heap: &Heap, tasks: &mut impl Tasks, f: Intrinsic, args: &[Val
             let Value::Channel(ch) = arg(0) else {
                 internal_error("Channel", &arg(0));
             };
-            let mut c = heap.lock_channel(ch);
+            let mut c = table.lock_channel(ch);
             c.closed = true;
             // Receivers get what is left, then `None`; senders still
             // waiting find it closed and keep their values.
@@ -345,7 +363,7 @@ pub fn channel_op(heap: &Heap, tasks: &mut impl Tasks, f: Intrinsic, args: &[Val
                 tasks.wake(id, n, false);
             }
             for (id, n, v) in std::mem::take(&mut c.senders) {
-                heap.remember_write(ch, v.handle(), None);
+                heap.shared_write(ch, v.handle(), None);
                 tasks.wake(id, n, false);
             }
             Outcome::Value(Value::Void)

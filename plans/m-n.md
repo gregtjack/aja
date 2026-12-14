@@ -345,7 +345,10 @@ today, the same every run.
    heap objects; each task allocates into and collects its own heap;
    `spawn`, `send`, and `join` promote. The shared heap still stops
    every thread to collect, but now holds only what crossed between
-   tasks.
+   tasks. ✅ but for the nodes: each task has a young heap that it
+   collects alone, values are promoted as they cross, and only major
+   work stops every worker (see [gc.md](gc.md), step 4, for how and
+   what it measured). Nodes becoming heap objects is still to do.
 5. **Collect the shared heap concurrently**, with handshakes instead of
    stopping every thread.
 6. **Heaps that follow scopes**: merge on join, promote only up to the

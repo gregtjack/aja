@@ -1846,11 +1846,14 @@ Closures, cells, boxed structs, enums, and strings live on a garbage-collected h
 collector is generational and non-moving: a minor collection starts from the
 registers in use, the globals, the call frames, and the old objects that have
 changed since the last collection, marks the young objects reachable from
-them, promotes those that survive, and frees the rest lazily. Major marking
-starts when the old generation has doubled since the last major, with a
-short stop marking roots; write barriers darken overwritten values and new
-objects start marked, while slices of the mark run at minor collections
-until a final stop, so cycles (such as a closure that calls itself through
+them, promotes those that survive, and frees the rest at once. A compiled
+program gives each task a young heap of its own, which the task collects
+alone without stopping any other thread; values that cross to another task
+(at `spawn`, `send`, or `join`) are promoted to the old generation first.
+Major marking starts when the old generation has doubled since the last
+major, with a short stop marking roots; write barriers darken overwritten
+values, while slices of the mark run at later stops until one finds no
+work left, so cycles (such as a closure that calls itself through
 a variable it captures) are freed too. A new version of a list counts only
 the nodes it doesn't share with the one it came from, a minor doesn't enter
 nodes made before the last collection, and the collector visits a node that
@@ -1860,10 +1863,10 @@ loaded, and kept as roots; strings built with `+` are freed once
 unreachable. A string may be at most `i32::MAX` bytes; building a longer
 one is a runtime error. The VM tests run with the collector in stress mode,
 collecting before every allocation, so any value the VM forgets to keep
-reachable or remember is caught. With `AJA_GC=trace`, each collection
-prints its mark time, live bytes and slots, and `minor` or `major` to
-standard error, and each lazy sweep prints its sweep and drop times and how
-much garbage it freed.
+reachable or remember is caught. With `AJA_GC=trace`, each minor
+collection prints its mark, sweep, and drop times, what it promoted, and the
+garbage it freed to standard error, each stop for major work its time and
+the old generation's size, and each lazy sweep its sweep and drop times.
 
 ## Status
 

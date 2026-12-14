@@ -358,24 +358,18 @@ fn gc_trace_reports_each_collection_and_drop() {
     assert_eq!(out, "248890\n");
     let line = err
         .lines()
-        .find(|l| l.starts_with("gc #") && l.contains(" mark "))
+        .find(|l| l.starts_with("gc #") && l.contains(" minor mark "))
         .unwrap_or_else(|| panic!("no collection trace in {err}"));
     for field in [
-        " sweep ",
-        " ms, live ",
+        " ms, sweep ",
+        " ms, drop ",
+        " ms, promoted ",
         " bytes in ",
         " slots, ",
-        " slots used, ",
-        " garbage slots",
+        " garbage objects",
     ] {
         assert!(line.contains(field), "{line}");
     }
-    assert!(
-        err.lines().any(|l| l.starts_with("gc #")
-            && l.contains(" drop ")
-            && l.contains(" garbage objects")),
-        "{err}"
-    );
 }
 
 #[test]

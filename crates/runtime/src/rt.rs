@@ -55,7 +55,7 @@ use crate::{
     builtins,
     bytecode::{Capture, FieldKind, Layout, Packing, Proto},
     diagnostic::{self, Files},
-    heap::{self, Closure, Garbage, Gc, Heap, Table, MAX_STR_LEN},
+    heap::{self, Closure, Garbage, Gc, Heap, Table, TaskHeap, MAX_STR_LEN},
     internal_error, intrinsics, layout,
     meta::Meta,
     native,
@@ -143,6 +143,9 @@ struct Fiber {
     /// What the task's compiled code is given. It stays where it is for
     /// as long as the task runs, since the fiber is boxed.
     context: Context,
+    /// The objects the task has made since it last collected them, which
+    /// only it can reach (see `TaskHeap`).
+    heap: TaskHeap,
     /// While the task isn't running: the end of the window it is in, so
     /// the registers below it are the collector's roots.
     top: *const Value,
@@ -538,14 +541,6 @@ struct Shared {
     over: bool,
 }
 
-/// The mark a stopped worker can help with while a collection runs.
-struct MarkSlot {
-    /// The collection's mark, once published.
-    job: Option<Arc<heap::MarkJob>>,
-    /// Whether a mark phase is under way, from the stop until it ends.
-    active: bool,
-}
-
 /// What one OS thread needs to run tasks: its view of the heap, the task
 /// it is running, the lock while it holds it, and the error that is
 /// stopping the program, if one is.
@@ -592,13 +587,14 @@ pub struct Runtime {
     /// Signalled when a worker stops for a collection, when a collection
     /// ends, and when the program does.
     changed: Condvar,
-    /// The mark stopped workers can help with, and its changes.
-    mark: Mutex<MarkSlot>,
-    mark_cv: Condvar,
     /// Notified once the program is over, for the thread that waits for
     /// its outcome: apart from `changed`, so that every collection and
     /// stop doesn't wake it.
     finished: Condvar,
+    /// Whether what the globals reach has been made old, as it is before
+    /// the first task is spawned: compiled code writes globals only
+    /// before then.
+    globals_shared: AtomicBool,
     /// Set while every worker must stop: for a collection, or for good
     /// once the program has ended. A worker looks at it at each safepoint
     /// that ends a turn, each allocation, and each time it takes the lock.
@@ -703,6 +699,7 @@ impl Worker {
     /// Put the running task's stack and status back in its slot, as it
     /// switches away.
     fn put_down(&mut self) {
+        self.heap.leave_task();
         self.seat().fiber.store(std::ptr::null_mut(), Relaxed);
         let slot = self.runtime.tasks.slot(self.task);
         // SAFETY: the worker has the task until it queues it or it waits.
@@ -712,7 +709,8 @@ impl Worker {
         }
     }
 
-    /// Take task `id`, from a queue, to run: its stack and status.
+    /// Take task `id`, from a queue, to run: its stack and status, and
+    /// its heap, which this worker's view of the heap allocates into.
     fn take_up(&mut self, id: TaskId) {
         self.task = id;
         let slot = self.runtime.tasks.slot(id);
@@ -721,14 +719,51 @@ impl Worker {
             std::ptr::swap(slot.stack.get(), &mut self.stack);
             native::restore_status(std::mem::take(&mut *slot.status.get()));
         }
+        if let Some(fiber) = self.stack.0.as_mut() {
+            // SAFETY: the fiber is boxed, and the worker has it until it
+            // puts it down, which leaves the task's heap first.
+            unsafe { self.heap.enter_task(&mut fiber.heap) };
+        }
     }
 
-    /// Collect garbage if the heap has grown enough to want it, counting
-    /// `extra` bytes about to be allocated, or stop while another worker
-    /// collects. Every live value must be in a register below `top` or of
-    /// another task, a global, or a literal.
+    /// The running task's live registers: those below `top`.
+    fn running(&self, top: *const Value) -> &[Value] {
+        match &self.stack.0 {
+            Some(fiber) => {
+                let live = (top as usize - fiber.regs as usize) / size_of::<Value>();
+                // SAFETY: `top` is the end of a function's window, which
+                // the function checked is inside the registers when it
+                // started.
+                unsafe { std::slice::from_raw_parts(fiber.regs, live) }
+            }
+            None => &[],
+        }
+    }
+
+    /// Collect the running task's heap, by itself, if it has grown enough
+    /// to want it, counting `extra` bytes about to be allocated; then, if
+    /// the old generation wants major work, stop every worker for it, or
+    /// stop while another worker does it. Every live value must be in a
+    /// register below `top` or of another task, a global, or a literal.
     fn collect_if_wanted(&mut self, extra: usize, top: *const Value) {
-        if !self.heap.wants_collection(extra) && !self.runtime.stop.load(Relaxed) {
+        if self.heap.wants_minor(extra) {
+            let rt = self.runtime;
+            let running = self.running(top);
+            // SAFETY: `running` is in the task's registers, which the
+            // minor collection only reads.
+            let running: &[Value] =
+                unsafe { std::slice::from_raw_parts(running.as_ptr(), running.len()) };
+            // The literals are old from the start, and the globals once the
+            // first task is spawned; until then, `main` may have written
+            // young values to them.
+            let globals: &[Value] = if rt.globals_shared.load(Relaxed) {
+                &[]
+            } else {
+                &rt.globals
+            };
+            self.heap.minor(running.iter().chain(globals), []);
+        }
+        if !self.heap.wants_major() && !self.runtime.stop.load(Relaxed) {
             return;
         }
         self.note_top(top);
@@ -738,8 +773,8 @@ impl Worker {
         if shared.collecting || shared.over {
             shared = rt.wait_out(self.seat, shared);
         }
-        // Another worker may have collected meanwhile.
-        if self.heap.wants_collection(extra) {
+        // Another worker may have done it meanwhile.
+        if self.heap.needs_major() {
             shared = self.collect(shared, top);
         }
         shared.scheduler.set_current(self.task);
@@ -750,8 +785,9 @@ impl Worker {
         }
     }
 
-    /// Stop every other worker, and collect. Every live value of this
-    /// worker's task must be in a register below `top`.
+    /// Stop every other worker, and do the major work the heap wants,
+    /// from every task's roots. Every live value of this worker's task
+    /// must be in a register below `top`.
     fn collect(
         &mut self,
         mut shared: MutexGuard<'static, Shared>,
@@ -759,7 +795,6 @@ impl Worker {
     ) -> MutexGuard<'static, Shared> {
         let rt = self.runtime;
         shared.collecting = true;
-        rt.begin_mark();
         rt.stop.store(true, SeqCst);
         while !rt.others_stopped(self.seat) {
             shared = rt
@@ -767,16 +802,7 @@ impl Worker {
                 .wait(shared)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        let running: &[Value] = match &self.stack.0 {
-            Some(fiber) => {
-                let live = (top as usize - fiber.regs as usize) / size_of::<Value>();
-                // SAFETY: `top` is the end of a function's window, which
-                // the function checked is inside the registers when it
-                // started.
-                unsafe { std::slice::from_raw_parts(fiber.regs, live) }
-            }
-            None => &[],
-        };
+        let running = self.running(top);
         // SAFETY: the other workers are stopped, with their tasks'
         // registers noted, and their fibers stay while they are.
         let others = rt
@@ -791,20 +817,17 @@ impl Worker {
             .stacks()
             .filter_map(|s| s.0.as_ref())
             .flat_map(|f| f.live());
-        self.garbage = Some(
-            self.heap.collect_with(
-                running
-                    .iter()
-                    .chain(others)
-                    .chain(waiting)
-                    .chain(scheduler.results())
-                    .chain(&rt.globals)
-                    .chain(&rt.literals),
-                scheduler.held(),
-                |job| rt.publish_mark(job),
-            ),
-        );
-        rt.end_mark();
+        let roots: Vec<Gc> = running
+            .iter()
+            .chain(others)
+            .chain(waiting)
+            .chain(scheduler.results())
+            .chain(&rt.globals)
+            .chain(&rt.literals)
+            .filter_map(Value::handle)
+            .chain(scheduler.held())
+            .collect();
+        self.heap.major_step(roots);
         shared.collecting = false;
         rt.stop.store(shared.over, SeqCst);
         rt.changed.notify_all();
@@ -998,62 +1021,10 @@ impl Runtime {
                 state.store(was, SeqCst);
                 return shared;
             }
-            if shared.collecting {
-                drop(shared);
-                self.help_mark();
-                shared = self.lock();
-            } else {
-                shared = self
-                    .changed
-                    .wait(shared)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-        }
-    }
-
-    fn begin_mark(&self) {
-        let mut slot = self.mark.lock().unwrap_or_else(PoisonError::into_inner);
-        slot.job = None;
-        slot.active = true;
-    }
-
-    fn publish_mark(&self, job: &Arc<heap::MarkJob>) {
-        let mut slot = self.mark.lock().unwrap_or_else(PoisonError::into_inner);
-        slot.job = Some(job.clone());
-        self.mark_cv.notify_all();
-    }
-
-    fn end_mark(&self) {
-        let mut slot = self.mark.lock().unwrap_or_else(PoisonError::into_inner);
-        slot.job = None;
-        slot.active = false;
-        drop(slot);
-        self.mark_cv.notify_all();
-    }
-
-    /// Help with the collection's mark while this worker is stopped, until
-    /// the mark phase ends.
-    fn help_mark(&self) {
-        let mut slot = self.mark.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if let Some(job) = slot.job.clone() {
-                drop(slot);
-                job.help();
-                slot = self.mark.lock().unwrap_or_else(PoisonError::into_inner);
-                while slot.active && slot.job.as_ref().is_some_and(|j| Arc::ptr_eq(j, &job)) {
-                    slot = self
-                        .mark_cv
-                        .wait(slot)
-                        .unwrap_or_else(PoisonError::into_inner);
-                }
-            } else if slot.active {
-                slot = self
-                    .mark_cv
-                    .wait(slot)
-                    .unwrap_or_else(PoisonError::into_inner);
-            } else {
-                return;
-            }
+            shared = self
+                .changed
+                .wait(shared)
+                .unwrap_or_else(PoisonError::into_inner);
         }
     }
 
@@ -1099,6 +1070,7 @@ impl Runtime {
                 turn_left: None,
                 at_start: false,
             },
+            heap: TaskHeap::new(),
             top: base,
             wait_note: 0,
             wait_base: std::ptr::null(),
@@ -1311,6 +1283,15 @@ impl intrinsics::Host for Worker {
 
     fn new_stack(&mut self, closure: Gc) -> Stack {
         self.runtime.fiber(closure)
+    }
+
+    fn share_globals(&mut self) {
+        let rt = self.runtime;
+        if !rt.globals_shared.swap(true, Relaxed) {
+            for value in rt.globals.iter().chain(&rt.literals) {
+                self.heap.promote(value);
+            }
+        }
     }
 }
 
@@ -1650,7 +1631,7 @@ unsafe fn call_intrinsic(
             seat: w.seat,
             task: w.task,
         };
-        intrinsics::channel_op(&w.heap, &mut tasks, f, args)
+        intrinsics::channel_op(&mut w.heap, &mut tasks, f, args)
     } else {
         let shared: *mut Shared = w.shared();
         // A cancelled task stops before an intrinsic, which may be one it
@@ -2347,10 +2328,13 @@ unsafe fn run_turn(worker: *mut Worker, fiber: *mut Fiber) -> bool {
             }
         }
         CoroutineResult::Return(status @ (layout::STATUS_OK | layout::STATUS_STOPPED)) => {
-            // The task's result is still in its first register meanwhile.
-            let shared: *mut Shared = w.shared();
             // A cancelled task has left its last frame.
             let value = (status == layout::STATUS_OK).then(|| (*(*fiber).regs).clone());
+            // Whoever joins it sees its result, which leaves its heap; the
+            // rest of the heap is garbage.
+            w.heap.minor(value.iter(), []);
+            w.heap.leave_task();
+            let shared: *mut Shared = w.shared();
             w.seat().fiber.store(std::ptr::null_mut(), Relaxed);
             (*shared).scheduler.retire(value, &mut w.heap, &mut w.stack);
             w.seat().last_waiter.store(0, Relaxed);
@@ -2358,6 +2342,7 @@ unsafe fn run_turn(worker: *mut Worker, fiber: *mut Fiber) -> bool {
             w.unlock();
         }
         CoroutineResult::Return(_) => {
+            w.heap.leave_task();
             let shared: *mut Shared = w.shared();
             let scheduler = &mut (*shared).scheduler;
             // No call led to the task's function, but a tail call may
@@ -2388,7 +2373,7 @@ unsafe fn run_turn(worker: *mut Worker, fiber: *mut Fiber) -> bool {
 /// built-ins, native functions, and top-level functions) and string
 /// literals.
 fn load(meta: Meta, code: &[usize], enter: Enter, threads: usize) -> (Runtime, Heap) {
-    let mut heap = Heap::new();
+    let mut heap = Heap::with_task_heaps();
     // A packed struct's fields come before it, so each layout can point
     // at theirs. Compiled code writes the inline id of a packed struct as
     // its layout's number, so they are registered in order, before any
@@ -2505,12 +2490,8 @@ fn load(meta: Meta, code: &[usize], enter: Enter, threads: usize) -> (Runtime, H
         }),
         work: Condvar::new(),
         changed: Condvar::new(),
-        mark: Mutex::new(MarkSlot {
-            job: None,
-            active: false,
-        }),
-        mark_cv: Condvar::new(),
         finished: Condvar::new(),
+        globals_shared: AtomicBool::new(false),
         stop: AtomicBool::new(false),
         seats: (0..threads)
             .map(|_| Seat {

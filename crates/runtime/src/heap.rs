@@ -12,10 +12,22 @@
 //! loaded, and stay alive as roots; strings built at runtime (by `+`) are
 //! freed once unreachable.
 //!
-//! The collector runs only when the VM allocates, at points where every live
-//! value is in a register, global, or frame. It runs once the heap's size in
-//! bytes has doubled since the last collection, so a few large strings
-//! trigger it as surely as many small objects.
+//! The collector is generational, without moving anything. New objects are
+//! young, in a [`TaskHeap`]: a native program gives each task one, which
+//! nothing outside the task points into, so the task collects it alone
+//! ([`Heap::minor`]) without stopping any other thread, and frees what it
+//! can't reach at once. Values that cross to another task (at `spawn`, a
+//! `send`, or as a task's result) are promoted first, to the old
+//! generation, as are survivors of a minor collection. The VM runs every
+//! task on one thread, and uses one young heap for all of them.
+//!
+//! The old generation is marked incrementally, from a snapshot taken at a
+//! short stop of every thread, in slices at later stops, with a barrier on
+//! the few writes into objects that exist ([`Heap::major_step`]), and is
+//! swept lazily as views take free slots.
+//!
+//! The collector runs only when the program allocates, at points where
+//! every live value is in a register, global, or frame.
 //!
 //! The objects are in a [`Table`], in memory reserved once for as many as
 //! the heap can hold, so an object never moves while it lives. Several
@@ -26,8 +38,10 @@
 //! objects that do change are changed by one thread at a time, which those
 //! using them arrange: a cell by the task whose `var` it is, the state of a
 //! scope, task, or channel under the lock of the scheduler that runs them.
-//! The collector runs only while every other view is stopped, at a point
-//! where it keeps no value outside the roots it is given.
+//! A minor collection runs on the thread of the task whose heap it is,
+//! while others run; major work runs only while every other view is
+//! stopped. Either runs at a point where the program keeps no value
+//! outside the roots it is given.
 
 use std::{
     cell::UnsafeCell,
@@ -38,7 +52,7 @@ use std::{
     ptr::NonNull,
     sync::{
         atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
-        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
     },
     time::{Duration, Instant},
 };
@@ -220,6 +234,13 @@ impl Obj {
 /// thousand small objects.
 const MIN_THRESHOLD: usize = 64 << 10;
 
+/// How many bytes a task heap's young objects take before it collects
+/// them. Smaller makes each minor collection shorter, but promotes more
+/// that dies soon after: at 64 KiB, building a large map promoted each
+/// version of its spine, and ran twice as long as at 256 KiB, where a
+/// minor collection still takes well under a millisecond.
+const YOUNG_BUDGET: usize = 256 << 10;
+
 /// A slot reserved by a view, not yet holding an object. It is never a
 /// collection cycle, so sweeping skips it.
 const RESERVED: u32 = u32::MAX;
@@ -230,9 +251,12 @@ const OLD: u32 = 1;
 const REMEMBERED: u32 = 2;
 /// Slot flag: the object can reach no cell (see [`Table::reaches_cell`]).
 const CELL_FREE: u32 = 4;
+/// Slot flag: the young object was marked by its task heap's minor
+/// collection that is under way.
+const MINOR: u32 = 8;
 /// The low flag bits; the major cycle colour lives above them.
-const FLAGS_MASK: u32 = OLD | REMEMBERED | CELL_FREE;
-const MAJOR_SHIFT: u32 = 3;
+const FLAGS_MASK: u32 = OLD | REMEMBERED | CELL_FREE | MINOR;
+const MAJOR_SHIFT: u32 = 4;
 
 fn major_bits(flags: u32) -> u32 {
     flags >> MAJOR_SHIFT
@@ -250,6 +274,17 @@ const STRESS_MAJOR_EVERY: usize = 16;
 
 /// The next collection or scan cycle for marking slots and nodes.
 static NEXT_MARK: AtomicU32 = AtomicU32::new(1);
+/// The next tag for a task heap's young objects (see [`Slot::owner`]).
+static NEXT_TAG: AtomicU32 = AtomicU32::new(1);
+
+fn next_tag() -> u32 {
+    loop {
+        let tag = NEXT_TAG.fetch_add(1, Relaxed);
+        if tag != 0 && tag != RESERVED {
+            return tag;
+        }
+    }
+}
 /// The cycle nodes made now carry as their birth cycle.
 static CURRENT_BIRTH: AtomicU32 = AtomicU32::new(0);
 
@@ -290,9 +325,10 @@ pub struct Table {
 struct Slot {
     /// The object; `None` for a free slot, or one never used.
     obj: UnsafeCell<Option<Obj>>,
-    /// The collection cycle that last marked the object, [`RESERVED`] for
-    /// a slot a view has taken but not yet filled, or 0.
-    marked: AtomicU32,
+    /// For a young object, the tag of the task heap it belongs to (see
+    /// [`TaskHeap`]); [`RESERVED`] for a slot a view has taken but not yet
+    /// filled; 0 for an old object, or a slot never used.
+    owner: AtomicU32,
     /// Generation and scan bits, and the major cycle colour this slot was
     /// marked with.
     flags: AtomicU32,
@@ -927,35 +963,52 @@ impl Table {
     }
 }
 
-/// The young objects one view has made since the last collection.
-struct Young {
-    slots: UnsafeCell<Vec<Gc>>,
+/// A task's young objects: what it has made since its last minor
+/// collection, which only it can reach, so it collects them alone (see
+/// [`Heap::minor`]). A native program gives each task one, kept with its
+/// stack; the VM, which runs every task on one thread, uses one for all.
+///
+/// A slot holds its young object's task heap's tag (see [`Slot::owner`]),
+/// so that a handle the list still has to a slot that has since been made
+/// old, freed, and used again is skipped.
+pub struct TaskHeap {
+    /// The tag of this heap's young objects; 0 until it makes one.
+    tag: u32,
+    /// Whether what is made here goes straight to the old generation: a
+    /// view's own heap, in a native program, where only the runtime makes
+    /// objects outside a task.
+    shared: bool,
+    young: Vec<Gc>,
+    /// The bytes the young objects took.
+    bytes: usize,
+    /// Old objects this task wrote since its last minor collection, whose
+    /// children it must scan; buffers keep a card per changed run of
+    /// elements.
+    remembered: Vec<Gc>,
+    cards: HashMap<Gc, Vec<u64>>,
+    /// The cycle of its last minor collection: list, map, and sorted-map
+    /// nodes born before it point only at objects old by then.
+    last_cycle: u32,
 }
 
-// SAFETY: only the view that owns a list pushes to it, and a collection
-// reads it only while every view is stopped.
-unsafe impl Send for Young {}
-unsafe impl Sync for Young {}
-
-impl Young {
-    fn new() -> Arc<Young> {
-        Arc::new(Young {
-            slots: UnsafeCell::new(Vec::new()),
-        })
-    }
-
-    fn push(&self, gc: Gc) {
-        // SAFETY: this view is the only one changing the vector.
-        unsafe { (&mut *self.slots.get()).push(gc) };
+impl TaskHeap {
+    pub fn new() -> TaskHeap {
+        TaskHeap {
+            tag: 0,
+            shared: false,
+            young: Vec::new(),
+            bytes: 0,
+            remembered: Vec::new(),
+            cards: HashMap::new(),
+            last_cycle: 0,
+        }
     }
 }
 
-/// Old objects written since the last collection, whose children a minor
-/// collection must scan. Buffers keep a card per changed run of elements.
-#[derive(Default)]
-struct Remembered {
-    objects: Vec<Gc>,
-    buffers: HashMap<Gc, Vec<u64>>,
+impl Default for TaskHeap {
+    fn default() -> Self {
+        TaskHeap::new()
+    }
 }
 
 /// What the views of a heap share: the objects, and which slots are free.
@@ -964,26 +1017,23 @@ struct Store {
     /// One random stream per program, even when tasks migrate between workers.
     random: AtomicU64,
     slots: Mutex<Slots>,
-    /// The bytes the objects that survived the last collection use, plus
-    /// the [`Obj::size`] of each object allocated since, as the views have
-    /// counted them.
-    bytes: AtomicUsize,
-    /// Collect when `bytes` would pass this.
-    threshold: AtomicUsize,
-    /// The least `threshold` is.
+    /// Whether each task has a heap of its own, as in a native program,
+    /// whose values are promoted as they cross between tasks; otherwise
+    /// one young heap is collected with every task's roots (the VM).
+    task_heaps: bool,
+    /// How many bytes a task heap's young objects take before a minor
+    /// collection.
+    young_budget: usize,
+    /// The least `major_threshold` is, and how much is allocated between
+    /// slices of a major cycle.
     min_threshold: AtomicUsize,
     /// The bytes and slots of old-generation objects.
     old_bytes: AtomicUsize,
     old_slots: AtomicUsize,
-    /// Run a major collection once `old_bytes` passes this.
+    /// Start a major cycle once `old_bytes` passes this.
     major_threshold: AtomicUsize,
     /// How many objects haven't been freed, as the views have counted them.
     live: AtomicIsize,
-    /// The current collection cycle, which new objects are marked with.
-    cycle: AtomicU32,
-    /// The cycle of the last collection on this heap; nodes younger than
-    /// this are entered by a minor collection.
-    last_cycle: AtomicU32,
     /// Whether an incremental major marking cycle is under way.
     major_active: AtomicBool,
     /// The colour of the current or last major cycle.
@@ -996,16 +1046,14 @@ struct Store {
     major_live_slots: AtomicUsize,
     /// How many slots have been used, for checking handles cheaply.
     slot_count: AtomicUsize,
-    /// Bytes allocated since the last collection, for major mark slices.
+    /// Bytes allocated since the last major slice, to pace them and size
+    /// each.
     allocated: AtomicUsize,
-    /// The young lists of every view of this heap.
-    young_lists: Mutex<Vec<Arc<Young>>>,
-    /// Old objects written since the last collection.
-    remembered: Mutex<Remembered>,
     /// How many stress collections have run, to schedule major ones.
     stress_collections: AtomicUsize,
-    /// Whether to print a line for each collection and garbage drop, from
-    /// `AJA_GC=trace`.
+    /// Under stress, whether a major cycle is due to start.
+    stress_major_due: AtomicBool,
+    /// Whether to print a line for each collection, from `AJA_GC=trace`.
     trace: bool,
     /// The number of the last collection, for the lines `AJA_GC=trace` prints.
     collections: AtomicU64,
@@ -1029,26 +1077,29 @@ pub struct Heap {
     store: Arc<Store>,
     /// The store's, here to read objects with one step fewer.
     table: Table,
-    /// Handles this view has made since the last collection.
-    young: Arc<Young>,
+    /// This view's own task heap: the VM's one young heap, or, in a native
+    /// program, where objects made outside a task go (straight to old).
+    own: Box<TaskHeap>,
+    /// The task heap new objects go in: `own`, or the running task's.
+    current: NonNull<TaskHeap>,
     /// Free slots this view has taken, for its new objects.
     taken: Vec<u32>,
     /// The bytes and objects this view has made since it last added them
     /// to the store's counts.
     bytes: usize,
     live: isize,
-    /// How many bytes the heap could take before a collection, when this
-    /// view last added to its count, and how many this view makes before
-    /// it adds them and looks again: no more than [`COUNT_EVERY`], so that
-    /// views looking at the count at once don't overshoot by much.
-    left: usize,
-    room: usize,
     /// Collect before every allocation, to flush out values the VM forgot to
     /// keep reachable. Used by tests.
     pub stress: bool,
+    /// Whether the heap wanted major work when this view last counted.
+    major_due: bool,
     /// What this view's thread does around a call that may block.
     blocking: Option<Arc<dyn Blocking>>,
 }
+
+// SAFETY: `current` points at `own` or at a task heap the thread using the
+// view has entered, which only that thread uses meanwhile.
+unsafe impl Send for Heap {}
 
 /// The objects a collection found unreachable, which dropping this frees.
 /// They are out of the heap already, and nothing else can reach them, so
@@ -1085,196 +1136,6 @@ fn millis(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
 
-/// How many handles a marker takes from the shared work queue at a time.
-const MARK_BATCH: usize = 64;
-
-struct MarkWork {
-    /// Handles that idle markers can take, in batches, or steal.
-    queue: Vec<Gc>,
-    /// Markers waiting for work or for another marker to finish.
-    idle: usize,
-    /// Markers taking part, including the one that started the collection.
-    markers: usize,
-    /// Whether every marker has finished.
-    done: bool,
-}
-
-/// One collection's parallel mark. The collecting worker drives it, and
-/// other stopped workers join it to help while the views are stopped.
-pub(crate) struct MarkJob {
-    table: Table,
-    cycle: u32,
-    /// Whether this is a minor collection: old slots are skipped.
-    minor: bool,
-    /// For a minor collection, the cycle nodes made before it must be
-    /// older than; 0 enters every node for a major collection.
-    born_from: u32,
-    /// The number of slots in use when marking started.
-    len: usize,
-    work: Mutex<MarkWork>,
-    cv: Condvar,
-    /// How many markers are idle, for a busy marker to see without a lock.
-    waiting: AtomicUsize,
-    live_bytes: AtomicUsize,
-    live_slots: AtomicUsize,
-}
-
-impl MarkJob {
-    fn new(table: Table, cycle: u32, minor: bool, born_from: u32, len: usize) -> MarkJob {
-        MarkJob {
-            table,
-            cycle,
-            minor,
-            born_from,
-            len,
-            work: Mutex::new(MarkWork {
-                queue: Vec::new(),
-                idle: 0,
-                markers: 1,
-                done: false,
-            }),
-            cv: Condvar::new(),
-            waiting: AtomicUsize::new(0),
-            live_bytes: AtomicUsize::new(0),
-            live_slots: AtomicUsize::new(0),
-        }
-    }
-
-    /// Join the mark from another stopped worker, if it isn't done yet.
-    pub(crate) fn help(&self) {
-        let joined = {
-            let mut work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
-            if work.done {
-                false
-            } else {
-                work.markers += 1;
-                true
-            }
-        };
-        if joined {
-            self.run_marker(Vec::new());
-        }
-    }
-
-    fn mark_gc(&self, gc: Gc, local: &mut Vec<Gc>, bytes: &mut usize, slots: &mut usize) {
-        // A stale register may hold a handle that was never made or was
-        // freed. Keeping a reused slot a while longer does no harm.
-        if gc.0 as usize >= self.len {
-            return;
-        }
-        let slot = self.table.slot(gc);
-        // SAFETY: every view that changes objects is stopped for the mark.
-        let Some(obj) = (unsafe { &*slot.obj.get() }) else {
-            return;
-        };
-        if self.minor && slot.flags.load(Relaxed) & OLD != 0 {
-            return;
-        }
-        if slot.marked.swap(self.cycle, Relaxed) == self.cycle {
-            return;
-        }
-        *slots += 1;
-        *bytes += match obj {
-            Obj::List(l) => {
-                size_of::<Option<Obj>>()
-                    + l.visit_unseen(self.cycle, self.born_from, |v| local.extend(v.handle()))
-            }
-            Obj::Map(m) | Obj::Set(m) => {
-                size_of::<Option<Obj>>()
-                    + m.visit_unseen(self.cycle, self.born_from, |v| local.extend(v.handle()))
-            }
-            Obj::SortedMap(t) | Obj::SortedSet(t) => {
-                size_of::<Option<Obj>>()
-                    + t.visit_unseen(self.cycle, self.born_from, |v| local.extend(v.handle()))
-            }
-            other => other.size(),
-        };
-        match obj {
-            Obj::Closure(c) => local.extend(c.upvalues.iter().filter_map(Value::handle)),
-            Obj::Cell(v) => local.extend(v.handle()),
-            Obj::Data(_, fields) => local.extend(fields.iter().filter_map(Value::handle)),
-            Obj::Buffer(e) | Obj::Array(e) => {
-                local.extend(e.values().iter().filter_map(Value::handle))
-            }
-            Obj::Str(_)
-            | Obj::Scope(_)
-            | Obj::List(_)
-            | Obj::Map(_)
-            | Obj::Set(_)
-            | Obj::SortedMap(_)
-            | Obj::SortedSet(_) => {}
-            Obj::Task(t) => local.extend(t.result.as_ref().and_then(Value::handle)),
-            Obj::Channel(c) => {
-                let c = c.lock().unwrap_or_else(PoisonError::into_inner);
-                local.extend(
-                    c.buffer
-                        .iter()
-                        .chain(c.senders.iter().map(|(_, _, v)| v))
-                        .filter_map(Value::handle),
-                );
-            }
-        }
-    }
-
-    fn run_marker(&self, mut local: Vec<Gc>) {
-        let mut bytes = 0usize;
-        let mut slots = 0usize;
-        loop {
-            if let Some(gc) = local.pop() {
-                self.mark_gc(gc, &mut local, &mut bytes, &mut slots);
-                // Let an idle marker take half of a stack that has grown.
-                if local.len() > 1 && self.waiting.load(Relaxed) > 0 {
-                    let mut work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
-                    if !work.done {
-                        let half = local.len() / 2;
-                        let start = local.len() - half;
-                        work.queue.extend(local.drain(start..));
-                        drop(work);
-                        self.cv.notify_all();
-                    }
-                }
-                continue;
-            }
-            let mut work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
-            if work.done {
-                break;
-            }
-            if !work.queue.is_empty() {
-                let take = work.queue.len().min(MARK_BATCH);
-                let start = work.queue.len() - take;
-                local.extend(work.queue.drain(start..));
-                drop(work);
-                continue;
-            }
-            self.live_bytes.fetch_add(bytes, Relaxed);
-            bytes = 0;
-            self.live_slots.fetch_add(slots, Relaxed);
-            slots = 0;
-            work.idle += 1;
-            self.waiting.store(work.idle, Relaxed);
-            if work.idle >= work.markers {
-                work.done = true;
-                self.cv.notify_all();
-                break;
-            }
-            while !work.done && work.queue.is_empty() {
-                work = self.cv.wait(work).unwrap_or_else(PoisonError::into_inner);
-            }
-            work.idle -= 1;
-            self.waiting.store(work.idle, Relaxed);
-            if work.done && work.queue.is_empty() {
-                break;
-            }
-        }
-        if bytes != 0 {
-            self.live_bytes.fetch_add(bytes, Relaxed);
-        }
-        if slots != 0 {
-            self.live_slots.fetch_add(slots, Relaxed);
-        }
-    }
-}
-
 /// What a thread does around a call that may block for long, such as one
 /// that reads a file, so that other threads can collect garbage meanwhile
 /// (see [`Heap::blocking`]).
@@ -1299,7 +1160,22 @@ const SWEEP_RUN: usize = 4 * TAKE;
 const COUNT_EVERY: usize = 16 << 10;
 
 impl Heap {
+    /// A heap with one young generation, collected with every task's
+    /// roots at once: the VM's.
     pub fn new() -> Self {
+        Heap::with_store(false)
+    }
+
+    /// A heap where each task makes its objects in a [`TaskHeap`] of its
+    /// own and collects it alone, and values crossing between tasks are
+    /// promoted to the old generation: a native program's. What is made
+    /// outside a task (the program's literals and globals, as it loads)
+    /// is old from the start.
+    pub fn with_task_heaps() -> Self {
+        Heap::with_store(true)
+    }
+
+    fn with_store(task_heaps: bool) -> Self {
         let table = Table::reserve();
         let store = Arc::new(Store {
             table,
@@ -1310,15 +1186,13 @@ impl Heap {
                 free: Vec::new(),
                 sweep: 0,
             }),
-            bytes: AtomicUsize::new(0),
-            threshold: AtomicUsize::new(MIN_THRESHOLD),
+            task_heaps,
+            young_budget: YOUNG_BUDGET,
             min_threshold: AtomicUsize::new(MIN_THRESHOLD),
             old_bytes: AtomicUsize::new(0),
             old_slots: AtomicUsize::new(0),
             major_threshold: AtomicUsize::new(MIN_THRESHOLD),
             live: AtomicIsize::new(0),
-            cycle: AtomicU32::new(0),
-            last_cycle: AtomicU32::new(0),
             major_active: AtomicBool::new(false),
             major_color: AtomicU32::new(0),
             major_queue: Mutex::new(Vec::new()),
@@ -1326,9 +1200,8 @@ impl Heap {
             major_live_slots: AtomicUsize::new(0),
             slot_count: AtomicUsize::new(0),
             allocated: AtomicUsize::new(0),
-            young_lists: Mutex::new(Vec::new()),
-            remembered: Mutex::new(Remembered::default()),
             stress_collections: AtomicUsize::new(0),
+            stress_major_due: AtomicBool::new(false),
             trace: tracing(),
             collections: AtomicU64::new(0),
         });
@@ -1340,23 +1213,20 @@ impl Heap {
     }
 
     fn view(store: Arc<Store>, stress: bool) -> Heap {
-        let young = Young::new();
-        store
-            .young_lists
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(young.clone());
+        let mut own = Box::new(TaskHeap::new());
+        own.shared = store.task_heaps;
+        let current = NonNull::from(&mut *own);
         Heap {
             table: store.table,
             store,
-            young,
+            own,
+            current,
             taken: Vec::new(),
             bytes: 0,
             live: 0,
-            left: 0,
-            room: 0,
             stress,
             blocking: None,
+            major_due: false,
         }
     }
 
@@ -1383,35 +1253,44 @@ impl Heap {
         Heap::view(self.store.clone(), self.stress)
     }
 
-    /// Remember an old object whose field was just written, so a minor
-    /// collection scans it. Young objects need no barrier.
-    pub(crate) fn remember(&self, gc: Gc) {
+    /// Remember an old object whose field the running task just wrote, so
+    /// its next minor collection scans it. Young objects need no barrier.
+    pub(crate) fn remember(&mut self, gc: Gc) {
         let slot = self.table.slot(gc);
         if slot.flags.load(Relaxed) & OLD == 0 {
             return;
         }
+        if self.current().shared {
+            return;
+        }
         if slot.flags.fetch_or(REMEMBERED, Relaxed) & REMEMBERED == 0 {
-            self.store
-                .remembered
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .objects
-                .push(gc);
+            self.current_mut().remembered.push(gc);
         }
     }
 
-    /// Remember an old object written to, and darken the values it
-    /// overwrote and now holds for an incremental major cycle.
-    pub(crate) fn remember_write(&self, target: Gc, old: Option<Gc>, new: Option<Gc>) {
+    /// Remember an old object the running task wrote to, and darken the
+    /// values it overwrote and now holds for an incremental major cycle.
+    pub(crate) fn remember_write(&mut self, target: Gc, old: Option<Gc>, new: Option<Gc>) {
         self.remember(target);
-        if self.store.major_active.load(Relaxed) {
-            if let Some(gc) = old {
-                self.major_enqueue(gc);
-            }
-            if let Some(gc) = new {
-                self.major_enqueue(gc);
-            }
+        self.darken(old, new);
+    }
+
+    /// A write into `target`, an object every task may see (a channel):
+    /// with task heaps it holds only promoted values, so only the major
+    /// cycle need hear of it; with one young heap it is remembered too.
+    pub(crate) fn shared_write(&mut self, target: Gc, old: Option<Gc>, new: Option<Gc>) {
+        if self.store.task_heaps {
+            self.darken(old, new);
+        } else {
+            self.remember_write(target, old, new);
         }
+    }
+
+    /// Darken both values of a write, for an incremental major cycle,
+    /// into an object that never points into a task heap: a global, a
+    /// channel, or a task's result, which hold only promoted values.
+    pub fn darken(&self, old: Option<Gc>, new: Option<Gc>) {
+        self.globals_write(old, new);
     }
 
     /// Darken both values of a write into a root table, such as a global.
@@ -1604,7 +1483,7 @@ impl Heap {
     }
 
     /// Remember the cards of an old buffer covering elements `start..end`.
-    fn remember_buffer_cards(&self, gc: Gc, start: usize, end: usize) {
+    fn remember_buffer_cards(&mut self, gc: Gc, start: usize, end: usize) {
         if start >= end {
             return;
         }
@@ -1621,12 +1500,7 @@ impl Heap {
         }
         let first = start / CARD;
         let last = (end - 1) / CARD;
-        let mut remembered = self
-            .store
-            .remembered
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let cards = remembered.buffers.entry(gc).or_default();
+        let cards = self.current_mut().cards.entry(gc).or_default();
         let words = last / 64 + 1;
         if cards.len() < words {
             cards.resize(words, 0);
@@ -1644,26 +1518,25 @@ impl Heap {
         unsafe { &mut *(*self.table.slots.as_ptr().add(i)).obj.get() }
     }
 
-    /// Add what this view has made to the store's counts, and see how
-    /// much more the heap can take before a collection.
+    /// Add what this view has made to the store's counts.
     pub fn count(&mut self) {
+        self.major_due = self.needs_major();
         let made = std::mem::take(&mut self.bytes);
-        self.store.allocated.fetch_add(made, Relaxed);
-        let total = self.store.bytes.fetch_add(made, Relaxed) + made;
+        if made != 0 {
+            self.store.allocated.fetch_add(made, Relaxed);
+        }
         if self.live != 0 {
             self.store
                 .live
                 .fetch_add(std::mem::take(&mut self.live), Relaxed);
         }
-        self.left = self.store.threshold.load(Relaxed).saturating_sub(total);
-        self.room = self.left.min(COUNT_EVERY);
     }
 
-    /// Collect no more often than once `min` bytes are live: for threads
-    /// that would otherwise all stop for every small collection.
+    /// Start major cycles no sooner than once `min` bytes are old, and
+    /// mark a slice of one no more often than every `min` bytes made: for
+    /// threads that would otherwise all stop often.
     pub fn set_min_threshold(&mut self, min: usize) {
         self.store.min_threshold.store(min, Relaxed);
-        self.store.threshold.fetch_max(min, Relaxed);
         self.store.major_threshold.fetch_max(min, Relaxed);
         self.count();
     }
@@ -1674,23 +1547,32 @@ impl Heap {
         (self.store.live.load(Relaxed) + self.live) as usize
     }
 
-    /// The bytes used by objects not yet freed, counted as `live` is.
+    /// Roughly the bytes used by objects not yet freed: the old
+    /// generation's, as of the last major cycle and what has been made old
+    /// since, and the current task heap's young objects.
     pub fn bytes(&self) -> usize {
-        self.store.bytes.load(Relaxed) + self.bytes
+        self.store.old_bytes.load(Relaxed) + self.current().bytes
     }
 
-    /// Whether the VM should collect before allocating an object that holds
-    /// `extra` bytes besides its fixed size (a string's length, say).
-    pub fn wants_collection(&mut self, extra: usize) -> bool {
-        let wanted = size_of::<Option<Obj>>() + extra;
+    /// Whether the running task should collect its heap before allocating
+    /// an object that holds `extra` bytes besides its fixed size (a
+    /// string's length, say).
+    pub fn wants_minor(&self, extra: usize) -> bool {
+        let th = self.current();
+        if th.shared {
+            return false;
+        }
         if self.stress {
             return true;
         }
-        if self.bytes + wanted <= self.room {
-            return false;
-        }
-        self.count();
-        wanted > self.left
+        th.bytes + size_of::<Option<Obj>>() + extra > self.store.young_budget
+    }
+
+    /// Whether the VM should collect before allocating an object that holds
+    /// `extra` bytes besides its fixed size: a minor collection, major
+    /// work, or both.
+    pub fn wants_collection(&mut self, extra: usize) -> bool {
+        self.wants_minor(extra) || self.needs_major()
     }
 
     pub fn alloc_closure(&mut self, closure: Closure) -> Gc {
@@ -1745,6 +1627,8 @@ impl Heap {
             self.bytes += grew;
             if self.table.slot(gc).flags.load(Relaxed) & OLD != 0 {
                 self.store.old_bytes.fetch_add(grew, Relaxed);
+            } else {
+                self.current_mut().bytes += grew;
             }
             if self.bytes >= COUNT_EVERY {
                 self.count();
@@ -1881,27 +1765,32 @@ impl Heap {
 
     /// A new scope, opened by task `owner`.
     pub fn alloc_scope(&mut self, owner: TaskId) -> Gc {
-        self.alloc(Obj::Scope(Box::new(ScopeState {
+        self.alloc_shared(Obj::Scope(Box::new(ScopeState {
             owner,
             ..ScopeState::default()
         })))
     }
 
     pub fn alloc_task(&mut self) -> Gc {
-        self.alloc(Obj::Task(Box::default()))
+        self.alloc_shared(Obj::Task(Box::default()))
     }
 
     /// A new, empty channel.
     pub fn alloc_channel(&mut self, capacity: usize) -> Gc {
-        self.alloc(Obj::Channel(Box::new(Mutex::new(ChannelState {
+        self.alloc_shared(Obj::Channel(Box::new(Mutex::new(ChannelState {
             capacity,
             ..ChannelState::default()
         }))))
     }
 
+    /// Make `obj` in the current task heap, or old if that heap is shared.
     fn alloc(&mut self, obj: Obj) -> Gc {
+        if self.current().shared {
+            return self.alloc_old(obj);
+        }
+        let size = obj.size();
         self.live += 1;
-        self.bytes += obj.size();
+        self.bytes += size;
         // Natives make objects without asking whether to collect first.
         if self.bytes >= COUNT_EVERY {
             self.count();
@@ -1913,23 +1802,62 @@ impl Heap {
         // Only this view has the slot, which is free.
         *self.slot_mut(i as usize) = Some(obj);
         let gc = Gc(i);
+        let th = self.current_mut();
+        if th.tag == 0 {
+            th.tag = next_tag();
+        }
+        th.young.push(gc);
+        th.bytes += size;
+        let tag = th.tag;
         let slot = self.table.slot(gc);
         slot.flags.store(0, Relaxed);
-        // Objects made after a collection, while its lazy sweep is going on,
-        // are live for that sweep.
-        slot.marked.store(self.store.cycle.load(Relaxed), Relaxed);
-        self.young.push(gc);
-        if self.store.major_active.load(Relaxed) {
-            let color = self.store.major_color.load(Relaxed);
-            if self.major_mark_bits(gc, color) {
-                self.store
-                    .major_queue
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push(gc);
-            }
+        slot.owner.store(tag, Relaxed);
+        gc
+    }
+
+    /// Make `obj` straight in the old generation: an object every task
+    /// may see from the start, such as a scope, a task, or a channel,
+    /// which a task heap can't hold.
+    fn alloc_old(&mut self, obj: Obj) -> Gc {
+        let size = obj.size();
+        self.live += 1;
+        self.bytes += size;
+        if self.bytes >= COUNT_EVERY {
+            self.count();
+        }
+        let i = match self.taken.pop() {
+            Some(i) => i,
+            None => self.take(),
+        };
+        *self.slot_mut(i as usize) = Some(obj);
+        let gc = Gc(i);
+        let slot = self.table.slot(gc);
+        let active = self.store.major_active.load(Relaxed);
+        let color = self.store.major_color.load(Relaxed);
+        slot.owner.store(0, Relaxed);
+        slot.flags
+            .store(if active { OLD } else { with_major(OLD, color) }, Relaxed);
+        self.store.old_bytes.fetch_add(size, Relaxed);
+        self.store.old_slots.fetch_add(1, Relaxed);
+        // Made during a major cycle, it is marked, as live.
+        if active && self.major_mark_bits(gc, color) {
+            self.store
+                .major_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(gc);
         }
         gc
+    }
+
+    /// A new object that every task may see, in task-heap mode; otherwise
+    /// young, as any other.
+    fn alloc_shared(&mut self, obj: Obj) -> Gc {
+        if self.store.task_heaps {
+            self.alloc_old(obj)
+        } else {
+            self.alloc(obj)
+        }
     }
 
     /// Take free slots for this view's new objects, and return one of them.
@@ -1941,7 +1869,6 @@ impl Heap {
         let store = self.store.clone();
         let table = self.table;
         let trace = store.trace;
-        let cycle = store.cycle.load(Relaxed);
         let major_active = store.major_active.load(Relaxed);
         let major_color = store.major_color.load(Relaxed);
         let collection = if trace {
@@ -1966,16 +1893,11 @@ impl Heap {
                     slots.sweep += 1;
                     swept += 1;
                     let slot = table.slot(Gc(index as u32));
-                    let marked = slot.marked.load(Relaxed);
-                    if marked == RESERVED {
+                    if slot.owner.load(Relaxed) == RESERVED {
                         continue;
                     }
                     let flags = slot.flags.load(Relaxed);
-                    if flags & OLD != 0 {
-                        if major_active || major_bits(flags) == major_color {
-                            continue;
-                        }
-                    } else if marked == cycle {
+                    if flags & OLD == 0 || major_active || major_bits(flags) == major_color {
                         continue;
                     }
                     // SAFETY: the slot is below `len`, and `slots` keeps any
@@ -1983,7 +1905,7 @@ impl Heap {
                     let obj = unsafe { (&mut *slot.obj.get()).take() };
                     if let Some(obj) = obj {
                         garbage.push(obj);
-                        slot.marked.store(RESERVED, Relaxed);
+                        slot.owner.store(RESERVED, Relaxed);
                         slot.flags.store(0, Relaxed);
                         self.taken.push(index as u32);
                     }
@@ -2002,7 +1924,7 @@ impl Heap {
                     slots.len += 1;
                     grew = true;
                     let slot = table.slot(Gc(index as u32));
-                    slot.marked.store(RESERVED, Relaxed);
+                    slot.owner.store(RESERVED, Relaxed);
                     slot.flags.store(0, Relaxed);
                     self.taken.push(index as u32);
                 }
@@ -2089,7 +2011,6 @@ impl Heap {
     pub fn sweep_all(&mut self) {
         let store = self.store.clone();
         let table = self.table;
-        let cycle = store.cycle.load(Relaxed);
         let major_active = store.major_active.load(Relaxed);
         let major_color = store.major_color.load(Relaxed);
         let mut garbage = Vec::new();
@@ -2099,22 +2020,17 @@ impl Heap {
             slots.sweep = 0;
             for index in 0..end {
                 let slot = table.slot(Gc(index as u32));
-                let marked = slot.marked.load(Relaxed);
-                if marked == RESERVED {
+                if slot.owner.load(Relaxed) == RESERVED {
                     continue;
                 }
                 let flags = slot.flags.load(Relaxed);
-                if flags & OLD != 0 {
-                    if major_active || major_bits(flags) == major_color {
-                        continue;
-                    }
-                } else if marked == cycle {
+                if flags & OLD == 0 || major_active || major_bits(flags) == major_color {
                     continue;
                 }
                 // SAFETY: `slots` keeps views from taking or filling it.
                 if let Some(obj) = unsafe { (&mut *slot.obj.get()).take() } {
                     garbage.push(obj);
-                    slot.marked.store(RESERVED, Relaxed);
+                    slot.owner.store(RESERVED, Relaxed);
                     slot.flags.store(0, Relaxed);
                     slots.free.push(index as u32);
                 }
@@ -2127,58 +2043,326 @@ impl Heap {
         drop(garbage);
     }
 
-    /// Scan the children of the old objects written since the last minor
-    /// collection, and clear their remembered bits.
-    fn scan_remembered(&self, work: &mut Vec<Gc>) {
-        let (objects, buffers) = {
-            let mut remembered = self
-                .store
-                .remembered
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            (
-                std::mem::take(&mut remembered.objects),
-                std::mem::take(&mut remembered.buffers),
-            )
-        };
-        for gc in objects {
+    /// The task heap this view allocates into now.
+    fn current(&self) -> &TaskHeap {
+        // SAFETY: `current` is this view's own task heap, or the running
+        // task's, which outlives its turn on this view's thread.
+        unsafe { self.current.as_ref() }
+    }
+
+    fn current_mut(&mut self) -> &mut TaskHeap {
+        // SAFETY: as for `current`; this view is the only one using it.
+        unsafe { self.current.as_mut() }
+    }
+
+    /// Allocate into `heap`, the heap of the task about to run on this
+    /// view's thread, until [`leave_task`](Heap::leave_task).
+    ///
+    /// # Safety
+    ///
+    /// `heap` must stay where it is, and be used by nothing else, until
+    /// then.
+    pub unsafe fn enter_task(&mut self, heap: &mut TaskHeap) {
+        self.current = NonNull::from(heap);
+    }
+
+    /// Allocate into this view's own heap again, as a task stops running
+    /// on its thread.
+    pub fn leave_task(&mut self) {
+        self.current = NonNull::from(&mut *self.own);
+    }
+
+    /// Make every object a task heap reaches from `value` old, for a value
+    /// about to be seen by another task: sent on a channel, or captured by
+    /// a task being spawned. Nothing outside a task's heap may point into
+    /// it, so that the task can collect it alone. With a single young heap
+    /// (the VM's), this does nothing.
+    pub fn promote(&self, value: &Value) {
+        if !self.store.task_heaps {
+            return;
+        }
+        let th = self.current();
+        let tag = th.tag;
+        if tag == 0 || th.shared {
+            return;
+        }
+        let cycle = next_mark();
+        let born_from = th.last_cycle;
+        let active = self.store.major_active.load(Relaxed);
+        let color = self.store.major_color.load(Relaxed);
+        let slot_count = self.store.slot_count.load(Relaxed);
+        let mut work: Vec<Gc> = value.handle().into_iter().collect();
+        let mut queued = Vec::new();
+        let (mut bytes, mut slots) = (0usize, 0usize);
+        while let Some(gc) = work.pop() {
+            if gc.0 as usize >= slot_count {
+                continue;
+            }
             let slot = self.table.slot(gc);
+            if slot.owner.load(Relaxed) != tag {
+                continue;
+            }
+            // SAFETY: the object is this task's, so nothing else changes it.
+            let Some(obj) = (unsafe { &*slot.obj.get() }) else {
+                continue;
+            };
+            slot.owner.store(0, Relaxed);
+            self.make_old(gc, slot, active, color, &mut queued);
+            slots += 1;
+            bytes += Self::push_children(obj, cycle, born_from, &mut work);
+        }
+        self.store.old_bytes.fetch_add(bytes, Relaxed);
+        self.store.old_slots.fetch_add(slots, Relaxed);
+        if !queued.is_empty() {
+            self.store
+                .major_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(queued);
+        }
+    }
+
+    /// Push the handles `obj` holds to `work`, entering list, map, and
+    /// sorted-map nodes born since `born_from` that this traversal (its
+    /// `cycle`) hasn't. Returns the bytes of the object and the nodes
+    /// entered.
+    fn push_children(obj: &Obj, cycle: u32, born_from: u32, work: &mut Vec<Gc>) -> usize {
+        let add = |work: &mut Vec<Gc>, v: &Value| work.extend(v.handle());
+        match obj {
+            Obj::List(l) => {
+                size_of::<Option<Obj>>() + l.visit_unseen(cycle, born_from, |v| add(work, v))
+            }
+            Obj::Map(m) | Obj::Set(m) => {
+                size_of::<Option<Obj>>() + m.visit_unseen(cycle, born_from, |v| add(work, v))
+            }
+            Obj::SortedMap(t) | Obj::SortedSet(t) => {
+                size_of::<Option<Obj>>() + t.visit_unseen(cycle, born_from, |v| add(work, v))
+            }
+            other => {
+                match other {
+                    Obj::Closure(c) => c.upvalues.iter().for_each(|v| add(work, v)),
+                    Obj::Cell(v) => add(work, v),
+                    Obj::Data(_, fields) => fields.iter().for_each(|v| add(work, v)),
+                    Obj::Buffer(e) | Obj::Array(e) => e.values().iter().for_each(|v| add(work, v)),
+                    Obj::Task(t) => {
+                        if let Some(v) = &t.result {
+                            add(work, v);
+                        }
+                    }
+                    Obj::Channel(c) => {
+                        let c = c.lock().unwrap_or_else(PoisonError::into_inner);
+                        c.buffer
+                            .iter()
+                            .chain(c.senders.iter().map(|(_, _, v)| v))
+                            .for_each(|v| add(work, v));
+                    }
+                    Obj::Str(_)
+                    | Obj::Scope(_)
+                    | Obj::List(_)
+                    | Obj::Map(_)
+                    | Obj::Set(_)
+                    | Obj::SortedMap(_)
+                    | Obj::SortedSet(_) => {}
+                }
+                other.size()
+            }
+        }
+    }
+
+    /// Make the young object in `slot` old, clearing its minor mark. Old
+    /// slots are swept by major colour, so outside a major cycle it takes
+    /// the current colour, as live; during one it is marked for the cycle,
+    /// and queued if newly marked, so that what it reaches is kept.
+    fn make_old(&self, gc: Gc, slot: &Slot, active: bool, color: u32, queued: &mut Vec<Gc>) {
+        let mut flags = slot.flags.load(Relaxed);
+        loop {
+            let mut next = (flags | OLD) & !MINOR;
+            if !active {
+                next = with_major(next, color);
+            }
+            match slot
+                .flags
+                .compare_exchange_weak(flags, next, Relaxed, Relaxed)
+            {
+                Ok(_) => break,
+                Err(now) => flags = now,
+            }
+        }
+        if active && major_bits(flags) != color && self.major_mark_bits(gc, color) {
+            queued.push(gc);
+        }
+    }
+
+    /// Collect the current task heap alone: mark its young objects that
+    /// `roots`, `extra`, the old objects it wrote (its remembered set),
+    /// and, during a major cycle, its young objects that cycle has marked
+    /// reach; make those old, and free the rest, here and now. Nothing else
+    /// points into a task heap, so no other thread need stop.
+    pub fn minor<'a>(
+        &mut self,
+        roots: impl IntoIterator<Item = &'a Value>,
+        extra: impl IntoIterator<Item = Gc>,
+    ) {
+        self.minor_inner(roots, extra, true);
+    }
+
+    /// A minor collection, as [`minor`](Heap::minor), that leaves out the
+    /// remembered set when `remembered` is false: during a full major
+    /// collection, which reaches the young children of every live old
+    /// object, the dead old objects the task wrote would keep theirs.
+    fn minor_inner<'a>(
+        &mut self,
+        roots: impl IntoIterator<Item = &'a Value>,
+        extra: impl IntoIterator<Item = Gc>,
+        remembered: bool,
+    ) {
+        self.count();
+        let store = self.store.clone();
+        if self.current().shared {
+            return;
+        }
+        if self.stress {
+            let n = store.stress_collections.fetch_add(1, Relaxed);
+            if n % STRESS_MAJOR_EVERY == STRESS_MAJOR_EVERY - 1 {
+                store.stress_major_due.store(true, Relaxed);
+            }
+        }
+        let trace = store.trace;
+        let collection = if trace {
+            store.collections.fetch_add(1, Relaxed) + 1
+        } else {
+            0
+        };
+        let started = trace.then(Instant::now);
+        let cycle = next_mark();
+        let active = store.major_active.load(Relaxed);
+        let color = store.major_color.load(Relaxed);
+        let slot_count = store.slot_count.load(Relaxed);
+        let table = self.table;
+        let th = self.current_mut();
+        let tag = th.tag;
+        let born_from = th.last_cycle;
+        let young = std::mem::take(&mut th.young);
+        let use_remembered = remembered;
+        let remembered = std::mem::take(&mut th.remembered);
+        let mut cards = std::mem::take(&mut th.cards);
+        th.bytes = 0;
+        th.last_cycle = cycle;
+        let mut work: Vec<Gc> = roots.into_iter().filter_map(Value::handle).collect();
+        work.extend(extra);
+        if active {
+            for &gc in &young {
+                let slot = table.slot(gc);
+                let flags = slot.flags.load(Relaxed);
+                if slot.owner.load(Relaxed) == tag && flags & OLD == 0 && major_bits(flags) == color
+                {
+                    work.push(gc);
+                }
+            }
+        }
+        if !use_remembered {
+            cards.clear();
+        }
+        for gc in remembered {
+            let slot = table.slot(gc);
             slot.flags.fetch_and(!REMEMBERED, Relaxed);
-            // SAFETY: every view is stopped while one collects.
-            let Some(obj) = (unsafe { &*slot.obj.get() }) else {
+            if !use_remembered {
                 continue;
-            };
-            self.scan_children(obj, None, work);
+            }
+            // SAFETY: an object this task wrote is its own to read.
+            if let Some(obj) = unsafe { &*slot.obj.get() } {
+                Self::scan_children(obj, None, &mut work);
+            }
         }
-        for (gc, cards) in buffers {
-            let slot = self.table.slot(gc);
-            // SAFETY: every view is stopped while one collects.
-            let Some(obj) = (unsafe { &*slot.obj.get() }) else {
+        for (gc, cards) in cards {
+            // SAFETY: as above.
+            if let Some(obj) = unsafe { &*table.slot(gc).obj.get() } {
+                Self::scan_children(obj, Some(&cards), &mut work);
+            }
+        }
+        let (mut bytes, mut slots) = (0usize, 0usize);
+        if tag != 0 {
+            while let Some(gc) = work.pop() {
+                // A stale register may hold a handle that was never made,
+                // or was freed and made again by another task.
+                if gc.0 as usize >= slot_count {
+                    continue;
+                }
+                let slot = table.slot(gc);
+                if slot.owner.load(Relaxed) != tag {
+                    continue;
+                }
+                // SAFETY: the object is this task's, so nothing else changes it.
+                let Some(obj) = (unsafe { &*slot.obj.get() }) else {
+                    continue;
+                };
+                if slot.flags.fetch_or(MINOR, Relaxed) & MINOR != 0 {
+                    continue;
+                }
+                slots += 1;
+                bytes += Self::push_children(obj, cycle, born_from, &mut work);
+            }
+        }
+        let marked = started.map(|t| t.elapsed());
+        let mut garbage = Vec::new();
+        let mut queued = Vec::new();
+        for gc in young {
+            let slot = table.slot(gc);
+            if slot.owner.load(Relaxed) != tag {
                 continue;
-            };
-            self.scan_children(obj, Some(&cards), work);
+            }
+            if slot.flags.load(Relaxed) & MINOR != 0 {
+                slot.owner.store(0, Relaxed);
+                self.make_old(gc, slot, active, color, &mut queued);
+                continue;
+            }
+            // SAFETY: the object is this task's, and unreachable.
+            if let Some(obj) = unsafe { (&mut *slot.obj.get()).take() } {
+                garbage.push(obj);
+                slot.flags.store(0, Relaxed);
+                slot.owner.store(RESERVED, Relaxed);
+                self.taken.push(gc.0);
+            }
         }
-    }
-
-    fn clear_remembered(&self) {
-        let (objects, buffers) = {
-            let mut remembered = self
-                .store
-                .remembered
+        store.old_bytes.fetch_add(bytes, Relaxed);
+        store.old_slots.fetch_add(slots, Relaxed);
+        if !queued.is_empty() {
+            store
+                .major_queue
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            (
-                std::mem::take(&mut remembered.objects),
-                std::mem::take(&mut remembered.buffers),
-            )
-        };
-        for gc in objects {
-            self.table.slot(gc).flags.fetch_and(!REMEMBERED, Relaxed);
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(queued);
         }
-        drop(buffers);
+        CURRENT_BIRTH.fetch_max(cycle, Relaxed);
+        self.live -= garbage.len() as isize;
+        self.give_back();
+        let swept = started.map(|t| t.elapsed());
+        let freed = garbage.len();
+        drop(garbage);
+        if let (Some(started), Some(marked), Some(swept)) = (started, marked, swept) {
+            eprintln!(
+                "gc #{collection} minor mark {:.3} ms, sweep {:.3} ms, drop {:.3} ms, promoted {bytes} bytes in {slots} slots, {freed} garbage objects",
+                millis(marked),
+                millis(swept - marked),
+                millis(started.elapsed() - swept),
+            );
+        }
+        self.count();
     }
 
-    fn scan_children(&self, obj: &Obj, cards: Option<&[u64]>, work: &mut Vec<Gc>) {
+    /// Give the store back the free slots this view holds beyond what it
+    /// needs, which a minor collection can leave it with many of.
+    fn give_back(&mut self) {
+        if self.taken.len() <= 4 * TAKE {
+            return;
+        }
+        self.taken.sort_unstable_by(|a, b| b.cmp(a));
+        let extra = self.taken.len() - 2 * TAKE;
+        let mut slots = self.store.slots();
+        slots.free.extend(self.taken.drain(..extra));
+    }
+
+    fn scan_children(obj: &Obj, cards: Option<&[u64]>, work: &mut Vec<Gc>) {
         let mut add = |v: &Value| work.extend(v.handle());
         match obj {
             Obj::Cell(v) => add(v),
@@ -2225,246 +2409,140 @@ impl Heap {
         }
     }
 
-    /// Clear every view's young list, making the survivors old.
-    fn promote_young(&self, cycle: u32) {
-        let active = self.store.major_active.load(Relaxed);
-        let color = self.store.major_color.load(Relaxed);
-        let lists: Vec<Arc<Young>> = self
-            .store
-            .young_lists
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        let mut queued = Vec::new();
-        for young in lists {
-            // SAFETY: every view is stopped while one collects.
-            let entries = unsafe { &mut *young.slots.get() };
-            for &gc in entries.iter() {
-                let slot = self.table.slot(gc);
-                let flags = slot.flags.load(Relaxed);
-                if slot.marked.load(Relaxed) == cycle || (active && major_bits(flags) == color) {
-                    if active {
-                        slot.flags.fetch_or(OLD, Relaxed);
-                        if major_bits(flags) != color && self.major_mark_bits(gc, color) {
-                            queued.push(gc);
-                        }
-                    } else {
-                        let mut flags = flags;
-                        let mut next = with_major(flags, color) | OLD;
-                        if next != flags {
-                            loop {
-                                match slot
-                                    .flags
-                                    .compare_exchange_weak(flags, next, Relaxed, Relaxed)
-                                {
-                                    Ok(_) => break,
-                                    Err(now) => {
-                                        flags = now;
-                                        next = with_major(flags, color) | OLD;
-                                        if next == flags {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            entries.clear();
+    /// Whether the heap wants a stop for major work: to start a major
+    /// cycle, because the old generation has doubled since the last, or
+    /// to mark a slice of the one under way.
+    pub fn wants_major(&self) -> bool {
+        if self.stress {
+            return self.needs_major();
         }
-        if !queued.is_empty() {
-            self.store
-                .major_queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .extend(queued);
-        }
+        self.major_due
     }
 
-    /// Add the young slots already marked by the running major cycle to a
-    /// minor collection's roots, so their young children are promoted too.
-    fn seed_major_young(&self, work: &mut Vec<Gc>) {
-        if !self.store.major_active.load(Relaxed) {
-            return;
+    /// Whether the heap wants major work, looked at afresh: what
+    /// [`wants_major`](Heap::wants_major) gives, as of this view's last
+    /// [`count`](Heap::count), so that each allocation needn't read what
+    /// every other thread writes.
+    pub fn needs_major(&self) -> bool {
+        let store = &self.store;
+        if store.major_active.load(Relaxed) {
+            return self.stress
+                || store.allocated.load(Relaxed) + self.bytes >= store.min_threshold.load(Relaxed);
         }
-        let color = self.store.major_color.load(Relaxed);
-        let lists: Vec<Arc<Young>> = self
-            .store
-            .young_lists
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        for young in lists {
-            // SAFETY: every view is stopped while one collects.
-            let entries = unsafe { &mut *young.slots.get() };
-            for &gc in entries.iter() {
-                let flags = self.table.slot(gc).flags.load(Relaxed);
-                if flags & OLD == 0 && major_bits(flags) == color {
-                    work.push(gc);
-                }
-            }
+        if self.stress {
+            return store.stress_major_due.load(Relaxed);
         }
+        store.old_bytes.load(Relaxed) >= store.major_threshold.load(Relaxed)
     }
 
-    /// Free every object not reachable from `roots` or `extra`: mark them,
-    /// leaving the slots of the unreachable to be swept lazily as views take
-    /// free slots and drop what they find there.
+    /// Do the major work the heap wants, while every other view is
+    /// stopped: start a major cycle from `roots`, every root of every task,
+    /// or mark a slice of the one under way, and end it once its work is
+    /// done. Old objects it didn't mark are then swept lazily.
+    pub fn major_step(&mut self, roots: Vec<Gc>) {
+        self.count();
+        let store = self.store.clone();
+        let trace = store.trace;
+        let started = trace.then(Instant::now);
+        let starting = !store.major_active.load(Relaxed);
+        if starting {
+            if !self.needs_major() {
+                return;
+            }
+            store.stress_major_due.store(false, Relaxed);
+            self.major_start(&roots);
+        }
+        // A slice marks as many objects as there were 64 bytes made since
+        // the last: what was made before the cycle started doesn't count,
+        // so the stop that starts it does little more than mark the roots.
+        let allocated = store.allocated.swap(0, Relaxed);
+        let budget = if self.stress {
+            8
+        } else if starting {
+            64
+        } else {
+            (allocated / 64).clamp(64, 65536)
+        };
+        let finished = self.major_slice(budget);
+        if finished {
+            let live_bytes = store.major_live_bytes.load(Relaxed);
+            let live_slots = store.major_live_slots.load(Relaxed);
+            self.major_finish(live_bytes, live_slots);
+        }
+        if let Some(started) = started {
+            let collection = store.collections.fetch_add(1, Relaxed) + 1;
+            let what = match (starting, finished) {
+                (true, true) => "start and end",
+                (true, false) => "start",
+                (false, true) => "end",
+                (false, false) => "slice",
+            };
+            eprintln!(
+                "gc #{collection} major {what} {:.3} ms, old {} bytes in {} slots, {} slots used",
+                millis(started.elapsed()),
+                store.old_bytes.load(Relaxed),
+                store.old_slots.load(Relaxed),
+                store.slot_count.load(Relaxed),
+            );
+        }
+        self.count();
+    }
+
+    /// Collect the current heap: the major work the heap wants, then a
+    /// minor collection, for the VM, which runs every task on one thread
+    /// and so needs no other view to stop. Every live value must be in
+    /// `roots`, or reachable from them or `extra`.
     pub fn collect<'a>(
         &mut self,
         roots: impl IntoIterator<Item = &'a Value>,
         extra: impl IntoIterator<Item = Gc>,
     ) -> Garbage {
-        self.collect_inner(roots, extra, |_| {}, false)
+        let roots: Vec<&Value> = roots.into_iter().collect();
+        let extra: Vec<Gc> = extra.into_iter().collect();
+        // One thread runs every task, so each collection marks a slice of
+        // a major cycle under way, as it is free to.
+        if self.store.major_active.load(Relaxed) || self.needs_major() {
+            let handles = roots
+                .iter()
+                .filter_map(|v| v.handle())
+                .chain(extra.iter().copied())
+                .collect();
+            self.major_step(handles);
+        }
+        self.minor(roots, extra);
+        Garbage {
+            objects: Vec::new(),
+            trace: None,
+        }
     }
 
-    /// Collect both young and old objects, whether or not old bytes have
-    /// doubled. Used by tests and by the VM's explicit collection.
+    /// Collect both young and old objects, all at once, whether or not old
+    /// bytes have doubled. Used by tests and by the VM's explicit
+    /// collection.
     pub fn collect_major<'a>(
         &mut self,
         roots: impl IntoIterator<Item = &'a Value>,
         extra: impl IntoIterator<Item = Gc>,
     ) -> Garbage {
-        self.collect_inner(roots, extra, |_| {}, true)
-    }
-
-    pub(crate) fn collect_with<'a, P>(
-        &mut self,
-        roots: impl IntoIterator<Item = &'a Value>,
-        extra: impl IntoIterator<Item = Gc>,
-        publish: P,
-    ) -> Garbage
-    where
-        P: FnOnce(&Arc<MarkJob>),
-    {
-        self.collect_inner(roots, extra, publish, false)
-    }
-
-    fn collect_inner<'a, P>(
-        &mut self,
-        roots: impl IntoIterator<Item = &'a Value>,
-        extra: impl IntoIterator<Item = Gc>,
-        publish: P,
-        force_major: bool,
-    ) -> Garbage
-    where
-        P: FnOnce(&Arc<MarkJob>),
-    {
         self.count();
-        let store = self.store.clone();
-        let trace = store.trace;
-        let collection = if trace {
-            store.collections.fetch_add(1, Relaxed) + 1
-        } else {
-            0
-        };
-        let cycle = next_mark();
-        store.cycle.store(cycle, Relaxed);
-        let slots = store.slots();
-        let len = slots.len;
-        let mut work: Vec<Gc> = roots.into_iter().filter_map(Value::handle).collect();
-        work.extend(extra);
-        let mark_started = trace.then(Instant::now);
-        if force_major {
-            self.clear_remembered();
-            self.major_start(&work);
-            while !self.major_slice(usize::MAX) {}
-            let mark_elapsed = mark_started.map(|started| started.elapsed());
-            self.promote_young(cycle);
-            let live_bytes = store.major_live_bytes.load(Relaxed);
-            let live_slots = store.major_live_slots.load(Relaxed);
-            self.major_finish(live_bytes, live_slots);
-            let young_budget = store.min_threshold.load(Relaxed);
-            store.allocated.store(0, Relaxed);
-            store.bytes.store(live_bytes, Relaxed);
-            store
-                .threshold
-                .store(live_bytes.saturating_add(young_budget), Relaxed);
-            store.last_cycle.store(cycle, Relaxed);
-            CURRENT_BIRTH.fetch_max(cycle, Relaxed);
-            drop(slots);
-            if trace {
-                eprintln!(
-                    "gc #{collection} mark {:.3} ms, sweep 0.000 ms, live {live_bytes} bytes in {live_slots} slots, {len} slots used, 0 garbage slots, major",
-                    millis(mark_elapsed.expect("timed")),
-                );
-            }
-            self.count();
-            return Garbage {
-                objects: Vec::new(),
-                trace: None,
-            };
-        }
-
-        let major_active = store.major_active.load(Relaxed);
-        let start_major = if major_active {
-            false
-        } else if self.stress {
-            let n = store.stress_collections.fetch_add(1, Relaxed);
-            n % STRESS_MAJOR_EVERY == STRESS_MAJOR_EVERY - 1
-        } else {
-            store.old_bytes.load(Relaxed) >= store.major_threshold.load(Relaxed)
-        };
-        if start_major {
-            self.major_start(&work);
-        }
-        let allocated = store.allocated.swap(0, Relaxed);
-        let budget = if self.stress {
-            8
-        } else {
-            ((allocated / 64).clamp(64, 65536)) as usize
-        };
-        let mut sliced = false;
-        if store.major_active.load(Relaxed) {
-            sliced = !self.major_slice(budget);
-        }
-        if store.major_active.load(Relaxed) {
-            self.seed_major_young(&mut work);
-        }
-        self.scan_remembered(&mut work);
-        let born_from = store.last_cycle.load(Relaxed);
-        let job = Arc::new(MarkJob::new(self.table, cycle, true, born_from, len));
-        publish(&job);
-        job.run_marker(work);
-        let mark_elapsed = if trace {
-            Some(mark_started.expect("timed").elapsed())
-        } else {
-            None
-        };
-        let marked_bytes = job.live_bytes.load(Relaxed);
-        let marked_slots = job.live_slots.load(Relaxed);
-        let mut live_bytes = store.old_bytes.fetch_add(marked_bytes, Relaxed) + marked_bytes;
-        let mut live_slots = store.old_slots.fetch_add(marked_slots, Relaxed) + marked_slots;
-        self.promote_young(cycle);
-        let finished_major = store.major_active.load(Relaxed)
-            && !sliced
-            && self
-                .store
-                .major_queue
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_empty();
-        if finished_major {
-            live_bytes = store.major_live_bytes.load(Relaxed);
-            live_slots = store.major_live_slots.load(Relaxed);
-            self.major_finish(live_bytes, live_slots);
-        }
-        let young_budget = store.min_threshold.load(Relaxed);
-        store.bytes.store(live_bytes, Relaxed);
-        store
-            .threshold
-            .store(live_bytes.saturating_add(young_budget), Relaxed);
-        store.last_cycle.store(cycle, Relaxed);
-        CURRENT_BIRTH.fetch_max(cycle, Relaxed);
-        drop(slots);
-        if trace {
-            let kind = if finished_major { "major" } else { "minor" };
-            let major_started = if start_major { ", major started" } else { "" };
-            eprintln!(
-                "gc #{collection} mark {:.3} ms, sweep 0.000 ms, live {live_bytes} bytes in {live_slots} slots, {len} slots used, 0 garbage slots, {kind}{major_started}",
-                millis(mark_elapsed.expect("timed")),
-            );
-        }
+        let roots: Vec<&Value> = roots.into_iter().collect();
+        let extra: Vec<Gc> = extra.into_iter().collect();
+        let handles: Vec<Gc> = roots
+            .iter()
+            .filter_map(|v| v.handle())
+            .chain(extra.iter().copied())
+            .collect();
+        // A new cycle, even if one is under way: its snapshot would keep
+        // what has died since.
+        self.major_start(&handles);
+        while !self.major_slice(usize::MAX) {}
+        // The young objects the cycle marked are kept, and made old.
+        self.minor_inner(roots, extra, false);
+        while !self.major_slice(usize::MAX) {}
+        let live_bytes = self.store.major_live_bytes.load(Relaxed);
+        let live_slots = self.store.major_live_slots.load(Relaxed);
+        self.major_finish(live_bytes, live_slots);
+        self.store.allocated.store(0, Relaxed);
         self.count();
         Garbage {
             objects: Vec::new(),
@@ -2484,7 +2562,7 @@ impl Drop for Heap {
         let mut slots = self.store.slots();
         for &index in &taken {
             let slot = self.table.slot(Gc(index));
-            slot.marked.store(RESERVED, Relaxed);
+            slot.owner.store(RESERVED, Relaxed);
             slot.flags.store(0, Relaxed);
         }
         slots.free.extend(taken);
@@ -2514,7 +2592,7 @@ impl Store {
             unsafe {
                 self.table.slots.as_ptr().add(i).write(Slot {
                     obj: UnsafeCell::new(None),
-                    marked: AtomicU32::new(0),
+                    owner: AtomicU32::new(0),
                     flags: AtomicU32::new(0),
                 })
             };
@@ -2605,27 +2683,32 @@ mod tests {
         }
         b.count();
         assert_eq!(a.live(), made.len());
-        // What b made and a doesn't keep is freed, and a can reuse it.
+        // Each view collects its own young objects: what each made and
+        // doesn't keep is freed.
         let kept: Vec<Value> = made[..2].iter().map(|(gc, _)| Value::Str(*gc)).collect();
         a.collect(&kept, []);
-        a.sweep_all();
+        b.collect(&kept, []);
+        b.count();
         assert_eq!(a.live(), 2);
         drop(b);
         assert_eq!(a.str(made[1].0), "b0");
     }
 
     #[test]
-    fn lazy_sweeping_frees_garbage_when_a_view_takes_slots() {
+    fn lazy_sweeping_frees_old_garbage_when_a_view_takes_slots() {
         let mut heap = Heap::new();
         let kept_gc = heap.alloc_str("kept".into());
         let kept = Value::Str(kept_gc);
+        let mut old = Vec::new();
         for i in 0..1000 {
-            heap.alloc_str(format!("garbage {i}"));
+            old.push(Value::Str(heap.alloc_str(format!("garbage {i}"))));
         }
+        // Made old, then dropped: a major collection marks only `kept`.
+        heap.collect(old.iter().chain([&kept]), []);
         let roots = [kept];
-        heap.collect(&roots, []);
+        heap.collect_major(&roots, []);
         let before = heap.live();
-        assert!(before > 1000, "garbage stays until swept: {before}");
+        assert!(before > 1000, "old garbage stays until swept: {before}");
         let mut made = Vec::new();
         for i in 0..(TAKE * 4) {
             made.push(Value::Str(heap.alloc_str(format!("new {i}"))));
@@ -2637,31 +2720,90 @@ mod tests {
     }
 
     #[test]
-    fn other_views_can_help_mark() {
+    fn a_minor_collection_frees_young_garbage_at_once() {
         let mut heap = Heap::new();
+        let kept = Value::Str(heap.alloc_str("kept".into()));
+        for i in 0..1000 {
+            heap.alloc_str(format!("garbage {i}"));
+        }
+        heap.collect(&[kept.clone()], []);
+        assert_eq!(heap.live(), 1);
+        // The freed slots are used again.
+        let len = heap.store.slot_count.load(Relaxed);
+        for i in 0..1000 {
+            heap.alloc_str(format!("again {i}"));
+        }
+        assert_eq!(heap.store.slot_count.load(Relaxed), len);
+    }
+
+    #[test]
+    fn a_task_heap_is_collected_alone() {
+        let mut heap = Heap::with_task_heaps();
+        let mut a = TaskHeap::new();
+        let mut b = TaskHeap::new();
+        // SAFETY: each task heap outlives its use, and only this thread
+        // uses it.
+        unsafe { heap.enter_task(&mut a) };
+        let a_kept = heap.alloc_str("a kept".into());
+        heap.alloc_str("a garbage".into());
+        unsafe { heap.enter_task(&mut b) };
+        let b_young = heap.alloc_str("b young".into());
+        // Task a collects with only its own roots: b's object stays.
+        unsafe { heap.enter_task(&mut a) };
+        heap.minor(&[Value::Str(a_kept)], []);
+        assert_eq!(heap.str(a_kept), "a kept");
+        assert_eq!(heap.str(b_young), "b young");
+        assert_eq!(heap.live(), 2);
+        unsafe { heap.enter_task(&mut b) };
+        heap.minor(&[], []);
+        heap.leave_task();
+        assert_eq!(heap.live(), 1);
+    }
+
+    #[test]
+    fn a_promoted_value_outlives_its_task() {
+        let mut heap = Heap::with_task_heaps();
+        let mut task = TaskHeap::new();
+        unsafe { heap.enter_task(&mut task) };
+        let s = heap.alloc_str("sent".into());
         let mut list = List::default();
-        let mut strings = Vec::new();
-        for i in 0..4000 {
-            let gc = heap.alloc_str(format!("item {i}"));
-            strings.push(gc);
-            list.push(Value::Str(gc));
-        }
-        let root = Value::List(heap.alloc_list(list));
-        let mut helpers = Vec::new();
-        heap.collect_with(std::iter::once(&root), [], |job| {
-            for _ in 0..3 {
-                let job = job.clone();
-                helpers.push(std::thread::spawn(move || job.help()));
-            }
-        });
-        for helper in helpers {
-            helper.join().unwrap();
-        }
-        for (i, gc) in strings.iter().enumerate() {
-            assert_eq!(heap.str(*gc), format!("item {i}"));
-        }
+        list.push(Value::Str(s));
+        let list = Value::List(heap.alloc_list(list));
+        heap.alloc_str("garbage".into());
+        heap.promote(&list);
+        // The task ends keeping nothing: what it sent is old, and stays.
+        heap.minor(&[], []);
+        heap.leave_task();
+        drop(task);
+        assert_eq!(heap.live(), 2);
+        assert_eq!(heap.list(list.handle().unwrap()).len(), 1);
+        assert_eq!(heap.str(s), "sent");
+    }
+
+    #[test]
+    fn a_stale_young_handle_is_skipped() {
+        let mut heap = Heap::with_task_heaps();
+        let mut a = TaskHeap::new();
+        let mut b = TaskHeap::new();
+        unsafe { heap.enter_task(&mut a) };
+        let gc = heap.alloc_str("a".into());
+        heap.promote(&Value::Str(gc));
+        // Freed by a major collection that doesn't keep it, and made
+        // again in its slot by task b.
+        heap.leave_task();
+        heap.collect_major(&[], []);
         heap.sweep_all();
-        assert_eq!(heap.live(), 4001);
+        unsafe { heap.enter_task(&mut b) };
+        let mut again = heap.alloc_str("b".into());
+        while again != gc {
+            again = heap.alloc_str("b".into());
+        }
+        // Task a's young list still holds the handle; its collection
+        // leaves b's object alone.
+        unsafe { heap.enter_task(&mut a) };
+        heap.minor(&[], []);
+        assert_eq!(heap.str(gc), "b");
+        heap.leave_task();
     }
 
     #[test]
@@ -2709,6 +2851,7 @@ mod tests {
         // Promote the roots to old first.
         heap.collect(&roots, []);
         heap.store.major_threshold.store(0, Relaxed);
+        heap.store.allocated.store(0, Relaxed);
         // Start an incremental major cycle; the slice leaves work over.
         heap.collect(&roots, []);
         assert!(heap.store.major_active.load(Relaxed));

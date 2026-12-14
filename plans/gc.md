@@ -345,10 +345,88 @@ and the runtime's `major_gc.c` / `minor_gc.c`:
    to 2.274 ms from the root snapshot and slice work. Lazy sweep and
    drop maxima stayed small (at most 0.1 ms sweep and 1.3 ms drop, the
    latter on the list benchmark).
-4. **Task heaps** (m-n.md step 4): the young list of step 2 becomes per
-   task, the minor collection runs on the task alone, and promotion at
-   `spawn`, `send`, and `join` replaces the barrier's remembered set for
-   anything that crosses. Nodes become heap objects here.
+4. **Task heaps** (m-n.md step 4), ✅ but for nodes becoming heap
+   objects, which is left for its own step (see below):
+   - *A `TaskHeap` per task*, kept in its fiber: its young list, its
+     remembered set and buffer cards, and the cycle of its last minor
+     collection, for nodes. A worker's view of the heap allocates into the
+     heap of the task it runs, and into an old-only heap of its own outside
+     a task (the literals and globals as the program loads). The VM, on
+     one thread, keeps one young heap for every task, as before.
+   - *Ownership*: a young slot holds its task heap's tag where the mark
+     cycle used to be (minor marks are a slot flag now), so a stale handle
+     in a young list, to a slot since promoted, freed, and used again by
+     another task, is skipped. The lazy sweep frees only old slots; young
+     garbage is freed by its own task.
+   - *A minor collection runs on the task alone*, with no lock and no
+     stop: it marks from the task's registers (and, until the first
+     `spawn`, the globals), its remembered set, and during a major cycle
+     the young objects that cycle marked; promotes what it marked; and
+     frees the rest there and then, giving the slots to its worker's view.
+     A task that finishes runs one with its result as the only root, so
+     its whole heap but the result is freed at once.
+   - *Promotion keeps the invariant* that nothing outside a task's heap
+     points into it: the closure given to `spawn` and a value sent on a
+     channel are walked and made old (the walk stops at old objects and at
+     nodes born before the task's last minor collection), a task's result
+     is promoted as it finishes, and the globals the first time a task is
+     spawned. Scopes, tasks, and channels are made old from the start. So
+     channel and result writes need only darken for the major cycle, and
+     the remembered set holds only a task's own cells and buffers. With
+     one young heap (the VM) channels are still remembered.
+   - *Major work stops every worker*, as in step 3, but nothing else does:
+     the stop that starts a cycle marks the roots and 64 objects; later
+     stops, one per `min_threshold` bytes made, mark `allocated / 64`
+     objects; the cycle ends at the stop that finds no work left.
+     Objects made during a cycle are no longer marked as they are made: a
+     young object stays out of the lazy sweep's reach, and is marked as it
+     is promoted. `Vm::collect_major` starts a fresh cycle and drains it,
+     leaving the remembered set out, so that a full collection keeps
+     nothing a dead old object wrote.
+   - *A view looks at whether major work is due* only as it counts what it
+     made (every 16 KiB), not at each allocation, since every minor
+     collection writes the old generation's size.
+   - *The young budget* is 256 KiB per task. At 64 KiB each minor was
+     shorter, but building the large map promoted each version of its
+     spine, and every workload ran slower than at 256 KiB; at 1 MiB and
+     4 MiB minor pauses passed 1 and 5 ms for little more throughput.
+   - `AJA_GC=trace` prints a line per minor collection (mark, sweep, and
+     drop times, what it promoted, the garbage it freed), one per stop for
+     major work (`start`, `slice`, `end`, or `start and end`, its time, and
+     the old generation's size), and one per lazy sweep.
+
+   Measured on a different machine from the steps above (Windows x64), so
+   against step 3 built on the same machine; release builds, wall time
+   best of three, p95 / max in ms. Under step 3 every collection stops
+   every worker; under step 4 only major work does, and a minor
+   collection pauses only its own task.
+
+   | Workload | Workers | Wall, step 3 → 4 | Step 3: stops p95 / max | Step 4: minor p95 / max | Step 4: major stops p95 / max |
+   | --- | ---: | --- | --- | --- | --- |
+   | `gc_map.aja` | 1 | 1.42 → 0.84 s | 0.010 / 3.8–4.2 | 0.196 / 0.33–0.64 | 2.4 / 3.4–3.6 |
+   | `gc_map.aja` | 4 | 0.80 → 0.88 s | 1.8 / 3.5–5.0 | 0.197 / 0.45–0.62 | 4.1 / 4.4–5.6 |
+   | 2,000,000 closures and boxed structs | 1 | 1.62 → 0.76 s | 0.001 / 0.03–0.45 | 0.15 / 0.55–0.77 | 0.009 (10 stops) |
+   | 2,000,000 closures and boxed structs | 4 | 1.30 → 0.69 s | 0.005 / 0.02 | 0.14 / 0.29–0.73 | none |
+   | eight tasks each pushing 250,000 list elements | 1 | 2.53 → 1.24 s | 0.002 / 9.6–11.2 | 0.07 / 0.50–0.79 | 6.0 / 10.4–11.1 |
+   | eight tasks each pushing 250,000 list elements | 4 | 0.66 → 0.49 s | 0.07 / 3.7–7.5 | 0.08 / 0.50–0.59 | 5.4 / 5.2–5.6 |
+
+   Every workload but the map on four workers ran faster: the eight list
+   tasks 26% faster on four workers and twice as fast on one, as each task
+   now collects and frees its own garbage on its own thread rather than
+   one worker freeing everyone's. (The map is one task, which step 3 gave
+   a 4 MiB young generation on several workers.) Minor collections never
+   stop another worker, and stay under 0.8 ms. The long stops left are
+   major slices that scan a whole list or map in one step, because its
+   nodes are outside the table, `visit_major` walks them all as part of
+   the object that holds them: a 250,000-element list costs 5–11 ms
+   however small the slice. Step 3 had the same maxima from the same
+   cause. Making nodes heap objects (below) splits that work like any
+   other. Cube-game wasn't measured here: its scripted flight needs the
+   Mac it was measured on.
+4b. **Nodes become heap objects**, the rest of m-n.md step 4: list, map,
+   and sorted-map nodes move from `Arc`s outside the table into slots, so
+   that a major slice scans a node at a time, promotion and minor marking
+   see one kind of object, and the atomic counts go.
 5. **Concurrent major marking** (m-n.md step 5): the slices of step 3
    run on any idle worker, with the barrier made safe for a marker on
    another thread, and handshakes instead of the two short stops.
@@ -360,9 +438,10 @@ dropped frame, which step 0 will tell us.
 
 ## Open questions
 
-- **How big the young generation is.** A fixed size per view (OCaml's
-  256k words) or a fraction of the old generation? A fixed size bounds
-  the minor pause, which is what a game wants.
+- **How big the young generation is.** Step 4 settled on a fixed 256 KiB
+  per task, which bounds the minor pause. Whether a task that keeps
+  promoting a lot should get a bigger one (OCaml's is 256k words) is
+  still open.
 - **Whether lazy sweeping hurts locality.** Sweeping a run when taking
   slots reuses recently freed slots first, which today's sorted `taken`
   list also tries to do. Measure.
