@@ -7,6 +7,7 @@
 //! It holds none of the compiler, so a native program doesn't either.
 
 /// Where things are in a program's source, and what names are.
+mod alarm;
 pub mod ast {
     pub use aja_diagnostic::source::{Id, Location, Source, Span};
 }

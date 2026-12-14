@@ -91,11 +91,28 @@ impl<T> Task<T> {
             None
         }
     }
+
+    // Whether the task has finished, by returning or being cancelled.
+    // Doesn't wait, so a loop that mustn't stall, such as a game's frame,
+    // can check on a task each time round.
+    pub fn done(self) -> bool {
+        finished(self)
+    }
+
+    // What the task returned, once it has finished. `None` while it is
+    // still running, and also if it was cancelled (`done` tells the two
+    // apart). Doesn't wait.
+    pub fn poll(self) -> Option<T> {
+        if finished(self) { self.try_join() } else { None }
+    }
 }
 
 // Wait for `t` to finish, then whether it returned, rather than being
 // cancelled.
 native fn returned<T>(t: Task<T>) -> bool;
+
+// Whether `t` has finished, by returning or being cancelled. Doesn't wait.
+native fn finished<T>(t: Task<T>) -> bool;
 
 // A new scope, with no tasks yet.
 native fn open_scope() -> Scope;

@@ -1,45 +1,47 @@
 import std::raylib;
 import std::raylib::{Model, Color, Shader};
-import std::channel;
-import std::channel::{Sender, Receiver};
 import std::collections::{Map};
-import std::task::{Scope};
-import frustum;
+import std::task::{Scope, Task};
 import frustum::{Frustum};
 import mesh;
-import player;
 import player::{Point};
 import sky;
 import sky::{Sky};
 import world;
-import world::{Grid, Key, SIDE, HEIGHT};
+import world::{Grid, Key, SIDE};
 
 // Where the fog turns opaque, as a horizontal distance from the eye, for a
 // window of `radius` chunks around the player's. Leave half a chunk of
 // headroom for the next strip to finish loading.
 fn horizon(radius: int) -> int { radius * SIDE - SIDE / 2 }
 
-struct Tile { key: Key, model: Model }
+// `low` and `high` are the heights its faces lie between.
+struct Tile { key: Key, model: Model, low: int, high: int }
 struct Job { key: Key, edits: Map<int, int>, existing: Option<List<int>> }
 struct Built { key: Key, data: List<int>, geometry: mesh::Geometry }
+// A chunk being built, by a task of its own.
+struct Active { key: Key, build: Task<Built> }
+// How many chunks are built at once.
+const BUILDERS: int = 4;
 // `radius` is the render distance in chunks: the window is 2 × radius + 1
 // chunks wide. Without `fog`, distant chunks are drawn at full color.
+// `active` is in the order the builds started, nearest first.
 pub struct Scene {
     pub grid: Grid, center: Key, tiles: List<Tile>, pending: List<Key>,
-    dirty: List<Key>, active: Option<Key>, jobs: Sender<Job>, results: Receiver<Built>, shader: Shader,
+    dirty: List<Key>, active: List<Active>, scope: Scope, colors: List<Color>, shader: Shader,
     radius: int, fog: bool,
 }
 
-fn generate(jobs: Receiver<Job>, results: Sender<Built>, colors: List<Color>) {
-    for job in jobs {
-        let data = match job.existing {
-            Some(blocks) => blocks,
-            None => world::terrain(job.key, job.edits),
-        };
-        let geometry = mesh::triangles(data, colors);
-        let _ = results.send(Built { key: job.key, data, geometry });
-    }
-    results.close();
+fn build(job: Job, colors: List<Color>) -> Built {
+    let data = match job.existing {
+        Some(blocks) => blocks,
+        None => world::terrain(job.key, job.edits),
+    };
+    Built { key: job.key, data, geometry: mesh::Geometry::triangles(data, colors) }
+}
+
+fn without<T>(list: List<T>, i: int) -> List<T> {
+    list.slice(0, i).concat(list.slice(i + 1, list.len()))
 }
 
 fn nearby(key: Key, home: Key, radius: int) -> bool {
@@ -80,162 +82,194 @@ void main() \{
     shader
 }
 
-// Every chunk's model shares the shader, so this updates them all.
-fn uniforms(s: Scene) {
-    raylib::SetShaderFloat(s.shader, raylib::GetShaderLocation(s.shader, "horizon"), horizon(s.radius).to_f32());
-    raylib::SetShaderFloat(s.shader, raylib::GetShaderLocation(s.shader, "fogOn"), if s.fog { 1.0 } else { 0.0 });
-}
-
-// Light the terrain and fade it into the sky for the time of day.
-pub fn lighting(s: Scene, at: Sky) {
-    sky::colors(s.shader, at);
-    raylib::SetShaderVec3(s.shader, raylib::GetShaderLocation(s.shader, "light"), sky::unit(at.light));
-}
-
 fn center(eye: Point) -> Key { world::origin(eye.x.floor().to_int(), eye.z.floor().to_int()) }
 
-fn schedule(s: Scene, eye: Point) -> Scene {
-    let home = center(eye);
-    var grid = s.grid;
-    var keep: List<Tile> = [];
-    for tile in s.tiles {
-        if !nearby(tile.key, home, s.radius) {
-            raylib::UnloadModel(tile.model);
-            grid = world::unload(grid, tile.key);
-        } else { keep = keep.push(tile); }
+impl Scene {
+    pub fn new(scope: Scope, eye: Point, colors: List<Color>, radius: int, fog: bool) -> Scene {
+        let home = center(eye);
+        var s = Scene { grid: Grid::new(), center: home, tiles: [], pending: [],
+            dirty: [], active: [], scope, colors, shader: shader(), radius, fog }.schedule(eye);
+        s.uniforms();
+        // Wait only for the spawn area, nearest first. The remaining rings
+        // stream during play.
+        while !s.pending.is_empty() && s.tiles.len() < 25 {
+            s = s.request();
+            let first = s.active[0];
+            s = Scene { active: without(s.active, 0), ..s }.accept(first.build.join());
+        }
+        s.request()
     }
-    // Pop nearest to the player first. Recompute the queue whenever the
-    // player enters another chunk, so it never contains obsolete requests
-    // or duplicate GPU models.
-    let dirty = s.dirty.filter(fn(key) { nearby(key, home, s.radius) });
-    var missing: List<Key> = [];
-    for dz in -s.radius..(s.radius + 1) {
-        for dx in -s.radius..(s.radius + 1) {
-            let key = Key { x: home.x + dx * SIDE, z: home.z + dz * SIDE };
-            if !grid.loaded.contains_key(key) && s.active != Some(key) && !dirty.contains(key) {
-                missing = missing.push(key);
+
+    fn building(self, key: Key) -> bool {
+        self.active.any(fn(a) { a.key == key })
+    }
+
+    // Every chunk's model shares the shader, so this updates them all.
+    fn uniforms(self) {
+        raylib::SetShaderFloat(self.shader, raylib::GetShaderLocation(self.shader, "horizon"), horizon(self.radius).to_f32());
+        raylib::SetShaderFloat(self.shader, raylib::GetShaderLocation(self.shader, "fogOn"), if self.fog { 1.0 } else { 0.0 });
+    }
+
+    // Light the terrain and fade it into the sky for the time of day.
+    pub fn lighting(self, at: Sky) {
+        at.colors(self.shader);
+        raylib::SetShaderVec3(self.shader, raylib::GetShaderLocation(self.shader, "light"), sky::unit(at.light));
+    }
+
+    fn schedule(self, eye: Point) -> Scene {
+        let home = center(eye);
+        var grid = self.grid;
+        var keep: List<Tile> = [];
+        for tile in self.tiles {
+            if !nearby(tile.key, home, self.radius) {
+                raylib::UnloadModel(tile.model);
+                grid = grid.unload(tile.key);
+            } else { keep = keep.push(tile); }
+        }
+        // Pop nearest to the player first. Recompute the queue whenever the
+        // player enters another chunk, so it never contains obsolete requests
+        // or duplicate GPU models.
+        let radius = self.radius;
+        let dirty = self.dirty.filter(fn(key) { nearby(key, home, radius) });
+        var missing: List<Key> = [];
+        for dz in -radius..(radius + 1) {
+            for dx in -radius..(radius + 1) {
+                let key = Key { x: home.x + dx * SIDE, z: home.z + dz * SIDE };
+                if !grid.loaded.contains_key(key) && !self.building(key) && !dirty.contains(key) {
+                    missing = missing.push(key);
+                }
             }
         }
+        let pending = world::by_distance(missing, eye.x, eye.z);
+        Scene { grid, center: home, tiles: keep, pending, dirty, ..self }
     }
-    let pending = world::by_distance(missing, eye.x, eye.z);
-    Scene { grid, center: home, tiles: keep, pending, dirty, ..s }
-}
 
-// Exactly one outstanding job. Each channel has room for it, so sending
-// cannot stall rendering, and closing with a result in flight is safe.
-fn request(s: Scene) -> Scene {
-    if s.active.is_some() { return s; }
-    let urgent = !s.dirty.is_empty();
-    let queue = if urgent { s.dirty } else { s.pending };
-    if queue.is_empty() { return s; }
-    let key = queue[queue.len() - 1];
-    let job = Job { key, edits: world::changes(s.grid, key), existing: s.grid.loaded.get(key) };
-    assert(s.jobs.send(job).is_ok());
-    let rest = queue.drop_last();
-    if urgent { Scene { active: Some(key), dirty: rest, ..s } }
-    else { Scene { active: Some(key), pending: rest, ..s } }
-}
+    // Build up to `BUILDERS` chunks at once, each in a task of its own, from a
+    // snapshot of what it needs. The frame polls them, so building never stalls
+    // rendering.
+    fn request(self) -> Scene {
+        var next = self;
+        while next.active.len() < BUILDERS {
+            match next.start_one() {
+                Some(started) => { next = started; }
+                None => { break; }
+            };
+        }
+        next
+    }
 
-fn accept(s: Scene, result: Built) -> Scene {
-    let key = result.key;
-    // An edit may have invalidated the snapshot, or travel made it obsolete.
-    if !nearby(key, s.center, s.radius) || s.dirty.contains(key) { return Scene { active: None, ..s }; }
-    let tile = Tile { key, model: mesh::upload(result.geometry, s.shader) };
-    if s.grid.loaded.contains_key(key) {
-        for i in 0..s.tiles.len() {
-            if s.tiles[i].key == key {
-                raylib::UnloadModel(s.tiles[i].model);
-                return Scene { tiles: s.tiles.set(i, tile), active: None, ..s };
+    // Start the most urgent chunk: an edited one, else the nearest missing one.
+    // An edited chunk that is already being built waits for that build, whose
+    // result `accept` discards, so two builds of one chunk never race.
+    fn start_one(self) -> Option<Scene> {
+        var i = self.dirty.len() - 1;
+        while i >= 0 {
+            let key = self.dirty[i];
+            if !self.building(key) {
+                return Some(Scene { active: self.active.push(self.spawn(key)), dirty: without(self.dirty, i), ..self });
+            }
+            i = i - 1;
+        }
+        match self.pending.last() {
+            Some(key) => Some(Scene { active: self.active.push(self.spawn(key)), pending: self.pending.drop_last(), ..self }),
+            None => None,
+        }
+    }
+
+    fn spawn(self, key: Key) -> Active {
+        let job = Job { key, edits: self.grid.changes(key), existing: self.grid.loaded.get(key) };
+        let colors = self.colors;
+        Active { key, build: self.scope.spawn(fn() { build(job, colors) }) }
+    }
+
+    // Take a finished build, which is no longer in `self.active`.
+    fn accept(self, result: Built) -> Scene {
+        let key = result.key;
+        // An edit may have invalidated the snapshot, or travel made it obsolete.
+        if !nearby(key, self.center, self.radius) || self.dirty.contains(key) { return self; }
+        let g = result.geometry;
+        let tile = Tile { key, model: g.upload(self.shader), low: g.low, high: g.high };
+        if self.grid.loaded.contains_key(key) {
+            for i in 0..self.tiles.len() {
+                if self.tiles[i].key == key {
+                    raylib::UnloadModel(self.tiles[i].model);
+                    return Scene { tiles: self.tiles.set(i, tile), ..self };
+                }
             }
         }
+        let grid = self.grid.install(key, result.data);
+        Scene { grid, tiles: self.tiles.push(tile), ..self }
     }
-    let grid = world::install(s.grid, key, result.data);
-    Scene { grid, tiles: s.tiles.push(tile), active: None, ..s }
-}
 
-pub fn start(scope: Scope, eye: Point, colors: List<Color>, radius: int, fog: bool) -> Scene {
-    let (jobs, queue): (Sender<Job>, Receiver<Job>) = channel::new(1);
-    let (out, results): (Sender<Built>, Receiver<Built>) = channel::new(1);
-    scope.spawn(fn() { generate(queue, out, colors); });
-    let home = center(eye);
-    var s = schedule(Scene { grid: world::empty(), center: home, tiles: [], pending: [],
-        dirty: [], active: None, jobs, results, shader: shader(), radius, fog }, eye);
-    uniforms(s);
-    // Wait only for the spawn area. The remaining rings stream during play.
-    while !s.pending.is_empty() && s.tiles.len() < 25 {
-        s = request(s);
-        match results.recv() {
-            Some(result) => { s = accept(s, result); }
-            None => { assert(false); }
-        };
-    }
-    request(s)
-}
-
-pub fn advance(s: Scene, eye: Point) -> Scene {
-    let home = center(eye);
-    let current = if home != s.center { schedule(s, eye) } else { s };
-    if current.active.is_none() { return request(current); }
-    match current.results.try_recv() {
-        Some(result) => request(accept(current, result)),
-        None => current,
-    }
-}
-
-pub fn edit(s: Scene, p: world::Cell, kind: int) -> Scene {
-    let grid = world::edit(s.grid, p, kind);
-    var dirty = s.dirty;
-    for tile in s.tiles {
-        if world::affected(tile.key, p) && !dirty.contains(tile.key) {
-            dirty = dirty.push(tile.key);
+    // Upload every chunk that has finished, at most `BUILDERS` a frame, and
+    // start builds in the slots that frees.
+    pub fn advance(self, eye: Point) -> Scene {
+        let home = center(eye);
+        var current = if home != self.center { self.schedule(eye) } else { self };
+        var i = 0;
+        while i < current.active.len() {
+            match current.active[i].build.poll() {
+                Some(result) => {
+                    current = Scene { active: without(current.active, i), ..current }.accept(result);
+                }
+                None => { i = i + 1; }
+            };
         }
+        current.request()
     }
-    match s.active {
-        Some(key) => {
-            if world::affected(key, p) && !dirty.contains(key) { dirty = dirty.push(key); }
+
+    pub fn edit(self, p: world::Cell, kind: int) -> Scene {
+        let grid = self.grid.edit(p, kind);
+        var dirty = self.dirty;
+        for tile in self.tiles {
+            if world::affected(tile.key, p) && !dirty.contains(tile.key) {
+                dirty = dirty.push(tile.key);
+            }
         }
-        None => {},
-    };
-    request(Scene { grid, dirty, ..s })
-}
-
-// Change the render distance or fog. A smaller window evicts chunks now; a
-// larger one queues the new chunks nearest first, as travel would.
-pub fn configure(s: Scene, eye: Point, radius: int, fog: bool) -> Scene {
-    if radius == s.radius && fog == s.fog { return s; }
-    let next = Scene { radius, fog, ..s };
-    uniforms(next);
-    if radius == s.radius { next } else { request(schedule(next, eye)) }
-}
-
-// Skip chunks wholly outside the view, or past the horizon where the fog
-// hides them completely. Without fog every loaded chunk in view is drawn.
-// With `wire`, draw each triangle's edges only, to inspect the meshes and
-// culling. Returns how many chunks were drawn.
-pub fn draw(s: Scene, eye: Point, view: Frustum, wire: bool) -> int {
-    let side = SIDE.to_float();
-    let limit = horizon(s.radius).to_float();
-    var drawn = 0;
-    for tile in s.tiles {
-        let x = tile.key.x.to_float() - eye.x;
-        let z = tile.key.z.to_float() - eye.z;
-        // The chunk's nearest point to the eye in the horizontal plane.
-        let nx = x.max(0.0).min(x + side);
-        let nz = z.max(0.0).min(z + side);
-        if s.fog && nx * nx + nz * nz >= limit * limit { continue; }
-        if !frustum::sees(view, x, -eye.y, z, side, HEIGHT.to_float(), side) { continue; }
-        let at = player::near(player::point(x, -eye.y, z));
-        if wire { raylib::DrawModelWires(tile.model, at, 1.0, raylib::WHITE); }
-        else { raylib::DrawModel(tile.model, at, 1.0, raylib::WHITE); }
-        drawn = drawn + 1;
+        for a in self.active {
+            if world::affected(a.key, p) && !dirty.contains(a.key) { dirty = dirty.push(a.key); }
+        }
+        Scene { grid, dirty, ..self }.request()
     }
-    drawn
-}
 
-pub fn count(s: Scene) -> int { s.tiles.len() }
+    // Change the render distance or fog. A smaller window evicts chunks now; a
+    // larger one queues the new chunks nearest first, as travel would.
+    pub fn configure(self, eye: Point, radius: int, fog: bool) -> Scene {
+        if radius == self.radius && fog == self.fog { return self; }
+        let next = Scene { radius, fog, ..self };
+        next.uniforms();
+        if radius == self.radius { next } else { next.schedule(eye).request() }
+    }
 
-pub fn close(s: Scene) {
-    s.jobs.close();
-    for tile in s.tiles { raylib::UnloadModel(tile.model); }
-    raylib::UnloadShader(s.shader);
+    // Skip chunks wholly outside the view, or past the horizon where the fog
+    // hides them completely. Without fog every loaded chunk in view is drawn.
+    // With `wire`, draw each triangle's edges only, to inspect the meshes and
+    // culling. Returns how many chunks were drawn.
+    pub fn draw(self, eye: Point, view: Frustum, wire: bool) -> int {
+        let side = SIDE.to_float();
+        let limit = horizon(self.radius).to_float();
+        var drawn = 0;
+        for tile in self.tiles {
+            let x = tile.key.x.to_float() - eye.x;
+            let z = tile.key.z.to_float() - eye.z;
+            // The chunk's nearest point to the eye in the horizontal plane.
+            let nx = x.max(0.0).min(x + side);
+            let nz = z.max(0.0).min(z + side);
+            if self.fog && nx * nx + nz * nz >= limit * limit { continue; }
+            let bottom = tile.low.to_float() - eye.y;
+            if !view.sees(x, bottom, z, side, (tile.high - tile.low).to_float(), side) { continue; }
+            let at = Point::new(x, -eye.y, z).near();
+            if wire { raylib::DrawModelWires(tile.model, at, 1.0, raylib::WHITE); }
+            else { raylib::DrawModel(tile.model, at, 1.0, raylib::WHITE); }
+            drawn = drawn + 1;
+        }
+        drawn
+    }
+
+    pub fn count(self) -> int { self.tiles.len() }
+
+    pub fn close(self) {
+        for tile in self.tiles { raylib::UnloadModel(tile.model); }
+        raylib::UnloadShader(self.shader);
+    }
 }

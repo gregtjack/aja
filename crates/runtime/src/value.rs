@@ -7,7 +7,7 @@ use super::{
     scheduler::Intrinsic,
 };
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum Scalar {
     Empty,
@@ -23,7 +23,7 @@ enum Scalar {
 
 /// Seven bytes between the register tag and the three payload words. Storing
 /// the layout index as bytes keeps this header byte-aligned on every target.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Shape {
     kinds: [Scalar; 3],
     layout: [u8; 4],
@@ -41,7 +41,14 @@ impl Shape {
         Layout::from_inline_id(u32::from_ne_bytes(self.layout))
     }
 
-    fn packing(self) -> Option<&'static Packing> {
+    /// For a packed struct, how many of its three words its bits take: the
+    /// rest are zero. `None` for any other shape.
+    pub(crate) fn packed_words(self) -> Option<usize> {
+        self.packing()
+            .map(|p| (p.bits as usize).div_ceil(64).clamp(1, 3))
+    }
+
+    pub(crate) fn packing(self) -> Option<&'static Packing> {
         match self.kinds[0] {
             Scalar::Packed => self.layout().packing.as_ref(),
             _ => None,

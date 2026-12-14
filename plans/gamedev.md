@@ -19,8 +19,29 @@ times during the same flight, with the same render distance and frame cap.
    now fills buffers instead of growing a `List<Vertex>`, whose elements
    were each a heap object: meshing 64 chunks takes 49 ms instead of 72 ms.
    Upload time was already dominated by the driver and is unchanged.
-3. **Task affinity.** Keep graphics calls on the main thread while compute
-   tasks run on other cores.
+   **Packed elements (done).** Packed structs were in fact kept as boxed
+   32-byte values, which the GC walked one by one and which reached C one
+   leaf at a time through the generic argument packer: retaining cube-game's
+   ~840 chunk meshes caused 70–100 ms pauses every 1–4 s, and marshalling
+   took ~3 ms of `MeshFromArrays`' 4.3 ms. A buffer of one packed shape now
+   keeps each element as only the words its bits take (two for a
+   `Vector3`, one for a `Color`), which the GC doesn't trace, and copies to
+   C read each leaf straight from those bits. The C glue reads each leaf
+   from a word (an `f32` from a double), so this is a flat conversion
+   rather than no copy. Marshalling 27,000 `Vector3`s takes 0.15 ms instead
+   of 1.85 ms (release, `foreign::tests::marshalling_a_mesh`).
+3. **Task affinity (done).** In a program with C bindings, `main` is pinned
+   to the process's main thread, which runs worker 0, and the tasks it
+   spawns run on every worker. With every finished mesh uploaded each
+   frame, cube-game loads its 841-chunk window in 1.9 s on 12 cores
+   against 4.9 s on one.
+   **Precise sleeps (done).** Idle workers waited for timers on a condition
+   variable, whose timeout on Windows follows the 15.6 ms system tick, so a
+   3 ms sleep woke 12.5 ms late. A timer thread now waits on a
+   high-resolution waitable timer, woken early when a task starts to sleep:
+   such a sleep wakes about 0.5 ms late, Windows' finest tick. cube-game
+   paces frames with a plain `sleep_for` again, and at 240 FPS a third as
+   many frames run late as with the old sleep.
 4. **`f32` (done).** A value kind of its own, so it prints with its own
    shortest digits, with VM and AOT arithmetic rounded to single precision.
    Float literals take the float type they are used as. Packed structs

@@ -623,6 +623,11 @@ impl<T> Buffer<T> {
     // Add the values of `values` at the end.
     pub native fn extend(self, values: List<T>);
 
+    // Add the values of the array `values` at the end. Numbers and structs
+    // of numbers are copied as one block, so this is much faster than
+    // pushing them one at a time.
+    pub native fn append(self, values: Array<T>);
+
     // The value at `index`, or `None` if it is out of range.
     pub fn get(self, index: int) -> Option<T> {
         if 0 <= index && index < self.len() {

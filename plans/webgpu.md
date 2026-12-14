@@ -19,7 +19,7 @@ would need a WebAssembly target, which this plan doesn't cover.
 | The C boundary | **A C adapter that owns every GPU object, like `aja_raylib.h`.** `webgpu.h` relies on callbacks, nested descriptor pointers, and chained structs, none of which Aja's bindings express. `aja_wgpu.h` keeps objects in a slot table and hands Aja `u64` keys, makes the async adapter and device requests blocking, and records errors for Aja to check. Aja sees only numbers, `bool`, `str`, structs of numbers, and `Array<T>`. |
 | Window and input | **GLFW, called from the adapter.** WebGPU draws into a window but doesn't make one. The adapter makes the window and its surface. The spike needs only "should close" and the window's size. Input comes later. |
 | Raylib | **Not linked, if possible.** Homebrew's Raylib builds GLFW in, which could clash with `libglfw`. `mesh.aja` imports `std::raylib` for `Color`, `Vector3`, `rgb`, and `ColorBrightness`. The spike's first task is to find out whether a program can import `std::raylib` without linking it. If it can't, move those helpers into a `cube-game/color.aja` written in Aja, so the mesher no longer depends on Raylib. |
-| Vertex data | **`Array<T>`, uploaded with `wgpuQueueWriteBuffer`.** `mesh::triangles` already returns a `Geometry` of arrays. The bridge copies each element into the C struct field by field. `std::raylib`'s `Vector3` and `Color` are `f32`s and `u8`s, as WebGPU's vertex formats `float32x3` and `unorm8x4` expect. Positions and colors go in separate vertex buffers, and normals are left out because the fog shader doesn't use them. |
+| Vertex data | **`Array<T>`, uploaded with `wgpuQueueWriteBuffer`.** `Geometry::triangles` already returns a `Geometry` of arrays. The bridge copies each element into the C struct field by field. `std::raylib`'s `Vector3` and `Color` are `f32`s and `u8`s, as WebGPU's vertex formats `float32x3` and `unorm8x4` expect. Positions and colors go in separate vertex buffers, and normals are left out because the fog shader doesn't use them. |
 | Camera | **Matrices computed in Aja.** Perspective × look-at, worked out in `float` and stored in a `Mat4` struct of 16 `f32`s, which is WGSL's `mat4x4<f32>`, passed by value to the adapter each frame. The bindings already allow this (fewer than 4096 scalar fields). |
 | Shader | **WGSL, ported from `stream::fog`.** The same haze and sky gradient, with uniforms for `mvp`, the chunk's offset, and `horizon` in one uniform buffer. |
 | Where it lives | **`cube-game/webgpu/`:** `main.aja` and `aja_wgpu.h`, reusing `../world.aja` and `../mesh.aja`. The Raylib game is untouched. |
@@ -73,7 +73,7 @@ Inside the adapter:
    `aw_mesh`. This shows that `Array<Vector3>` and `Array<Color>` reach the
    GPU with the right layout.
 4. **Terrain.** Generate a 3×3 block of chunks with `world::terrain` and
-   `mesh::triangles`, upload each one, and draw them with the fog shader
+   `Geometry::triangles`, upload each one, and draw them with the fog shader
    from a camera orbiting the center, with a depth test.
 5. **Wrap-up.** Write up what was easy, what needed adapter tricks, and
    anything the bindings should gain, such as a flag for macOS frameworks

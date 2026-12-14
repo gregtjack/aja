@@ -119,9 +119,10 @@ squares.set(0, -1);
 println(squares[3], squares.len());   // 9 10
 ```
 
-`push`, `set`, `pop`, `truncate`, `clear`, and `extend` change the buffer
-itself. Ints, floats, and structs of numbers and bools are stored without
-heap objects of their own.
+`push`, `set`, `pop`, `truncate`, `clear`, `extend`, and `append` change
+the buffer itself. Ints, floats, and structs of numbers and bools are
+stored without heap objects of their own, and `append` copies a whole
+array onto the end as one block.
 
 A buffer belongs to the task that made it, like a `var`: giving one to a
 spawned task, or sending one on a channel, stops the program. To hand the

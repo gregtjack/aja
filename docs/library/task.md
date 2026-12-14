@@ -31,6 +31,8 @@ fn main() {
 | `s.spawn(f)` | Starts `f` as a task in scope `s`, giving a `Task<T>` |
 | `t.join()` | Waits for task `t` to finish, and gives its result |
 | `t.try_join()` | The same, as an `Option`: `None` if the task was cancelled |
+| `t.done()` | Whether `t` has finished, by returning or being cancelled, without waiting |
+| `t.poll()` | `t`'s result if it has returned, without waiting: `None` while it runs, or if it was cancelled |
 | `s.cancel()` | Stops every task in the scope, and in the scopes they started |
 
 ## Behavior

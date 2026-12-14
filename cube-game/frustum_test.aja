@@ -1,38 +1,37 @@
-import frustum;
-import frustum::{sees};
+import frustum::{Frustum};
 
 // Looking down -z, as the player does at yaw 0, with a square viewport.
-fn north() -> frustum::Frustum { frustum::view(0.0, 0.0, -1.0, 90.0, 1.0) }
+fn north() -> Frustum { Frustum::new(0.0, 0.0, -1.0, 90.0, 1.0) }
 
 test "boxes ahead are visible and boxes behind are culled" {
     let f = north();
-    assert(sees(f, -1.0, -1.0, -10.0, 2.0, 2.0, 2.0));
-    assert(!sees(f, -1.0, -1.0, 8.0, 2.0, 2.0, 2.0));
+    assert(f.sees(-1.0, -1.0, -10.0, 2.0, 2.0, 2.0));
+    assert(!f.sees(-1.0, -1.0, 8.0, 2.0, 2.0, 2.0));
 }
 
 test "a 90 degree view culls boxes just past its side planes" {
     let f = north();
     // At 10 units ahead the view spans -10..10 across and up.
-    assert(sees(f, 9.0, 0.0, -10.5, 0.9, 1.0, 1.0));
-    assert(!sees(f, 11.0, 0.0, -10.5, 1.0, 1.0, 1.0));
-    assert(!sees(f, -12.0, 0.0, -10.5, 1.0, 1.0, 1.0));
-    assert(!sees(f, 0.0, 11.0, -10.5, 1.0, 1.0, 1.0));
-    assert(!sees(f, 0.0, -12.0, -10.5, 1.0, 1.0, 1.0));
+    assert(f.sees(9.0, 0.0, -10.5, 0.9, 1.0, 1.0));
+    assert(!f.sees(11.0, 0.0, -10.5, 1.0, 1.0, 1.0));
+    assert(!f.sees(-12.0, 0.0, -10.5, 1.0, 1.0, 1.0));
+    assert(!f.sees(0.0, 11.0, -10.5, 1.0, 1.0, 1.0));
+    assert(!f.sees(0.0, -12.0, -10.5, 1.0, 1.0, 1.0));
 }
 
 test "a wider viewport widens the view but not its height" {
-    let f = frustum::view(0.0, 0.0, -1.0, 90.0, 2.0);
-    assert(sees(f, 15.0, 0.0, -10.5, 1.0, 1.0, 1.0));
-    assert(!sees(f, 0.0, 11.0, -10.5, 1.0, 1.0, 1.0));
+    let f = Frustum::new(0.0, 0.0, -1.0, 90.0, 2.0);
+    assert(f.sees(15.0, 0.0, -10.5, 1.0, 1.0, 1.0));
+    assert(!f.sees(0.0, 11.0, -10.5, 1.0, 1.0, 1.0));
 }
 
 test "a box around the eye is always visible" {
-    let f = frustum::view(0.6, -0.8, 0.0, 68.0, 1.6);
-    assert(sees(f, -4.0, -4.0, -4.0, 8.0, 16.0, 8.0));
+    let f = Frustum::new(0.6, -0.8, 0.0, 68.0, 1.6);
+    assert(f.sees(-4.0, -4.0, -4.0, 8.0, 16.0, 8.0));
 }
 
 test "looking down sees the ground below but not the sky" {
-    let f = frustum::view(0.0, -0.96, -0.28, 68.0, 1.6);
-    assert(sees(f, -2.0, -12.0, -6.0, 4.0, 1.0, 4.0));
-    assert(!sees(f, -2.0, 20.0, -2.0, 4.0, 1.0, 4.0));
+    let f = Frustum::new(0.0, -0.96, -0.28, 68.0, 1.6);
+    assert(f.sees(-2.0, -12.0, -6.0, 4.0, 1.0, 4.0));
+    assert(!f.sees(-2.0, 20.0, -2.0, 4.0, 1.0, 4.0));
 }

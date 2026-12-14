@@ -1,0 +1,63 @@
+// Frame times, for the FPS panel. An average hides the slow frames that make
+// motion stutter, so the panel also shows the slowest recent frame and the
+// 99th percentile. Times are whole microseconds, which sort.
+
+// How many recent frames the percentile and the slowest are taken over:
+// about two seconds at 240 FPS.
+const KEEP: int = 512;
+
+pub struct Frames { recent: List<int>, next: int, count: int, window: int }
+
+impl Frames {
+    pub fn new() -> Frames {
+        Frames { recent: List::repeat(0, KEEP), next: 0, count: 0, window: 0 }
+    }
+
+    // Record a frame that took `seconds`.
+    pub fn record(self, seconds: float) -> Frames {
+        let us = (seconds * 1_000_000.0).round().to_int();
+        Frames {
+            recent: self.recent.set(self.next, us),
+            next: (self.next + 1) % KEEP,
+            count: (self.count + 1).min(KEEP),
+            window: self.window.max(us),
+        }
+    }
+
+    // The slowest frame since the last `next_window`, in microseconds.
+    pub fn window_worst(self) -> int { self.window }
+
+    pub fn next_window(self) -> Frames { Frames { window: 0, ..self } }
+
+    // The time that the fraction `p` of recent frames take at most, in
+    // microseconds: 1.0 for the slowest, 0.99 for the 99th percentile.
+    pub fn percentile(self, p: float) -> int {
+        if self.count == 0 { return 0; }
+        // Until the ring has wrapped, the frames recorded are its first `count`.
+        let sorted = self.recent.slice(0, self.count).sort();
+        sorted[((self.count - 1).to_float() * p).ceil().to_int()]
+    }
+}
+
+// Microseconds as milliseconds with one decimal: 6123 is "6.1".
+pub fn ms(us: int) -> str { "{us / 1000}.{us % 1000 / 100}" }
+
+test "the percentile and slowest cover the recent frames only" {
+    var f = Frames::new();
+    assert(f.percentile(0.99) == 0);
+    for i in 0..100 { f = f.record(0.004); }
+    f = f.record(0.020);
+    assert(f.percentile(1.0) == 20_000);
+    assert(f.percentile(0.98) == 4_000);
+    assert(f.window_worst() == 20_000);
+    assert(f.next_window().window_worst() == 0);
+    // Once KEEP more frames have passed, the slow one has left the ring.
+    for i in 0..KEEP { f = f.record(0.005); }
+    assert(f.percentile(1.0) == 5_000);
+}
+
+test "milliseconds keep one decimal" {
+    assert(ms(6123) == "6.1");
+    assert(ms(16_999) == "16.9");
+    assert(ms(400) == "0.4");
+}

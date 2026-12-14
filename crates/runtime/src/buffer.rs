@@ -3,14 +3,13 @@
 //! A buffer's type says what its elements are, but natives see only values,
 //! so the storage is picked from the first element: ints (of any type but
 //! `u64`) and floats are kept unboxed, eight bytes each, `f32`s four bytes
-//! each, and anything else
-//! as values. A packed struct is a value with no heap object, so a buffer
-//! of `Color`s or `Vector3`s is contiguous too. Every element of a buffer
-//! has its type, so they are all of the kind the first was.
+//! each, packed structs (a `Color`, a `Vector3`) as their packed words, and
+//! anything else as values. Every element of a buffer has its type, so they
+//! are all of the kind the first was. Only values are traced by the GC.
 
 use std::mem::size_of;
 
-use crate::value::Value;
+use crate::value::{Shape, Value};
 
 #[derive(Clone)]
 pub enum Elements {
@@ -19,7 +18,40 @@ pub enum Elements {
     Ints(Vec<i64>),
     Floats(Vec<f64>),
     F32s(Vec<f32>),
+    /// Packed structs of one `shape`, each as the first `stride` of its
+    /// three words (the rest are zero), one after another.
+    Packed(Packed),
     Values(Vec<Value>),
+}
+
+#[derive(Clone)]
+pub struct Packed {
+    pub shape: Shape,
+    pub stride: u8,
+    pub words: Vec<u64>,
+}
+
+impl Packed {
+    fn len(&self) -> usize {
+        self.words.len() / self.stride as usize
+    }
+
+    fn get(&self, i: usize) -> Value {
+        let mut words = [0; 3];
+        let stride = self.stride as usize;
+        words[..stride].copy_from_slice(&self.words[i * stride..][..stride]);
+        Value::Inline(self.shape, words)
+    }
+
+    /// The words of `value`, if it is of this shape.
+    fn words_of<'a>(&self, value: &'a Value) -> Option<&'a [u64]> {
+        match value {
+            Value::Inline(shape, words) if *shape == self.shape => {
+                Some(&words[..self.stride as usize])
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Elements {
@@ -33,6 +65,7 @@ impl Elements {
             Elements::Ints(v) => v.len(),
             Elements::Floats(v) => v.len(),
             Elements::F32s(v) => v.len(),
+            Elements::Packed(p) => p.len(),
             Elements::Values(v) => v.len(),
         }
     }
@@ -48,6 +81,7 @@ impl Elements {
             Elements::Ints(v) => v.capacity() * size_of::<i64>(),
             Elements::Floats(v) => v.capacity() * size_of::<f64>(),
             Elements::F32s(v) => v.capacity() * size_of::<f32>(),
+            Elements::Packed(p) => p.words.capacity() * size_of::<u64>(),
             Elements::Values(v) => v.capacity() * size_of::<Value>(),
         }
     }
@@ -59,6 +93,7 @@ impl Elements {
             Elements::Ints(v) => Value::Int(v[i]),
             Elements::Floats(v) => Value::Float(v[i]),
             Elements::F32s(v) => Value::F32(v[i]),
+            Elements::Packed(p) => p.get(i),
             Elements::Values(v) => v[i].clone(),
         }
     }
@@ -75,6 +110,14 @@ impl Elements {
             Value::Int(_) => Elements::Ints(room(n)),
             Value::Float(_) => Elements::Floats(room(n)),
             Value::F32(_) => Elements::F32s(room(n)),
+            Value::Inline(shape, _) => match shape.packed_words() {
+                Some(stride) => Elements::Packed(Packed {
+                    shape: *shape,
+                    stride: stride as u8,
+                    words: room(n.saturating_mul(stride)),
+                }),
+                None => Elements::Values(room(n)),
+            },
             _ => Elements::Values(room(n)),
         }
     }
@@ -100,6 +143,10 @@ impl Elements {
             (Elements::Ints(v), Value::Int(x)) => v.push(x),
             (Elements::Floats(v), Value::Float(x)) => v.push(x),
             (Elements::F32s(v), Value::F32(x)) => v.push(x),
+            (Elements::Packed(p), value) if p.words_of(&value).is_some() => {
+                let words = p.words_of(&value).unwrap();
+                p.words.extend_from_slice(words)
+            }
             (Elements::Values(v), value) => v.push(value),
             (_, value) => self.as_values().push(value),
         }
@@ -111,8 +158,47 @@ impl Elements {
             (Elements::Ints(v), Value::Int(x)) => v[i] = x,
             (Elements::Floats(v), Value::Float(x)) => v[i] = x,
             (Elements::F32s(v), Value::F32(x)) => v[i] = x,
+            (Elements::Packed(p), value) if p.words_of(&value).is_some() => {
+                let words = p.words_of(&value).unwrap();
+                let stride = p.stride as usize;
+                p.words[i * stride..][..stride].copy_from_slice(words)
+            }
             (Elements::Values(v), value) => v[i] = value,
             (_, value) => self.as_values()[i] = value,
+        }
+    }
+
+    /// Add every element of `other` at the end, as one copy when both hold
+    /// the same kind of element.
+    pub fn append(&mut self, other: &Elements) {
+        if other.is_empty() {
+            return;
+        }
+        if let Elements::Empty(n) = *self {
+            *self = other.clone();
+            self.reserve(n.saturating_sub(other.len()));
+            return;
+        }
+        match (&mut *self, other) {
+            (Elements::Ints(v), Elements::Ints(w)) => v.extend_from_slice(w),
+            (Elements::Floats(v), Elements::Floats(w)) => v.extend_from_slice(w),
+            (Elements::F32s(v), Elements::F32s(w)) => v.extend_from_slice(w),
+            (Elements::Packed(p), Elements::Packed(q)) if p.shape == q.shape => {
+                p.words.extend_from_slice(&q.words)
+            }
+            (Elements::Values(v), Elements::Values(w)) => v.extend_from_slice(w),
+            _ => other.iter().for_each(|x| self.push(x)),
+        }
+    }
+
+    fn reserve(&mut self, n: usize) {
+        match self {
+            Elements::Empty(m) => *m = (*m).max(n),
+            Elements::Ints(v) => v.reserve(n),
+            Elements::Floats(v) => v.reserve(n),
+            Elements::F32s(v) => v.reserve(n),
+            Elements::Packed(p) => p.words.reserve(n.saturating_mul(p.stride as usize)),
+            Elements::Values(v) => v.reserve(n),
         }
     }
 
@@ -129,6 +215,7 @@ impl Elements {
             Elements::Ints(v) => v.truncate(len),
             Elements::Floats(v) => v.truncate(len),
             Elements::F32s(v) => v.truncate(len),
+            Elements::Packed(p) => p.words.truncate(len.saturating_mul(p.stride as usize)),
             Elements::Values(v) => v.truncate(len),
         }
     }
@@ -148,6 +235,19 @@ impl Elements {
             Value::Int(x) => Elements::Ints(copies(*x, count)?),
             Value::Float(x) => Elements::Floats(copies(*x, count)?),
             Value::F32(x) => Elements::F32s(copies(*x, count)?),
+            Value::Inline(shape, words) if shape.packed_words().is_some() => {
+                let stride = shape.packed_words().unwrap();
+                let mut v = Vec::new();
+                v.try_reserve_exact(count.checked_mul(stride)?).ok()?;
+                for _ in 0..count {
+                    v.extend_from_slice(&words[..stride]);
+                }
+                Elements::Packed(Packed {
+                    shape: *shape,
+                    stride: stride as u8,
+                    words: v,
+                })
+            }
             v => Elements::Values(copies(v.clone(), count)?),
         })
     }
@@ -173,6 +273,7 @@ impl Elements {
             Elements::Ints(v) => v.shrink_to_fit(),
             Elements::Floats(v) => v.shrink_to_fit(),
             Elements::F32s(v) => v.shrink_to_fit(),
+            Elements::Packed(p) => p.words.shrink_to_fit(),
             Elements::Values(v) => v.shrink_to_fit(),
         }
     }

@@ -1042,6 +1042,15 @@ static NATIVES: &[(&str, NativeFn)] = &[
         heap.change_buffer(*b, |e| values.into_iter().for_each(|v| e.push(v)));
         Ok(Value::Void)
     }),
+    ("Buffer::append", |heap, args| {
+        let [Value::Buffer(b), Value::Array(a)] = args else {
+            return Err(bad_args("Buffer::append", args));
+        };
+        // An array never changes, so copying it out first is safe.
+        let values = heap.elements(*a).clone();
+        heap.change_buffer(*b, |e| e.append(&values));
+        Ok(Value::Void)
+    }),
     ("Buffer::freeze", |heap, args| {
         let [Value::Buffer(b)] = args else {
             return Err(bad_args("Buffer::freeze", args));

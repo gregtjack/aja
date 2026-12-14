@@ -494,10 +494,11 @@ println(frozen[0], frozen.len());                // Vector3 { x: -1.0, ... } 100
 ```
 
 - **A buffer changes in place.** `push`, `set`, `pop`, `truncate`, `clear`,
-  and `extend` change the buffer itself, and every name for it sees the
-  change. `b[i]` and `b.get(i)` read it as for a list. Ints, floats, and
-  [packed structs](#structs-enums-and-match) take no heap objects of their
-  own, so a buffer of a million `Vector3`s is one block of memory.
+  `extend`, and `append` change the buffer itself, and every name for it
+  sees the change. `b[i]` and `b.get(i)` read it as for a list. Ints,
+  floats, and [packed structs](#structs-enums-and-match) take no heap
+  objects of their own, so a buffer of a million `Vector3`s is one block of
+  memory. `b.append(array)` copies a whole array onto the end at once.
 - **A buffer belongs to its task.** Like a `var`, it can't be given to a
   spawned task or sent on a channel, even inside a list or struct: the
   program stops with an error saying so.
@@ -510,9 +511,9 @@ println(frozen[0], frozen.len());                // Vector3 { x: -1.0, ... } 100
 - An `Array` can be passed to [C](#calling-c) as a C array.
 - **Methods:** `Buffer::new()`, `Buffer::with_capacity(n)`,
   `Buffer::filled(v, n)`, `Buffer::from(list)`, `len`, `is_empty`, `get`,
-  `push`, `set`, `pop`, `truncate`, `clear`, `extend(list)`, `freeze`,
-  `to_list`; `Array::from(list)`, `len`, `is_empty`, `get`, `to_list`,
-  `to_buffer`. `for x in b` goes over either.
+  `push`, `set`, `pop`, `truncate`, `clear`, `extend(list)`, `append(array)`,
+  `freeze`, `to_list`; `Array::from(list)`, `len`, `is_empty`, `get`,
+  `to_list`, `to_buffer`. `for x in b` goes over either.
 
 ### Loops and iterators
 
@@ -787,8 +788,10 @@ aja run -I "$rl/include" -L "$rl/lib" -lraylib examples/raylib/main.aja
   aren't supported. Use a fixed-signature C wrapper for these APIs. C code
   is trusted and runs in the same process.
 - To support window systems that require the main thread, native programs
-  declaring C functions run tasks on that thread alone, even if `AJA_THREADS`
-  is set. A blocking C call pauses all Aja tasks. The bytecode interpreter
+  declaring C functions run `main` on the process's main thread alone, on
+  every turn. The tasks it spawns run on any thread, as in other programs, so
+  make C calls that need the main thread from `main` itself. A blocking C
+  call pauses only the tasks of the thread it runs on. The bytecode interpreter
   (including `aja test` and `aja profile`) reports an error if it reaches a C call.
 
 ### Tests
@@ -1591,8 +1594,9 @@ raylib::DrawModel(model, raylib::vec3(0.0, 0.0, 0.0), 1.0, raylib::WHITE);
   seen from the front. Empty or incomplete triangle lists give an invalid mesh.
   `MeshFromArrays(positions, normals, texcoords, colors)` takes each attribute
   as an [`Array`](#buffers-and-arrays) and uploads it in one copy; any but the
-  positions can be empty, giving zero normals and texture coordinates and
-  white vertices. Build them in `Buffer`s and `freeze` them, on another task
+  positions can be empty. An empty attribute takes no memory, and shaders
+  that read it see Raylib's defaults: normals of (0, 0, 1), zero texture
+  coordinates and white vertices. Build them in `Buffer`s and `freeze` them, on another task
   if you like.
   `LoadModelFromMesh(mesh)` **transfers ownership**: unload the returned model,
   or use `UnloadMesh` if you never transfer the mesh.

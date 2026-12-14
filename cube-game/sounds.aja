@@ -91,37 +91,6 @@ fn cricket() -> Sound {
     sound(out)
 }
 
-// Every effect, indexed by material where it varies. `wait` is the time
-// in seconds until the next birdsong or cricket.
-pub struct Sounds {
-    dig: List<Sound>, step: List<Sound>, place: Sound, land: Sound,
-    birds: List<Sound>, cricket: Sound, wait: float,
-}
-
-// Call after InitAudioDevice. Without a device every sound is silent.
-pub fn load() -> Sounds {
-    Sounds {
-        dig: [hit(0.18, 0.0, 0.1, 20.0, 0.0, 0.9), hit(0.16, 190.0, 0.25, 26.0, 0.5, 0.6),
-            hit(0.14, 520.0, 0.6, 32.0, 0.25, 0.7)],
-        step: [hit(0.08, 0.0, 0.08, 45.0, 0.0, 0.5), hit(0.07, 160.0, 0.2, 55.0, 0.4, 0.35),
-            hit(0.06, 400.0, 0.45, 60.0, 0.15, 0.4)],
-        place: thump(0.1, 170.0, 70.0, 0.8),
-        land: thump(0.16, 110.0, 45.0, 0.9),
-        birds: [chirp(3, 2600.0, 0.35), chirp(2, 3200.0, -0.25), chirp(5, 2200.0, 0.5)],
-        cricket: cricket(),
-        wait: 2.0,
-    }
-}
-
-pub fn unload(s: Sounds) {
-    for x in s.dig { raylib::UnloadSound(x); }
-    for x in s.step { raylib::UnloadSound(x); }
-    for x in s.birds { raylib::UnloadSound(x); }
-    raylib::UnloadSound(s.place);
-    raylib::UnloadSound(s.land);
-    raylib::UnloadSound(s.cricket);
-}
-
 // Play with a little random pitch, so repeats don't sound identical.
 fn play(sound: Sound, pitch: float, spread: float, volume: float, pan: float) {
     raylib::SetSoundPitch(sound, (pitch * (1.0 + spread * noise())).to_f32());
@@ -130,33 +99,66 @@ fn play(sound: Sound, pitch: float, spread: float, volume: float, pan: float) {
     raylib::PlaySound(sound);
 }
 
-pub fn dig(s: Sounds, kind: int) { play(s.dig[material(kind)], 1.0, 0.1, 0.9, 0.0); }
-
-// Placing pitches the same thud by material: stone higher, soil lower.
-pub fn place(s: Sounds, kind: int) {
-    let pitch = [0.85, 1.0, 1.2][material(kind)];
-    play(s.place, pitch, 0.06, 0.8, 0.0);
+// Every effect, indexed by material where it varies. `wait` is the time
+// in seconds until the next birdsong or cricket.
+pub struct Sounds {
+    digs: List<Sound>, steps: List<Sound>, thud: Sound, landing: Sound,
+    birds: List<Sound>, cricket: Sound, wait: float,
 }
 
-pub fn step(s: Sounds, kind: int) { play(s.step[material(kind)], 1.0, 0.12, 0.45, 0.0); }
+impl Sounds {
+    // Call after InitAudioDevice. Without a device every sound is silent.
+    pub fn new() -> Sounds {
+        Sounds {
+            digs: [hit(0.18, 0.0, 0.1, 20.0, 0.0, 0.9), hit(0.16, 190.0, 0.25, 26.0, 0.5, 0.6),
+                hit(0.14, 520.0, 0.6, 32.0, 0.25, 0.7)],
+            steps: [hit(0.08, 0.0, 0.08, 45.0, 0.0, 0.5), hit(0.07, 160.0, 0.2, 55.0, 0.4, 0.35),
+                hit(0.06, 400.0, 0.45, 60.0, 0.15, 0.4)],
+            thud: thump(0.1, 170.0, 70.0, 0.8),
+            landing: thump(0.16, 110.0, 45.0, 0.9),
+            birds: [chirp(3, 2600.0, 0.35), chirp(2, 3200.0, -0.25), chirp(5, 2200.0, 0.5)],
+            cricket: cricket(),
+            wait: 2.0,
+        }
+    }
 
-// Louder the faster the fall, from a hop to a long drop.
-pub fn land(s: Sounds, speed: float) {
-    play(s.land, 1.0, 0.05, (speed / 20.0).max(0.3).min(1.0), 0.0);
-}
+    pub fn unload(self) {
+        for x in self.digs { raylib::UnloadSound(x); }
+        for x in self.steps { raylib::UnloadSound(x); }
+        for x in self.birds { raylib::UnloadSound(x); }
+        raylib::UnloadSound(self.thud);
+        raylib::UnloadSound(self.landing);
+        raylib::UnloadSound(self.cricket);
+    }
 
-// Birds by day and crickets by night, from random directions at random
-// times. Dawn and dusk stay quiet. Returns the sounds with the next wait.
-pub fn ambience(s: Sounds, dt: float, daylight: float) -> Sounds {
-    let wait = s.wait - dt;
-    if wait > 0.0 { return Sounds { wait, ..s }; }
-    let pan = noise() * 0.8;
-    if daylight > 0.6 {
-        let i = (random::float() * s.birds.len().to_float()).floor().to_int().min(s.birds.len() - 1);
-        play(s.birds[i], 1.0, 0.08, 0.3, pan);
-        Sounds { wait: 2.5 + random::float() * 6.0, ..s }
-    } else if daylight < 0.25 {
-        play(s.cricket, 1.0, 0.03, 0.22, pan);
-        Sounds { wait: 0.8 + random::float() * 2.2, ..s }
-    } else { Sounds { wait: 2.0, ..s } }
+    pub fn dig(self, kind: int) { play(self.digs[material(kind)], 1.0, 0.1, 0.9, 0.0); }
+
+    // Placing pitches the same thud by material: stone higher, soil lower.
+    pub fn place(self, kind: int) {
+        let pitch = [0.85, 1.0, 1.2][material(kind)];
+        play(self.thud, pitch, 0.06, 0.8, 0.0);
+    }
+
+    pub fn step(self, kind: int) { play(self.steps[material(kind)], 1.0, 0.12, 0.45, 0.0); }
+
+    // Louder the faster the fall, from a hop to a long drop.
+    pub fn land(self, speed: float) {
+        play(self.landing, 1.0, 0.05, (speed / 20.0).max(0.3).min(1.0), 0.0);
+    }
+
+    // Birds by day and crickets by night, from random directions at random
+    // times. Dawn and dusk stay quiet. Returns the sounds with the next wait.
+    pub fn ambience(self, dt: float, daylight: float) -> Sounds {
+        let wait = self.wait - dt;
+        if wait > 0.0 { return Sounds { wait, ..self }; }
+        let pan = noise() * 0.8;
+        if daylight > 0.6 {
+            let i = (random::float() * self.birds.len().to_float()).floor().to_int().min(self.birds.len() - 1);
+            play(self.birds[i], 1.0, 0.08, 0.3, pan);
+            Sounds { wait: 2.5 + random::float() * 6.0, ..self }
+        } else if daylight < 0.25 {
+            play(self.cricket, 1.0, 0.03, 0.22, pan);
+            Sounds { wait: 0.8 + random::float() * 2.2, ..self }
+        } else { Sounds { wait: 2.0, ..self } }
+    }
 }

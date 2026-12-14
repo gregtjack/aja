@@ -48,41 +48,6 @@ pub fn reading(hours: float) -> str {
     "{two(minutes / 60)}:{two(minutes % 60)}"
 }
 
-// Colors for one moment. `top` and `bottom` are the sky gradient, which the
-// fog fades into; `light` multiplies terrain and cloud colors.
-pub struct Sky { pub top: Color, pub bottom: Color, pub light: Color, pub sun: Vector3, pub day: float, pub warm: float }
-
-pub fn at(hours: float) -> Sky {
-    let day = daylight(hours);
-    let warm = warmth(hours);
-    let d = day.to_f32();
-    let w = warm.to_f32();
-    let top = raylib::ColorLerp(raylib::ColorLerp(rgb(8, 12, 30), rgb(95, 185, 241), d), rgb(64, 82, 150), w * 0.7);
-    let bottom = raylib::ColorLerp(raylib::ColorLerp(rgb(28, 36, 66), rgb(228, 239, 242), d), rgb(255, 146, 84), w * 0.85);
-    let light = raylib::ColorLerp(raylib::ColorLerp(rgb(70, 80, 125), raylib::WHITE, d), rgb(255, 190, 150), w * 0.5);
-    // East (+x) at sunrise, overhead at noon, west at sunset, tilted south.
-    let a = math::PI * (hours - 6.0) / 12.0;
-    let x = math::cos(a);
-    let y = math::sin(a);
-    let z = 0.35;
-    let n = (x * x + y * y + z * z).sqrt();
-    Sky { top, bottom, light, sun: vec3((x / n).to_f32(), (y / n).to_f32(), (z / n).to_f32()), day, warm }
-}
-
-// The sun and moon, as distant spheres in the camera's coordinates. Each is
-// hidden once it sets, since nothing past the loaded terrain would cover it.
-pub fn draw(s: Sky) {
-    let far: f32 = 400.0;
-    let sun = s.sun;
-    if sun.y > -0.06 {
-        let color = raylib::ColorLerp(rgb(255, 240, 180), rgb(255, 136, 66), s.warm.to_f32());
-        raylib::DrawSphere(vec3(sun.x * far, sun.y * far, sun.z * far), 22.0, color);
-    }
-    if sun.y < 0.06 {
-        raylib::DrawSphere(vec3(-sun.x * far, -sun.y * far, -sun.z * far), 14.0, rgb(226, 232, 255));
-    }
-}
-
 // GLSL for the sky's color in a direction from the eye, shared by the dome
 // and the terrain's fog so distant chunks fade into the sky behind them.
 // Using the direction rather than the screen position keeps the horizon
@@ -99,16 +64,55 @@ pub fn unit(c: Color) -> Vector3 {
     vec3(c.r.to_f32() / 255.0, c.g.to_f32() / 255.0, c.b.to_f32() / 255.0)
 }
 
-pub fn colors(shader: Shader, s: Sky) {
-    raylib::SetShaderVec3(shader, raylib::GetShaderLocation(shader, "skyTop"), unit(s.top));
-    raylib::SetShaderVec3(shader, raylib::GetShaderLocation(shader, "skyBottom"), unit(s.bottom));
+// Colors for one moment. `top` and `bottom` are the sky gradient, which the
+// fog fades into; `light` multiplies terrain and cloud colors.
+pub struct Sky { pub top: Color, pub bottom: Color, pub light: Color, pub sun: Vector3, pub day: float, pub warm: float }
+
+impl Sky {
+    pub fn at(hours: float) -> Sky {
+        let day = daylight(hours);
+        let warm = warmth(hours);
+        let d = day.to_f32();
+        let w = warm.to_f32();
+        let top = raylib::ColorLerp(raylib::ColorLerp(rgb(8, 12, 30), rgb(95, 185, 241), d), rgb(64, 82, 150), w * 0.7);
+        let bottom = raylib::ColorLerp(raylib::ColorLerp(rgb(28, 36, 66), rgb(228, 239, 242), d), rgb(255, 146, 84), w * 0.85);
+        let light = raylib::ColorLerp(raylib::ColorLerp(rgb(70, 80, 125), raylib::WHITE, d), rgb(255, 190, 150), w * 0.5);
+        // East (+x) at sunrise, overhead at noon, west at sunset, tilted south.
+        let a = math::PI * (hours - 6.0) / 12.0;
+        let x = math::cos(a);
+        let y = math::sin(a);
+        let z = 0.35;
+        let n = (x * x + y * y + z * z).sqrt();
+        Sky { top, bottom, light, sun: vec3((x / n).to_f32(), (y / n).to_f32(), (z / n).to_f32()), day, warm }
+    }
+
+    // The sun and moon, as distant spheres in the camera's coordinates. Each is
+    // hidden once it sets, since nothing past the loaded terrain would cover it.
+    pub fn draw(self) {
+        let far: f32 = 400.0;
+        let sun = self.sun;
+        if sun.y > -0.06 {
+            let color = raylib::ColorLerp(rgb(255, 240, 180), rgb(255, 136, 66), self.warm.to_f32());
+            raylib::DrawSphere(vec3(sun.x * far, sun.y * far, sun.z * far), 22.0, color);
+        }
+        if sun.y < 0.06 {
+            raylib::DrawSphere(vec3(-sun.x * far, -sun.y * far, -sun.z * far), 14.0, rgb(226, 232, 255));
+        }
+    }
+
+    // Set the gradient that `glsl` reads in `shader`.
+    pub fn colors(self, shader: Shader) {
+        raylib::SetShaderVec3(shader, raylib::GetShaderLocation(shader, "skyTop"), unit(self.top));
+        raylib::SetShaderVec3(shader, raylib::GetShaderLocation(shader, "skyBottom"), unit(self.bottom));
+    }
 }
 
 // The background: a cube around the camera, colored per pixel by direction.
 pub struct Dome { model: Model, shader: Shader }
 
-pub fn dome() -> Dome {
-    let vs = "#version 330
+impl Dome {
+    pub fn new() -> Dome {
+        let vs = "#version 330
 in vec3 vertexPosition;
 uniform mat4 mvp;
 uniform mat4 matModel;
@@ -118,32 +122,33 @@ void main() \{
     dir = (matModel * p).xyz;
     gl_Position = mvp * p;
 }";
-    let fs = "#version 330
+        let fs = "#version 330
 in vec3 dir;
 {glsl()}
 out vec4 finalColor;
 void main() \{
     finalColor = vec4(skyColor(dir), 1.0);
 }";
-    let shader = raylib::LoadShaderFromMemory(vs, fs);
-    assert(raylib::IsShaderValid(shader));
-    let model = raylib::LoadModelFromMesh(raylib::GenMeshCube(1.0, 1.0, 1.0));
-    assert(raylib::IsModelValid(model));
-    assert(raylib::SetModelShader(model, shader));
-    Dome { model, shader }
-}
+        let shader = raylib::LoadShaderFromMemory(vs, fs);
+        assert(raylib::IsShaderValid(shader));
+        let model = raylib::LoadModelFromMesh(raylib::GenMeshCube(1.0, 1.0, 1.0));
+        assert(raylib::IsModelValid(model));
+        assert(raylib::SetModelShader(model, shader));
+        Dome { model, shader }
+    }
 
-// Draw before everything else in 3D. The faces sit 500 units out, past the
-// terrain and the sun and moon but inside Raylib's far plane at 1000. The
-// negative scale turns the cube inside out, so backface culling keeps the
-// faces seen from within.
-pub fn draw_dome(d: Dome, s: Sky) {
-    colors(d.shader, s);
-    raylib::DrawModelEx(d.model, vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), 0.0,
-        vec3(-1000.0, -1000.0, -1000.0), raylib::WHITE);
-}
+    // Draw before everything else in 3D. The faces sit 500 units out, past the
+    // terrain and the sun and moon but inside Raylib's far plane at 1000. The
+    // negative scale turns the cube inside out, so backface culling keeps the
+    // faces seen from within.
+    pub fn draw(self, s: Sky) {
+        s.colors(self.shader);
+        raylib::DrawModelEx(self.model, vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), 0.0,
+            vec3(-1000.0, -1000.0, -1000.0), raylib::WHITE);
+    }
 
-pub fn unload(d: Dome) {
-    raylib::UnloadModel(d.model);
-    raylib::UnloadShader(d.shader);
+    pub fn unload(self) {
+        raylib::UnloadModel(self.model);
+        raylib::UnloadShader(self.shader);
+    }
 }

@@ -3757,6 +3757,33 @@ fn a_sleep_in_deferred_code_isnt_cut_short_or_restarted() {
 }
 
 #[test]
+fn polling_a_task_does_not_wait() {
+    let src = "import std::task;
+               import std::channel;
+               fn main() -> (bool, bool, bool, Option<int>, bool, bool, bool) {
+                   let (tx, rx) = channel::new(0);
+                   task::scope(fn(s) {
+                       let t = s.spawn(fn() -> int { match rx.recv() { Some(n) => n * 2, None => 0 } });
+                       // It waits on the channel, so it can't have finished.
+                       let before = (t.done(), t.poll().is_none());
+                       let _ = tx.send(21);
+                       var spins = 0;
+                       while !t.done() { spins = spins + 1; }
+                       let after = (t.done(), t.poll());
+                       let c = s.spawn(fn() -> int { match rx.recv() { Some(n) => n, None => 0 } });
+                       s.cancel();
+                       let _ = c.try_join();
+                       (before.0, before.1, after.0, after.1, t.join() == 42,
+                        c.done(), c.poll().is_none())
+                   })
+               }";
+    for (out, value) in std_output(src) {
+        assert_eq!(out, "");
+        assert_eq!(value, "(false, true, true, Some(42), true, true, true)");
+    }
+}
+
+#[test]
 fn cancelled_scopes_start_no_tasks_and_cancel_once() {
     let src = "import std::task;
                fn main() -> (bool, bool) {
@@ -4688,6 +4715,11 @@ fn buffers_change_in_place_and_freeze_into_arrays() {
              assert(b[0] == -1 && b.len() == 5 && b.get(5) == None && b.get(4) == Some(40));
              assert(b.pop() == Some(40) && b.len() == 4);
              b.extend([7, 8]);
+             let more: Buffer<int> = Buffer::with_capacity(8);
+             more.append(Array::from([]));
+             more.append(Array::from([1, 2]));
+             more.append(Array::from([3]));
+             assert(more.to_list() == [1, 2, 3]);
              b.truncate(5);
              let frozen = b.freeze();
              assert(b.is_empty() && b.pop() == None);
@@ -4763,6 +4795,59 @@ fn buffers_of_numbers_and_packed_structs_hold_no_heap_objects() {
     };
     assert!(matches!(vm.heap.elements(gc), aja_runtime::buffer::Elements::Ints(v) if v == &[1, 2]));
     assert_eq!(vm.heap.repr(&Value::Array(gc)), "Array[1, 2]");
+}
+
+#[test]
+fn packed_structs_are_stored_as_their_words() {
+    use aja_runtime::buffer::Elements;
+    let (vm, result) = run_vm(
+        "struct V3 { x: f32, y: f32, z: f32 }
+         struct Color { r: u8, g: u8, b: u8, a: u8 }
+         struct Pix { c: Color, d: i16, on: bool }
+         fn main() -> List<Array<V3>> {
+             let vs: Buffer<V3> = Buffer::with_capacity(2);
+             for i in 0..10 { vs.push(V3 { x: i.to_f32(), y: 0.5, z: -0.0 }); }
+             vs.set(3, V3 { x: -3.0, y: 1.0, z: 2.0 });
+             assert(vs.pop() == Some(V3 { x: 9.0, y: 0.5, z: -0.0 }));
+             vs.truncate(8);
+             var sum: f32 = 0.0;
+             for v in vs { sum = sum + v.x; }
+             assert(sum == 22.0 && vs[3].x == -3.0 && vs[7].y == 0.5);
+             let filled = Buffer::filled(V3 { x: 1.0, y: 2.0, z: 3.0 }, 3);
+             filled.append(vs.freeze());
+             filled.append(Array::from([V3 { x: 7.0, y: 7.0, z: 7.0 }]));
+             assert(filled.len() == 12 && filled[3].x == 0.0 && filled[11].z == 7.0);
+             let frozen = filled.freeze();
+             let again = frozen.to_buffer();
+             again.push(V3 { x: 8.0, y: 8.0, z: 8.0 });
+             assert(again.len() == 13 && again[12].x == 8.0 && frozen.len() == 12);
+             assert(frozen == frozen.to_buffer().freeze() && frozen != again.freeze());
+             assert(Array::from(frozen.to_list()) == frozen);
+             let ps: Buffer<Pix> = Buffer::new();
+             ps.push(Pix { c: Color { r: 1, g: 2, b: 3, a: 255 }, d: -7, on: true });
+             assert(ps[0].c.a == 255 && ps[0].d == -7 && ps[0].on);
+             [frozen, Array::from([V3 { x: 1.0, y: 2.0, z: 3.0 }])]
+         }",
+    );
+    let Value::List(list) = result.unwrap() else {
+        panic!()
+    };
+    for array in vm.heap.list(list).iter() {
+        let Value::Array(gc) = array else {
+            panic!("{array:?}")
+        };
+        let elements = vm.heap.elements(*gc);
+        // Two words for 96 bits, and nothing for the GC to trace.
+        assert!(matches!(elements, Elements::Packed(p) if p.stride == 2));
+        assert!(elements.values().is_empty());
+    }
+    let Value::Array(gc) = vm.heap.list(list).get(0).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        vm.heap.repr(&Value::Array(*gc)).split(", V3").nth(6),
+        Some(" { x: -3.0, y: 1.0, z: 2.0 }")
+    );
 }
 
 #[test]

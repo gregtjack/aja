@@ -236,6 +236,124 @@ fn main() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("requires `aja run`"));
 }
 
+/// A program with C bindings, `thread.h`'s `thread_id`, built in `dir`.
+fn build_with_thread_id(dir: &Dir, source: &str) -> PathBuf {
+    std::fs::write(
+        dir.0.join("thread.h"),
+        r#"
+#include <stdint.h>
+#ifdef _WIN32
+__declspec(dllimport) unsigned long __stdcall GetCurrentThreadId(void);
+static uint64_t thread_id(void) { return GetCurrentThreadId(); }
+#else
+#include <pthread.h>
+static uint64_t thread_id(void) { return (uint64_t)pthread_self(); }
+#endif
+"#,
+    )
+    .unwrap();
+    let file = dir.program(source);
+    let exe = dir.0.join("main-bin");
+    let out = aja()
+        .args(["build", "-I"])
+        .arg(&dir.0)
+        .arg(&file)
+        .arg("-o")
+        .arg(&exe)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    exe
+}
+
+#[test]
+fn with_c_bindings_main_stays_on_its_thread_while_tasks_use_the_others() {
+    let dir = Dir::new("pinned-main");
+    let exe = build_with_thread_id(
+        &dir,
+        r#"
+import std::task;
+extern "thread.h" fn thread_id() -> u64;
+
+fn fib(n: int) -> int { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+
+fn main() {
+    let home = thread_id();
+    var stayed = true;
+    let elsewhere = task::scope(fn(s) {
+        let tasks = [20, 21, 22, 23, 20, 21, 22, 23].map(fn(n) {
+            s.spawn(fn() { let f = fib(n); (thread_id(), f) })
+        });
+        // A frame loop: polls, sleeps, and switches, and must come back to
+        // its own thread every time.
+        while !tasks.all(fn(t) { t.done() }) {
+            if thread_id() != home { stayed = false; }
+            sleep(1);
+        }
+        tasks.filter(fn(t) { t.join().0 != home }).len()
+    });
+    println("main stayed: {stayed}");
+    println("tasks ran on other threads: {elsewhere > 0}");
+}
+"#,
+    );
+    for stress in [false, true] {
+        let out = run(&mut workers(&exe, 4, stress), "");
+        assert_eq!(
+            outcome(&out),
+            (
+                "main stayed: true\ntasks ran on other threads: true\n".into(),
+                String::new(),
+                Some(0)
+            ),
+            "stress: {stress}"
+        );
+    }
+    // On one worker, everything runs on the main thread.
+    let out = run(&mut workers(&exe, 1, false), "");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "main stayed: true\ntasks ran on other threads: false\n"
+    );
+}
+
+#[test]
+fn with_c_bindings_a_task_failing_elsewhere_ends_the_program_from_main() {
+    let dir = Dir::new("pinned-fail");
+    let exe = build_with_thread_id(
+        &dir,
+        r#"
+import std::task;
+extern "thread.h" fn thread_id() -> u64;
+
+fn main() {
+    let home = thread_id();
+    task::scope(fn(s) {
+        // Fails on another thread, while main waits, so main's thread
+        // must notice the program has ended, and report it.
+        s.spawn(fn() {
+            var spins = 0;
+            while thread_id() == home { spins = spins + 1; sleep(1); }
+            assert(false);
+        });
+        sleep(60_000);
+    });
+}
+"#,
+    );
+    for _ in 0..5 {
+        let out = run(&mut workers(&exe, 4, false), "");
+        let (stdout, stderr, code) = outcome(&out);
+        assert_eq!((stdout.as_str(), code), ("", Some(1)), "{stderr}");
+        assert!(stderr.contains("assertion failed"), "{stderr}");
+        assert!(stderr.contains("in a task spawned at"), "{stderr}");
+    }
+}
+
 #[test]
 fn c_calls_agree_across_direct_tail_indirect_and_large_signatures() {
     let dir = Dir::new("foreign-signatures");
@@ -522,6 +640,76 @@ fn main() {
 }
 
 #[test]
+fn polling_tasks_agrees_with_the_vm_on_many_workers() {
+    let dir = Dir::new("task-poll");
+    let file = dir.program(
+        r#"
+import std::task;
+import std::channel;
+
+fn fib(n: int) -> int { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+
+fn main() {
+    let (tx, rx) = channel::new(0);
+    task::scope(fn(s) {
+        let gated = s.spawn(fn() -> int { match rx.recv() { Some(n) => n * 2, None => 0 } });
+        println(gated.done(), gated.poll());
+        let _ = tx.send(21);
+        // Spin like a frame loop while the tasks run. Small jobs: under
+        // stress every poll collects, on every worker.
+        let jobs = [s.spawn(fn() { fib(12) }), s.spawn(fn() { fib(13) })];
+        var frames = 0;
+        while !(gated.done() && jobs[0].done() && jobs[1].done()) { frames = frames + 1; }
+        println(gated.poll(), jobs[0].poll(), jobs[1].poll(), frames >= 0);
+        let stopped = s.spawn(fn() -> int { match rx.recv() { Some(n) => n, None => 0 } });
+        s.cancel();
+        let _ = stopped.try_join();
+        println(stopped.done(), stopped.poll());
+    });
+}
+"#,
+    );
+    same_as_vm(&file, &dir, &[], "");
+    let exe = build(&file, &dir);
+    let stressed = run(&mut workers(&exe, 4, true), "");
+    let vm = run(aja().arg(&file), "");
+    assert_eq!(outcome(&stressed), outcome(&vm));
+}
+
+#[test]
+fn short_sleeps_in_an_idle_program_wake_on_time() {
+    let dir = Dir::new("sleep-precision");
+    let file = dir.program(
+        r#"
+import std::time;
+import std::time::{Duration, Instant};
+
+fn main() {
+    var late: List<int> = [];
+    for i in 0..60 {
+        let deadline = Instant::now().add(Duration::from_micros(3000));
+        time::sleep_until(deadline);
+        late = late.push(Instant::now().since(deadline).as_micros());
+    }
+    let sorted = late.sort();
+    // Waiting on the system's coarse timer, as idle workers do, a 3 ms
+    // sleep on Windows woke about 12 ms late.
+    println(sorted[30] < 4000, sorted[0] >= 0);
+}
+"#,
+    );
+    let exe = build(&file, &dir);
+    for threads in [1, 4] {
+        let out = run(&mut workers(&exe, threads, false), "");
+        assert_eq!(
+            outcome(&out),
+            ("true true\n".into(), String::new(), Some(0)),
+            "{threads} workers"
+        );
+    }
+}
+
+#[test]
 fn nested_packed_structs_cross_into_c_and_back() {
     let dir = Dir::new("packed-c");
     std::fs::write(
@@ -626,6 +814,13 @@ fn main() {
     let floats = Buffer::from([1.5, 2.5]);
     println(floats.pop(), floats, Array::from([[1], [2, 3]]), floats.to_list());
     let empty: Buffer<int> = Buffer::new();
+    let joined: Buffer<Vec3> = Buffer::new();
+    joined.append(points.freeze());
+    joined.append(Array::from([Vec3 { x: 9.0, y: 9.0, z: 9.0 }]));
+    let hues: Buffer<Color> = Buffer::with_capacity(4);
+    hues.append(colors.freeze());
+    hues.append(hues.freeze());
+    println(joined.len(), joined[1], joined[3000], hues.len(), hues[300]);
     println(empty[0]);
 }
 "#,
@@ -666,6 +861,18 @@ static int64_t trues(int64_t n, const _Bool *b) {
     return k;
 }
 static Vec3 last(int64_t n, const Vec3 *v) { return v[n - 1]; }
+typedef struct { float x, y, z; } V3f;
+typedef struct { Color c; short d; _Bool on; } Pix;
+static double sum3(int64_t n, const V3f *v) {
+    double t = 0;
+    for (int64_t i = 0; i < n; i++) t += v[i].x + 10 * v[i].y + 100 * v[i].z;
+    return t;
+}
+static int64_t pixels(int64_t n, const Pix *p) {
+    int64_t k = 0;
+    for (int64_t i = 0; i < n; i++) if (p[i].on) k += p[i].c.r + p[i].c.a + p[i].d;
+    return k;
+}
 "#,
     )
     .unwrap();
@@ -678,7 +885,20 @@ extern "arrays.h" fn total(n: int, xs: Array<float>) -> float;
 extern "arrays.h" fn score(n: int, v: Array<Vert>, ids: Array<i32>, m: int) -> int;
 extern "arrays.h" fn trues(n: int, b: Array<bool>) -> int;
 extern "arrays.h" fn last(n: int, v: Array<Vec3>) -> Vec3;
+struct V3f { x: f32, y: f32, z: f32 }
+struct Pix { c: Color, d: i16, on: bool }
+extern "arrays.h" fn sum3(n: int, v: Array<V3f>) -> float;
+extern "arrays.h" fn pixels(n: int, p: Array<Pix>) -> int;
 fn main() {
+    let fs: Buffer<V3f> = Buffer::new();
+    for i in 0..1000 { fs.push(V3f { x: 0.5, y: i.to_f32(), z: -0.25 }); }
+    assert(sum3(1000, fs.freeze()) == 1000.0 * 0.5 + 10.0 * 499500.0 - 25000.0);
+    let px = Array::from([
+        Pix { c: Color { r: 1, g: 2, b: 3, a: 255 }, d: -300, on: true },
+        Pix { c: Color { r: 9, g: 9, b: 9, a: 9 }, d: 5, on: false },
+        Pix { c: Color { r: 200, g: 0, b: 0, a: 0 }, d: 32767, on: true },
+    ]);
+    assert(pixels(px.len(), px) == 1 + 255 - 300 + 200 + 32767);
     let xs = Buffer::new();
     for i in 0..1000 { xs.push(i.to_float()); }
     let a = xs.freeze();

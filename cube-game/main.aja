@@ -4,15 +4,19 @@ import std::task;
 import std::time;
 import std::time::{Duration};
 import std::raylib::{Color, Vector2, vec2, vec3, rgb, rgba, DrawRectangle, DrawText};
-import frustum;
+import frametime;
+import frametime::{Frames};
+import frustum::{Frustum};
 import menu;
-import menu::{Choice, Counter};
+import menu::{Choice, Counter, Settings};
 import world;
 import mesh;
 import player;
-import stream;
+import player::{Player, Point};
+import stream::{Scene};
 import sky;
-import sounds;
+import sky::{Sky, Dome};
+import sounds::{Sounds};
 
 extern "raylib.h" fn SetTraceLogLevel(level: i32);
 const LOG_WARNING: i32 = 4;
@@ -20,28 +24,35 @@ const LOG_WARNING: i32 = 4;
 const SAMPLES: int = 50;
 const FOVY: float = 68.0;
 
-fn draw_fps(label: str, counter: Counter, history: List<int>, next: int, chunks: str, target: int) {
+// `timing` is the slowest and 99th-percentile frame of the last couple of
+// seconds. `history` holds the slowest frame of each sample, in
+// microseconds.
+fn draw_fps(label: str, timing: str, counter: Counter, history: List<int>, next: int, chunks: str, target: int) {
     let graph = match counter { Counter::Off => { return; }, Counter::Fps => false, Counter::Graph => true };
-    let x = raylib::GetScreenWidth() - 140;
-    DrawRectangle(x, 16, 124, if graph { 112 } else { 36 }, rgba(26, 34, 54, 205));
-    DrawText(label, x + 62 - raylib::MeasureText(label, 20) / 2, 24, 20, raylib::WHITE);
+    let x = raylib::GetScreenWidth() - 180;
+    DrawRectangle(x, 16, 164, if graph { 132 } else { 56 }, rgba(26, 34, 54, 205));
+    DrawText(label, x + 82 - raylib::MeasureText(label, 20) / 2, 24, 20, raylib::WHITE);
+    DrawText(timing, x + 82 - raylib::MeasureText(timing, 16) / 2, 48, 16, rgb(200, 210, 230));
     if !graph { return; }
 
-    // Fixed scale: the top is the target and the middle guide is half of it.
+    // The slowest frame of each sample, taller for slower. Fixed scale: the
+    // middle guide is the target frame time and the top is twice it, so a
+    // bar past the middle is a frame that was late.
     let guide = rgba(255, 255, 255, 80);
-    DrawRectangle(x + 12, 52, 100, 1, guide);
-    DrawRectangle(x + 12, 72, 100, 1, guide);
+    DrawRectangle(x + 32, 72, 100, 1, guide);
+    DrawRectangle(x + 32, 92, 100, 1, guide);
     let green = rgb(120, 234, 177);
     let amber = rgb(255, 193, 100);
+    let budget = 1_000_000 / target;
     for i in 0..SAMPLES {
-        let fps = history[(next + i) % SAMPLES];
-        let h = (fps * 40 / target).min(40).to_i32();
+        let worst = history[(next + i) % SAMPLES];
+        let h = (worst * 20 / budget).min(40).to_i32();
         if h > 0 {
-            DrawRectangle(x + 12 + i.to_i32() * 2, 92 - h, 2, h, if h < 20 { amber } else { green });
+            DrawRectangle(x + 32 + i.to_i32() * 2, 112 - h, 2, h, if h > 30 { amber } else { green });
         }
     }
     // Chunks drawn after culling, out of those loaded.
-    DrawText(chunks, x + 62 - raylib::MeasureText(chunks, 16) / 2, 102, 16, rgb(255, 228, 157));
+    DrawText(chunks, x + 82 - raylib::MeasureText(chunks, 16) / 2, 122, 16, rgb(255, 228, 157));
 }
 
 fn quad(a: Vector2, b: Vector2, c: Vector2, d: Vector2, color: Color) {
@@ -84,7 +95,7 @@ fn hud(colors: List<Color>, selected: int, flying: bool) {
 }
 
 // Clouds take the time of day's light, so they glow at sunset and dim at night.
-fn clouds(eye: player::Point, light: Color) {
+fn clouds(eye: Point, light: Color) {
     let base = raylib::ColorTint(rgb(236, 246, 255), light);
     let cx = (eye.x / 24.0).floor().to_int();
     let cz = (eye.z / 24.0).floor().to_int();
@@ -93,7 +104,7 @@ fn clouds(eye: player::Point, light: Color) {
             let x = (col * 24 + ((row * 13) & 15)).to_float() - eye.x;
             let z = (row * 24 + ((col * 7) & 15)).to_float() - eye.z;
             let y = 25.0 + ((row + col) & 3).to_float() * 2.0 - eye.y;
-            let at = player::near(player::point(x, y, z));
+            let at = Point::new(x, y, z).near();
             raylib::DrawCube(at, 10.0, 1.6, 4.0, base);
             raylib::DrawCube(vec3(at.x + 1.0, at.y + 1.0, at.z), 5.0, 2.0, 3.8, light);
         }
@@ -115,15 +126,16 @@ fn play(scope: task::Scope) {
     raylib::SetExitKey(raylib::KEY_NULL);
     let colors = mesh::palette();
     var selected = world::GRASS;
-    var p = player::start();
-    var settings = menu::defaults();
-    var scene = stream::start(scope, p.eye, colors, settings.radius, settings.fog);
-    let dome = sky::dome();
-    defer sky::unload(dome);
+    var p = Player::new();
+    var settings = Settings::new();
+    var scene = Scene::new(scope, p.eye, colors, settings.radius, settings.fog);
+    let dome = Dome::new();
+    defer dome.unload();
     // Closing the device also unloads every sound.
     raylib::InitAudioDevice();
+    raylib::SetMasterVolume((settings.volume.to_float() / 100.0).to_f32());
     defer raylib::CloseAudioDevice();
-    var sfx = sounds::load();
+    var sfx = Sounds::new();
     // Distance walked since the last footstep.
     var stride = 0.0;
     raylib::DisableCursor();
@@ -132,6 +144,8 @@ fn play(scope: task::Scope) {
     var history = List::repeat(0, SAMPLES);
     var next = 0;
     var label = "-- FPS";
+    var times = Frames::new();
+    var timing = "max -- p99 -- ms";
     var frames = 0;
     var start = raylib::GetTime();
     var period = 1.0 / settings.fps.to_float();
@@ -154,43 +168,48 @@ fn play(scope: task::Scope) {
         }
         // G steps through the FPS counter setting without opening the menu.
         if raylib::IsKeyPressed(raylib::KEY_G) {
-            settings = menu::Settings { counter: menu::cycle(settings.counter), ..settings };
+            settings = Settings { counter: settings.counter.next(), ..settings };
         }
         // Count completed frames against real time, before the physics clamp.
-        if ready { frames = frames + 1; }
+        if ready {
+            frames = frames + 1;
+            times = times.record(raylib::GetFrameTime().to_float());
+        }
         let now = raylib::GetTime();
         if now - start >= 0.2 {
             let fps = (frames.to_float() / (now - start)).round().to_int();
             label = "{fps} FPS";
-            history = history.set(next, fps);
+            timing = "max {frametime::ms(times.percentile(1.0))} p99 {frametime::ms(times.percentile(0.99))} ms";
+            history = history.set(next, times.window_worst());
+            times = times.next_window();
             next = (next + 1) % SAMPLES;
             start = now;
             frames = 0;
         }
         let dt = raylib::GetFrameTime().to_float().min(0.033);
         if !paused { hours = sky::advance(hours, raylib::GetFrameTime().to_float()); }
-        let lit = sky::at(hours);
-        if !paused { sfx = sounds::ambience(sfx, dt, lit.day); }
-        stream::lighting(scene, lit);
+        let lit = Sky::at(hours);
+        if !paused { sfx = sfx.ambience(dt, lit.day); }
+        scene.lighting(lit);
         // Capturing the cursor can report a full half-window mouse delta.
         if ready && !paused {
             let before = p;
-            p = player::move_player(scene.grid, p, dt, settings.fly.to_float());
-            let under = world::block(scene.grid, world::cell(p.eye.x.floor().to_int(),
+            p = p.moved(scene.grid, dt, settings.fly.to_float());
+            let under = scene.grid.block(world::cell(p.eye.x.floor().to_int(),
                 (p.eye.y - 1.7).floor().to_int(), p.eye.z.floor().to_int()));
-            if p.grounded && !before.grounded && before.velocity < -6.0 { sounds::land(sfx, -before.velocity); }
+            if p.grounded && !before.grounded && before.velocity < -6.0 { sfx.land(-before.velocity); }
             if p.grounded && !p.flying {
                 let dx = p.eye.x - before.eye.x;
                 let dz = p.eye.z - before.eye.z;
                 stride = stride + (dx * dx + dz * dz).sqrt();
-                if stride >= 1.7 { stride = 0.0; sounds::step(sfx, under); }
+                if stride >= 1.7 { stride = 0.0; sfx.step(under); }
             }
         }
         ready = true;
-        let d = player::direction(p);
+        let d = p.direction();
         let eye = p.eye;
-        scene = stream::advance(scene, eye);
-        let camera = raylib::camera3d(vec3(0.0, 0.0, 0.0), player::near(d), FOVY.to_f32());
+        scene = scene.advance(eye);
+        let camera = raylib::camera3d(vec3(0.0, 0.0, 0.0), d.near(), FOVY.to_f32());
         let count = colors.len() - 1;
         let wheel = if paused { 0.0 } else { raylib::GetMouseWheelMove() };
         if wheel > 0.0 { selected = (selected + count - 2) % count + 1; }
@@ -205,9 +224,9 @@ fn play(scope: task::Scope) {
                 let dig = raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_LEFT);
                 let place = raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_RIGHT);
                 let at = if dig { h.target } else { h.adjacent };
-                if (dig || place) && at.y > 0 && at.y < world::HEIGHT && !player::overlaps(eye, at) {
-                    if dig { sounds::dig(sfx, world::block(scene.grid, at)); } else { sounds::place(sfx, selected); }
-                    scene = stream::edit(scene, at, if dig { world::AIR } else { selected });
+                if (dig || place) && at.y > 0 && at.y < world::HEIGHT && !eye.overlaps(at) {
+                    if dig { sfx.dig(scene.grid.block(at)); } else { sfx.place(selected); }
+                    scene = scene.edit(at, if dig { world::AIR } else { selected });
                 }
             }
             _ => {},
@@ -216,17 +235,17 @@ fn play(scope: task::Scope) {
         raylib::BeginDrawing();
         raylib::ClearBackground(lit.top);
         raylib::BeginMode3D(camera);
-        sky::draw_dome(dome, lit);
-        sky::draw(lit);
+        dome.draw(lit);
+        lit.draw();
         clouds(eye, lit.light);
         let aspect = raylib::GetScreenWidth().to_float() / raylib::GetScreenHeight().to_float();
-        let drawn = stream::draw(scene, eye, frustum::view(d.x, d.y, d.z, FOVY, aspect), settings.wire);
-        let chunks = "{drawn} / {stream::count(scene)}";
+        let drawn = scene.draw(eye, Frustum::new(d.x, d.y, d.z, FOVY, aspect), settings.wire);
+        let chunks = "{drawn} / {scene.count()}";
         match hit {
             Some(h) => {
                 let t = h.target;
-                let center = player::near(player::point(t.x.to_float() + 0.5 - eye.x,
-                    t.y.to_float() + 0.5 - eye.y, t.z.to_float() + 0.5 - eye.z));
+                let center = Point::new(t.x.to_float() + 0.5 - eye.x,
+                    t.y.to_float() + 0.5 - eye.y, t.z.to_float() + 0.5 - eye.z).near();
                 // Dark by day, pale by night, so the outline always shows.
                 let ink = raylib::ColorLerp(rgb(230, 236, 255), rgb(42, 39, 58), lit.day.to_f32());
                 raylib::DrawCubeWires(center, 1.006, 1.006, 1.006, ink);
@@ -235,15 +254,16 @@ fn play(scope: task::Scope) {
         };
         raylib::EndMode3D();
         hud(colors, selected, p.flying);
-        draw_fps(label, settings.counter, history, next, chunks, settings.fps);
+        draw_fps(label, timing, settings.counter, history, next, chunks, settings.fps);
         if paused && configuring {
             // Changes apply at once, so their effect shows behind the menu.
-            let page = menu::settings_page(settings, hours);
+            let page = settings.page(hours);
             hours = page.hours;
             settings = page.settings;
             configuring = !page.back;
-            scene = stream::configure(scene, p.eye, settings.radius, settings.fog);
+            scene = scene.configure(p.eye, settings.radius, settings.fog);
             period = 1.0 / settings.fps.to_float();
+            raylib::SetMasterVolume((settings.volume.to_float() / 100.0).to_f32());
         } else if paused {
             match menu::pause_menu() {
                 Choice::Resume => { resume = true; }
@@ -258,16 +278,14 @@ fn play(scope: task::Scope) {
             // Skip the jump in mouse delta from recapturing the cursor.
             ready = false;
         }
-        // Pace presentation, not the start of simulation. Chunk uploads and
-        // drawing consume the budget before we yield spare time to generation.
+        // Pace presentation, not the start of simulation: chunk uploads and
+        // drawing use the budget first. While this task sleeps, its thread
+        // can build chunks too.
         deadline = deadline + period;
         let spare = deadline - raylib::GetTime();
-        if spare > 0.0 {
-            if spare > 0.001 { time::sleep_for(Duration::from_secs_float(spare - 0.001)); }
-            let remaining = deadline - raylib::GetTime();
-            if remaining > 0.0 { raylib::WaitTime(remaining); }
-        } else if spare <= -period { deadline = raylib::GetTime(); }
+        if spare > 0.0 { time::sleep_for(Duration::from_secs_float(spare)); }
+        else if spare <= -period { deadline = raylib::GetTime(); }
         raylib::EndDrawing();
     }
-    stream::close(scene);
+    scene.close();
 }

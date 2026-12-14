@@ -44,7 +44,11 @@ fn shaded(base: Color, shade: f32) -> Color {
 
 // A chunk's triangles, three vertices each, as arrays of their attributes.
 // Arrays never change, so the mesher's task can hand them to the renderer.
-pub struct Geometry { pub positions: Array<Vector3>, pub normals: Array<Vector3>, pub colors: Array<Color> }
+// The fog shader needs no normals, so the mesh leaves them out. Every face
+// lies between heights `low` and `high`, which bound the chunk for culling.
+pub struct Geometry {
+    pub positions: Array<Vector3>, pub colors: Array<Color>, pub low: int, pub high: int,
+}
 
 fn corner_at(p: Cell, corner: int) -> Vector3 {
     let x = p.x + (corner & 1);
@@ -53,81 +57,83 @@ fn corner_at(p: Cell, corner: int) -> Vector3 {
     vec3(x.to_f32(), y.to_f32(), z.to_f32())
 }
 
-pub fn triangles(grid: List<int>, colors: List<Color>) -> Geometry {
-    let sides = faces();
-    let positions: Buffer<Vector3> = Buffer::new();
-    let normals: Buffer<Vector3> = Buffer::new();
-    let tints: Buffer<Color> = Buffer::new();
-    // Every vertex of a face shares its normal.
-    let add = fn(p: Vector3, normal: Vector3, color: Color) {
-        positions.push(p);
-        normals.push(normal);
-        tints.push(color);
-    };
-    for z in 0..SIDE {
-        for x in 0..SIDE {
-            for y in 0..HEIGHT {
-                let p = cell(x, y, z);
-                let kind = sample(grid, p);
-                if kind == AIR { continue; }
-                for face in sides {
-                    let d = face.step;
-                    let outside = cell(x + d.x, y + d.y, z + d.z);
-                    if sample(grid, outside) != AIR { continue; }
-                    let variation = ((x * 37 + z * 17 + y * 13) % 7 - 3).to_float() * 0.012;
-                    // Bake shade under overhangs and tree crowns into the mesh.
-                    var light = face.light + variation;
-                    if d.y == 1 {
-                        for above in (y + 2)..HEIGHT {
-                            if sample(grid, cell(x, above, z)) != AIR {
-                                light = light - 0.21;
-                                break;
+impl Geometry {
+    pub fn triangles(grid: List<int>, colors: List<Color>) -> Geometry {
+        let sides = faces();
+        let positions: Buffer<Vector3> = Buffer::new();
+        let tints: Buffer<Color> = Buffer::new();
+        let add = fn(p: Vector3, color: Color) {
+            positions.push(p);
+            tints.push(color);
+        };
+        var low = HEIGHT;
+        var high = 0;
+        for z in 0..SIDE {
+            for x in 0..SIDE {
+                for y in 0..HEIGHT {
+                    let p = cell(x, y, z);
+                    let kind = sample(grid, p);
+                    if kind == AIR { continue; }
+                    for face in sides {
+                        let d = face.step;
+                        let outside = cell(x + d.x, y + d.y, z + d.z);
+                        if sample(grid, outside) != AIR { continue; }
+                        low = low.min(y);
+                        high = high.max(y + 1);
+                        let variation = ((x * 37 + z * 17 + y * 13) % 7 - 3).to_float() * 0.012;
+                        // Bake shade under overhangs and tree crowns into the mesh.
+                        var light = face.light + variation;
+                        if d.y == 1 {
+                            for above in (y + 2)..HEIGHT {
+                                if sample(grid, cell(x, above, z)) != AIR {
+                                    light = light - 0.21;
+                                    break;
+                                }
                             }
                         }
-                    }
-                    let color = raylib::ColorBrightness(colors[kind], light.to_f32());
-                    let corners = face.corners;
-                    let ao0 = occlusion(grid, outside, d, corners[0]);
-                    let ao1 = occlusion(grid, outside, d, corners[1]);
-                    let ao2 = occlusion(grid, outside, d, corners[2]);
-                    let ao3 = occlusion(grid, outside, d, corners[3]);
-                    let n = vec3(d.x.to_f32(), d.y.to_f32(), d.z.to_f32());
-                    let a = corner_at(p, corners[0]);
-                    let b = corner_at(p, corners[1]);
-                    let c = corner_at(p, corners[2]);
-                    let e = corner_at(p, corners[3]);
-                    let ca = shaded(color, ao0.to_f32());
-                    let cb = shaded(color, ao1.to_f32());
-                    let cc = shaded(color, ao2.to_f32());
-                    let ce = shaded(color, ao3.to_f32());
-                    // A planar gradient gives the same result on either diagonal.
-                    // Otherwise use the mean at the center so neither diagonal
-                    // stretches one corner's shade across the entire face.
-                    if ao0 + ao2 == ao1 + ao3 {
-                        add(a, n, ca); add(b, n, cb); add(c, n, cc);
-                        add(a, n, ca); add(c, n, cc); add(e, n, ce);
-                    } else {
-                        let mean = (ao0 + ao1 + ao2 + ao3).to_f32() * 0.25;
-                        let mid = vec3((a.x + c.x) * 0.5, (a.y + c.y) * 0.5, (a.z + c.z) * 0.5);
-                        let cm = shaded(color, mean);
-                        add(a, n, ca); add(b, n, cb); add(mid, n, cm);
-                        add(b, n, cb); add(c, n, cc); add(mid, n, cm);
-                        add(c, n, cc); add(e, n, ce); add(mid, n, cm);
-                        add(e, n, ce); add(a, n, ca); add(mid, n, cm);
+                        let color = raylib::ColorBrightness(colors[kind], light.to_f32());
+                        let corners = face.corners;
+                        let ao0 = occlusion(grid, outside, d, corners[0]);
+                        let ao1 = occlusion(grid, outside, d, corners[1]);
+                        let ao2 = occlusion(grid, outside, d, corners[2]);
+                        let ao3 = occlusion(grid, outside, d, corners[3]);
+                        let a = corner_at(p, corners[0]);
+                        let b = corner_at(p, corners[1]);
+                        let c = corner_at(p, corners[2]);
+                        let e = corner_at(p, corners[3]);
+                        let ca = shaded(color, ao0.to_f32());
+                        let cb = shaded(color, ao1.to_f32());
+                        let cc = shaded(color, ao2.to_f32());
+                        let ce = shaded(color, ao3.to_f32());
+                        // A planar gradient gives the same result on either diagonal.
+                        // Otherwise use the mean at the center so neither diagonal
+                        // stretches one corner's shade across the entire face.
+                        if ao0 + ao2 == ao1 + ao3 {
+                            add(a, ca); add(b, cb); add(c, cc);
+                            add(a, ca); add(c, cc); add(e, ce);
+                        } else {
+                            let mean = (ao0 + ao1 + ao2 + ao3).to_f32() * 0.25;
+                            let mid = vec3((a.x + c.x) * 0.5, (a.y + c.y) * 0.5, (a.z + c.z) * 0.5);
+                            let cm = shaded(color, mean);
+                            add(a, ca); add(b, cb); add(mid, cm);
+                            add(b, cb); add(c, cc); add(mid, cm);
+                            add(c, cc); add(e, ce); add(mid, cm);
+                            add(e, ce); add(a, ca); add(mid, cm);
+                        }
                     }
                 }
             }
         }
+        Geometry { positions: positions.freeze(), colors: tints.freeze(), low, high }
     }
-    Geometry { positions: positions.freeze(), normals: normals.freeze(), colors: tints.freeze() }
-}
 
-// GPU resources belong to the render task. Each attribute array is copied
-// to the GPU in one call.
-pub fn upload(g: Geometry, shader: raylib::Shader) -> Model {
-    let mesh = raylib::MeshFromArrays(g.positions, g.normals, Array::from([]), g.colors);
-    let model = raylib::LoadModelFromMesh(mesh);
-    assert(raylib::IsModelValid(model));
-    assert(raylib::SetModelShader(model, shader));
-    model
+    // GPU resources belong to the render task. Each attribute array is copied
+    // to the GPU in one call.
+    pub fn upload(self, shader: raylib::Shader) -> Model {
+        let mesh = raylib::MeshFromArrays(self.positions, Array::from([]), Array::from([]), self.colors);
+        let model = raylib::LoadModelFromMesh(mesh);
+        assert(raylib::IsModelValid(model));
+        assert(raylib::SetModelShader(model, shader));
+        model
+    }
 }

@@ -180,8 +180,9 @@ static uint64_t ar_vertices(int64_t n) {
     return ar_mesh(m);
 }
 // Whole attribute arrays, as Aja's Array arguments arrive: each a C array
-// with one element per vertex. Missing normals are zero, texture
-// coordinates zero, and colors white.
+// with one element per vertex. A missing attribute gets no buffer, on the
+// CPU or the GPU: a shader that reads it sees Raylib's default instead,
+// normals (0, 0, 1), texture coordinates zero and colors white.
 _Static_assert(sizeof(Vector3) == 3*sizeof(float), "Vector3 is three floats");
 _Static_assert(sizeof(Vector2) == 2*sizeof(float), "Vector2 is two floats");
 _Static_assert(sizeof(Color) == 4, "Color is four bytes");
@@ -192,12 +193,13 @@ static uint64_t ar_mesh_arrays(int64_t n, const Vector3 *p, const Vector3 *norma
     if (!s) return 0;
     Mesh *m = &s->mesh;
     memcpy(m->vertices, p, n*sizeof(Vector3));
+    // UploadMesh skips null attributes and sets their default values.
     if (has_normals) memcpy(m->normals, normals, n*sizeof(Vector3));
-    else memset(m->normals, 0, n*sizeof(Vector3));
+    else { MemFree(m->normals); m->normals = NULL; }
     if (has_uv) memcpy(m->texcoords, uv, n*sizeof(Vector2));
-    else memset(m->texcoords, 0, n*sizeof(Vector2));
+    else { MemFree(m->texcoords); m->texcoords = NULL; }
     if (has_colors) memcpy(m->colors, colors, n*sizeof(Color));
-    else memset(m->colors, 255, n*sizeof(Color));
+    else { MemFree(m->colors); m->colors = NULL; }
     UploadMesh(m, false);
     if (!m->vboId) { ar_drop(key); return 0; }
     return key;

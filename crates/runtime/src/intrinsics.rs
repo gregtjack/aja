@@ -190,6 +190,13 @@ pub fn call<H: Host>(host: &mut H, f: Intrinsic, args: &[Value]) -> Outcome {
                 Outcome::Wait
             }
         }
+        Intrinsic::Finished => {
+            let Value::Task(t) = arg(0) else {
+                internal_error("Task", &arg(0));
+            };
+            let task = heap.task(t);
+            Outcome::Value(Value::Bool(task.result.is_some() || task.cancelled))
+        }
     }
 }
 

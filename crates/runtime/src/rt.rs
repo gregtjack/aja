@@ -50,6 +50,7 @@ use corosensei::{
 };
 
 use crate::{
+    alarm::Alarm,
     ast::{Id, Source, Span},
     builtins,
     bytecode::{Capture, FieldKind, Layout, Packing, Proto},
@@ -569,6 +570,9 @@ pub struct Worker {
     call_top: *const Value,
 }
 
+/// Reports how a program ended, and gives the process's exit status.
+type Epilogue = Box<dyn Fn(&Runtime, Result<Value, RuntimeError>) -> i32>;
+
 /// What the workers share: the program's code, globals, and literals,
 /// which don't change once it starts, and under the lock its tasks and
 /// the state of its scopes, tasks, and channels.
@@ -609,6 +613,12 @@ pub struct Runtime {
     /// The source files of the standard library.
     library: Vec<Source>,
     enter: Enter,
+    /// What the thread that started the program does with how it ended:
+    /// report it, and give the process's exit status.
+    epilogue: Option<Epilogue>,
+    /// Wakes the timer thread early, when a task starts to sleep: its
+    /// timer may be due sooner than the one the thread waits for.
+    alarm: Alarm,
 }
 
 // SAFETY: what isn't behind the lock or atomic doesn't change once the
@@ -901,6 +911,11 @@ impl Runtime {
     /// Queue task `id`, just woken by the task worker `seat` runs: in the
     /// worker's next slot if there are others to take the one there.
     fn ready(&self, seat: usize, id: TaskId) {
+        if self.queues.is_pinned(id) {
+            self.queues.push(0, id);
+            self.wake_pinned();
+            return;
+        }
         let queued = if self.seats.len() > 1 {
             self.queues.put_next(seat, id)
         } else {
@@ -919,6 +934,16 @@ impl Runtime {
         if self.idle.load(SeqCst) > 0 {
             let _shared = self.lock();
             self.work.notify_one();
+        }
+    }
+
+    /// Wake worker 0, if it is idle, for the pinned task, just made
+    /// runnable. Waiting workers can't be woken one by one, so every one
+    /// is, and the others find nothing for them and wait again.
+    fn wake_pinned(&self) {
+        if self.idle.load(SeqCst) > 0 {
+            let _shared = self.lock();
+            self.work.notify_all();
         }
     }
 
@@ -941,6 +966,20 @@ impl Runtime {
         let was = state.swap(STOPPED, SeqCst);
         self.changed.notify_all();
         while shared.collecting || shared.over {
+            // Worker 0 is on the process's main thread when it has a
+            // pinned task, and that thread reports how the program ended.
+            if shared.over && seat == 0 && self.queues.has_pinned() {
+                let outcome = shared
+                    .outcome
+                    .take()
+                    .expect("an ended program has its outcome");
+                drop(shared);
+                let epilogue = self
+                    .epilogue
+                    .as_ref()
+                    .expect("a program with a pinned task reports itself");
+                std::process::exit(epilogue(self, outcome));
+            }
             shared = self
                 .changed
                 .wait(shared)
@@ -1142,6 +1181,14 @@ struct Readier(&'static Runtime);
 impl scheduler::Ready for Readier {
     fn ready(&self, worker: usize, id: TaskId, next: bool) {
         let rt = self.0;
+        if rt.queues.is_pinned(id) {
+            rt.queues.push(0, id);
+            // The lock is held, so an idle worker is waiting on `work`.
+            if rt.idle.load(SeqCst) > 0 {
+                rt.work.notify_all();
+            }
+            return;
+        }
         let queued = if next {
             rt.queues.put_next(worker, id)
         } else {
@@ -1579,6 +1626,11 @@ unsafe fn call_intrinsic(
             // Its worker puts it down once it has switched away, and a
             // waker that comes first leaves it to be queued then.
             w.unlock();
+            // A new timer, which may be due before the one the timer
+            // thread waits for.
+            if matches!(f, Intrinsic::Sleep | Intrinsic::SleepNanos) {
+                rt.alarm.ring();
+            }
             None
         }
     }
@@ -1863,13 +1915,49 @@ pub unsafe extern "C" fn aja_rt_main(
     let main_result = meta.main_result;
     let main = meta.main as usize;
     // Window systems such as Cocoa require calls on the process main thread.
-    // Keep programs with C bindings on that thread across task switches.
-    let threads = if meta.foreign.is_empty() {
-        threads()
-    } else {
-        1
-    };
+    // In a program with C bindings, `main` runs only there, on worker 0,
+    // while the tasks it spawns run on every worker.
+    let pin = !meta.foreign.is_empty();
+    let threads = threads();
     let (mut rt, mut heap) = load(meta, code, enter, threads);
+    if pin {
+        // `main` is the first task, so its id is 0, and as it isn't spawned
+        // its id is never given to another.
+        rt.queues.pin(0);
+    }
+    rt.epilogue = Some(Box::new(move |rt, outcome| {
+        let result = outcome.and_then(|value| {
+            // Every worker has stopped for good, so nothing changes objects.
+            let heap = &rt.table;
+            match (main_result, &value) {
+                // `Result::Err` is the second variant.
+                (Some(span), Value::Data(gc)) if heap.data(*gc).0.tag == 1 => {
+                    let (_, fields) = heap.data(*gc);
+                    Err(RuntimeError {
+                        message: format!("main returned an error: {}", heap.repr(&fields[0])),
+                        span: Some(span),
+                        trace: Vec::new(),
+                        notes: Vec::new(),
+                    })
+                }
+                _ => Ok(()),
+            }
+        });
+        // `main` isn't Rust's, so nothing else flushes what was printed.
+        let _ = std::io::stdout().flush();
+        match result {
+            Ok(()) => 0,
+            // As when the VM runs the program: whoever was reading has all
+            // they wanted, and the status is that of a program stopped by
+            // SIGPIPE.
+            Err(error) if error.message == native::OUTPUT_CLOSED => 141,
+            Err(error) => {
+                let diagnostic = error.to_diagnostic_in(&files);
+                eprint!("{}", diagnostic.render_in(&files, diagnostic::use_color()));
+                1
+            }
+        }
+    }));
     // Each collection stops every worker, so with several it is worth
     // letting more pile up first, as Go does.
     if threads > 1 {
@@ -1891,36 +1979,9 @@ pub unsafe extern "C" fn aja_rt_main(
     // process exits.
     let rt: &'static Runtime = Box::leak(Box::new(rt));
 
-    let result = run(rt, heap, main, threads).and_then(|value| {
-        // Every worker has stopped for good, so nothing changes objects.
-        let heap = &rt.table;
-        match (main_result, &value) {
-            // `Result::Err` is the second variant.
-            (Some(span), Value::Data(gc)) if heap.data(*gc).0.tag == 1 => {
-                let (_, fields) = heap.data(*gc);
-                Err(RuntimeError {
-                    message: format!("main returned an error: {}", heap.repr(&fields[0])),
-                    span: Some(span),
-                    trace: Vec::new(),
-                    notes: Vec::new(),
-                })
-            }
-            _ => Ok(()),
-        }
-    });
-    // `main` isn't Rust's, so nothing else flushes what was printed.
-    let _ = std::io::stdout().flush();
-    match result {
-        Ok(()) => 0,
-        // As when the VM runs the program: whoever was reading has all they
-        // wanted, and the status is that of a program stopped by SIGPIPE.
-        Err(error) if error.message == native::OUTPUT_CLOSED => 141,
-        Err(error) => {
-            let diagnostic = error.to_diagnostic_in(&files);
-            eprint!("{}", diagnostic.render_in(&files, diagnostic::use_color()));
-            1
-        }
-    }
+    let outcome = run(rt, heap, main, threads);
+    let epilogue = rt.epilogue.as_ref().expect("set above");
+    epilogue(rt, outcome)
 }
 
 /// The least the heap grows to between collections, with several workers.
@@ -1962,7 +2023,14 @@ unsafe fn run(
             .scheduler
             .spawn(stack, None, None, Arc::from(Vec::new()));
     }
-    for seat in 0..threads {
+    std::thread::Builder::new()
+        .name("aja timers".to_string())
+        .spawn(move || keep_time(rt))
+        .unwrap_or_else(|e| panic!("could not start the timer thread: {e}"));
+    // Worker 0 starts last: when it runs on this thread, it runs until the
+    // program ends.
+    let on_this_thread = threads == 1 || rt.queues.has_pinned();
+    for seat in (0..threads).rev() {
         let mut view = heap.share();
         view.set_blocking(Arc::new(Blocker { runtime: rt, seat }));
         let start = move || {
@@ -1985,7 +2053,7 @@ unsafe fn run(
             // freed, since the tasks it ran may refer to it.
             unsafe { work(worker) }
         };
-        if threads == 1 {
+        if seat == 0 && on_this_thread {
             start();
         } else {
             std::thread::Builder::new()
@@ -2004,6 +2072,37 @@ unsafe fn run(
             .finished
             .wait(shared)
             .unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// What the timer thread does: wake the sleeping tasks whose time has come,
+/// then wait precisely until the next is due, or until a task starts to
+/// sleep, which may be sooner.
+///
+/// Busy workers wake sleepers too, at the end of each turn, but idle ones
+/// wait on a condition variable, whose timeout is only as fine as the
+/// system's timer: about 15 ms on Windows. So without this thread a short
+/// sleep in an otherwise idle program would wake that late.
+fn keep_time(rt: &'static Runtime) {
+    loop {
+        let next = {
+            let mut shared = rt.lock();
+            while shared.collecting && !shared.over {
+                shared = rt
+                    .changed
+                    .wait(shared)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
+            if shared.over {
+                return;
+            }
+            // The tasks it wakes go to worker 0's queue, which the others
+            // take from, but not to its next slot.
+            shared.scheduler.set_worker(0, false);
+            shared.scheduler.wake_due();
+            shared.scheduler.next_timer()
+        };
+        rt.alarm.wait(next);
     }
 }
 
@@ -2060,7 +2159,7 @@ unsafe fn idle(worker: *mut Worker) -> bool {
     // time, so a worker could become busy just after its count is read,
     // and another just after taking a task, idle by the time its count is;
     // reading them all again shows the first.
-    if rt.queues.any() {
+    if rt.queues.any_for(w.seat) {
         w.unlock();
         return true;
     }
@@ -2094,7 +2193,11 @@ unsafe fn idle(worker: *mut Worker) -> bool {
         w.end_program(outcome);
         return false;
     }
-    if net && !shared.scheduler.is_polling() {
+    // Worker 0 doesn't wait on the network while others could, when it
+    // has a pinned task: that task may be woken by others meanwhile, and
+    // the program may end, and only a wait on `work` hears of either.
+    let may_poll = !rt.queues.has_pinned() || rt.seats.len() == 1 || w.seat != 0;
+    if net && may_poll && !shared.scheduler.is_polling() {
         let poll = shared.scheduler.start_poll(until);
         w.unlock();
         if let Some(mut poll) = poll {
@@ -2104,10 +2207,15 @@ unsafe fn idle(worker: *mut Worker) -> bool {
         }
         return true;
     }
+    // Another worker waits on the network instead: one that is idle, woken
+    // for it, or one that is busy, which looks at the network now and then.
+    if net && !may_poll && !shared.scheduler.is_polling() {
+        rt.work.notify_one();
+    }
     // Counted as idle before looking again, so that a worker queueing a
     // task after this looks sees it, and wakes this one.
     rt.idle.fetch_add(1, SeqCst);
-    if rt.queues.any() {
+    if rt.queues.any_for(w.seat) {
         rt.idle.fetch_sub(1, SeqCst);
         w.unlock();
         return true;
@@ -2354,6 +2462,8 @@ fn load(meta: Meta, code: &[usize], enter: Enter, threads: usize) -> (Runtime, H
             .map(|id| Source::File(id as u16))
             .collect(),
         enter,
+        epilogue: None,
+        alarm: Alarm::new(),
     };
     (runtime, heap)
 }

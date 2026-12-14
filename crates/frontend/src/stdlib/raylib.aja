@@ -327,9 +327,10 @@ extern "aja_raylib.h" fn ar_mesh_arrays(
 
 // A mesh of triangles from whole arrays of vertex attributes, uploaded in
 // one call: three positions per triangle, and for each position a normal,
-// texture coordinates and a color. Any of those three arrays can be empty:
-// normals and texture coordinates are then zero, and colors white. The mesh
-// is invalid if there are no triangles or the lengths don't match.
+// texture coordinates and a color. Any of those three arrays can be empty,
+// to leave that attribute out and save its memory: a shader that reads it
+// then sees normals of (0, 0, 1), texture coordinates of zero and white.
+// The mesh is invalid if there are no triangles or the lengths don't match.
 pub fn MeshFromArrays(
     positions: Array<Vector3>, normals: Array<Vector3>, texcoords: Array<Vector2>, colors: Array<Color>
 ) -> Mesh {

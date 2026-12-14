@@ -8,28 +8,28 @@ import sky;
 // `counter` is what the top-right FPS panel shows.
 pub struct Settings {
     pub radius: int, pub fps: int, pub fog: bool, pub fly: int, pub wire: bool, pub counter: Counter,
+    pub volume: int,
 }
 
 // The FPS panel: hidden, the number alone, or the number over a graph of
 // recent samples and the count of chunks drawn.
 pub enum Counter { Off, Fps, Graph }
 
-// The next option, wrapping around: Off, FPS, FPS + graph, Off.
-pub fn cycle(c: Counter) -> Counter {
-    match c { Counter::Off => Counter::Fps, Counter::Fps => Counter::Graph, Counter::Graph => Counter::Off }
+impl Counter {
+    // The next option, wrapping around: Off, FPS, FPS + graph, Off.
+    pub fn next(self) -> Counter {
+        match self { Counter::Off => Counter::Fps, Counter::Fps => Counter::Graph, Counter::Graph => Counter::Off }
+    }
+
+    fn label(self) -> str {
+        match self { Counter::Off => "Off", Counter::Fps => "FPS", Counter::Graph => "FPS + graph" }
+    }
 }
 
-fn counter_label(c: Counter) -> str {
-    match c { Counter::Off => "Off", Counter::Fps => "FPS", Counter::Graph => "FPS + graph" }
-}
-
-pub fn defaults() -> Settings {
-    Settings { radius: 14, fps: 240, fog: true, fly: 8, wire: false, counter: Counter::Fps }
-}
-
-fn radii() -> List<int> { [4, 6, 8, 10, 12, 14, 16, 20] }
+fn radii() -> List<int> { [4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 48, 64] }
 fn rates() -> List<int> { [30, 60, 120, 144, 240, 360, 500] }
 fn speeds() -> List<int> { [4, 8, 12, 16, 24, 32] }
+fn volumes() -> List<int> { [0, 25, 50, 75, 100] }
 
 // The option `by` places after value, stopping at either end.
 fn step(options: List<int>, value: int, by: int) -> int {
@@ -108,21 +108,30 @@ fn time_row(cx: i32, y: i32, hours: float, mouse: Vector2) -> float {
 // `hours` is the time of day, which the page can also change.
 pub struct Page { pub settings: Settings, pub hours: float, pub back: bool }
 
-pub fn settings_page(s: Settings, hours: float) -> Page {
-    let cx = raylib::GetScreenWidth() / 2;
-    let top = raylib::GetScreenHeight() / 2 - 240;
-    panel(cx, top, 400, 480, "Settings");
-    let mouse = raylib::GetMousePosition();
-    let time = time_row(cx, top + 76, hours, mouse);
-    let radius = row(cx, top + 120, "Render distance", "{s.radius} chunks", radii(), s.radius, mouse);
-    let fps = row(cx, top + 164, "Max FPS", "{s.fps} FPS", rates(), s.fps, mouse);
-    let fog = toggle(cx, top + 208, "Fog", s.fog, mouse);
-    let fly = row(cx, top + 252, "Flight speed", "{s.fly} blocks/s", speeds(), s.fly, mouse);
-    let wire = toggle(cx, top + 296, "Wireframe", s.wire, mouse);
-    DrawText("FPS counter", cx - 176, top + 348, 20, raylib::WHITE);
-    let counter = if pressed(cx - 4, top + 340, 180, 36, counter_label(s.counter), 20, mouse) { cycle(s.counter) }
-        else { s.counter };
-    let back = button(cx, top + 392, "Back", mouse);
-    hint(cx, top + 450, "Esc to go back");
-    Page { settings: Settings { radius, fps, fog, fly, wire, counter }, hours: time, back }
+impl Settings {
+    pub fn new() -> Settings {
+        Settings { radius: 14, fps: 240, fog: false, fly: 8, wire: false, counter: Counter::Fps, volume: 75 }
+    }
+
+    // Draw the settings page for these settings and the time of day `hours`.
+    pub fn page(self, hours: float) -> Page {
+        let cx = raylib::GetScreenWidth() / 2;
+        let top = raylib::GetScreenHeight() / 2 - 262;
+        panel(cx, top, 400, 524, "Settings");
+        let mouse = raylib::GetMousePosition();
+        let time = time_row(cx, top + 76, hours, mouse);
+        let volume = row(cx, top + 120, "Sound volume", if self.volume == 0 { "Off" } else { "{self.volume}%" },
+            volumes(), self.volume, mouse);
+        let radius = row(cx, top + 164, "Render distance", "{self.radius} chunks", radii(), self.radius, mouse);
+        let fps = row(cx, top + 208, "Max FPS", "{self.fps} FPS", rates(), self.fps, mouse);
+        let fog = toggle(cx, top + 252, "Fog", self.fog, mouse);
+        let fly = row(cx, top + 296, "Flight speed", "{self.fly} blocks/s", speeds(), self.fly, mouse);
+        let wire = toggle(cx, top + 340, "Wireframe", self.wire, mouse);
+        DrawText("FPS counter", cx - 176, top + 392, 20, raylib::WHITE);
+        let counter = if pressed(cx - 4, top + 384, 180, 36, self.counter.label(), 20, mouse) { self.counter.next() }
+            else { self.counter };
+        let back = button(cx, top + 436, "Back", mouse);
+        hint(cx, top + 494, "Esc to go back");
+        Page { settings: Settings { radius, fps, fog, fly, wire, counter, volume }, hours: time, back }
+    }
 }

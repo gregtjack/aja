@@ -30,11 +30,15 @@ a block against the face you're pointing at. The bottom layer is permanent.
 Edits survive unloading and revisiting a chunk, and last until you quit.
 
 The top-right counter, set under **FPS counter**, measures completed frames over roughly 0.2 seconds.
-The graph shows the last 50 samples (about 10 seconds), newest on the right.
-The top line marks the target frame rate; bars below half of it turn amber.
+An average hides the slow frames that make motion stutter, so the line under it gives the slowest
+frame and the 99th percentile of the last 512 frames (about two seconds), in milliseconds.
+The graph shows the slowest frame of each of the last 50 samples (about 10 seconds), newest on the
+right. The lower guide is the target frame time and the upper one twice it; bars more than 1.5 times
+the target turn amber.
 Under the graph, `drawn / loaded` counts the chunks drawn this frame after culling.
 The game uses a single deadline at the Max FPS setting just before `EndDrawing`, with VSync
-off. Rendering and chunk uploads use the frame budget before the timer waits.
+off. Rendering and chunk uploads use the frame budget before the loop sleeps until the deadline
+with an ordinary Aja sleep, during which its thread can build chunks too.
 
 ## Settings
 
@@ -44,6 +48,7 @@ until you quit; Esc or **Back** returns to the pause menu.
 | Setting | Options | Default |
 | --- | --- | --- |
 | Time | Step the clock by whole hours | 08:00 |
+| Sound volume | Off, 25%, 50%, 75%, 100% | 75% |
 | Render distance | 4–20 chunks around yours | 14 |
 | Max FPS | 30, 60, 120, 144, 240, 360, 500 | 240 |
 | Fog | On / Off | On |
@@ -72,6 +77,18 @@ terrain's fog uses the same color function, so distant chunks fade into the
 sky directly behind them. Both shaders get their colors from
 uniforms each frame.
 
+## Sound
+
+`sounds.aja` synthesizes every effect at startup, so the game needs no
+audio files. Digging plays a noise burst that sounds soft for soil, sand and
+foliage, woody for wood and sharp for rock; placing plays a thud pitched by
+material. Footsteps follow the block underfoot about every 1.7 blocks walked
+(none while flying), and falls end in a thud that grows with their speed.
+Birds call by day and crickets chirp at night, at random times and from
+random directions; sunrise, sunset and the pause menu are quiet. Each effect
+plays at a slightly random pitch so repeats don't sound identical. Without an
+audio device the game runs silently.
+
 ## Terrain streaming
 
 Walk or fly in any horizontal direction. `world.aja` generates 8 × 16 × 8
@@ -88,20 +105,27 @@ of each chunk, so the loaded area grows as a circle that matches the fog line
 rather than as a square. The queue is re-sorted whenever the player enters
 another chunk. Only the nearest 25 chunks are required before play starts.
 
-A scoped Aja task generates terrain and prepares triangles, including ambient
-occlusion. Programs using C bindings run on one OS thread, so the frame timer
-yields to the generator during the wait for the next frame. The render task
-polls `try_recv()` and uploads at most one finished mesh per frame. Edits
+Each chunk is built by a task of its own, which generates terrain and
+prepares triangles, including ambient occlusion. The builds run on the
+other cores and call only Raylib's pure color math, while `main`, which
+makes every window and GPU call, stays on the process's main thread. The render task keeps up to four builds in flight,
+polls them with `poll()`, and uploads every finished mesh each frame. A
+chunk edited while it is being built waits for that build, whose result is
+discarded, so two builds of one chunk never race. Edits
 take priority over new terrain, and stale results are discarded. Distant
 meshes fade into the sky and their GPU resources are released on eviction.
 
-Each frame `stream::draw` skips chunks that the fog hides completely and
-chunks whose bounding box lies wholly outside the view. `frustum.aja` builds
+Each frame `Scene::draw` skips chunks that the fog hides completely and
+chunks whose bounding box lies wholly outside the view. A box spans
+only the heights its faces cover, not the full column. `frustum.aja` builds
 the four side planes and the near plane through the eye, so the boxes are
 tested in the same player-relative coordinates the models are drawn in.
 
 `mesh.aja` uploads only exposed faces and bakes ambient occlusion into vertex
-colors. Edits refresh affected chunks, including diagonal neighbors.
+colors. Vertices carry a position and a color only, 16 bytes each: the fog
+shader needs no normals or texture coordinates, so none are stored or
+uploaded.
+Edits refresh affected chunks, including diagonal neighbors.
 `player.aja` handles movement, collisions and grid ray traversal. `main.aja`
 connects those pieces to Raylib and draws the HUD.
 
@@ -111,4 +135,5 @@ Run terrain and edit persistence tests without a graphical session:
 target/release/aja test cube-game/world_test.aja
 target/release/aja test cube-game/frustum_test.aja
 target/release/aja test cube-game/sky_test.aja
+target/release/aja test cube-game/frametime.aja
 ```

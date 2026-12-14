@@ -120,6 +120,9 @@ pub enum Intrinsic {
     // Whether a task returned rather than being cancelled, once it has
     // finished: `Task::try_join` is written on it.
     Returned,
+    // Whether a task has finished, by returning or being cancelled, without
+    // waiting: `Task::poll` is written on it.
+    Finished,
     // `sleep(ms)`.
     Sleep,
     // `std::native::sleep_nanos(nanos)`, for `std::time`.
@@ -129,13 +132,14 @@ pub enum Intrinsic {
 }
 
 impl Intrinsic {
-    const ALL: [(Intrinsic, &'static str); 12] = [
+    const ALL: [(Intrinsic, &'static str); 13] = [
         (Intrinsic::OpenScope, "std::task::open_scope"),
         (Intrinsic::CloseScope, "std::task::close_scope"),
         (Intrinsic::Spawn, "std::task::Scope::spawn"),
         (Intrinsic::Join, "std::task::Task::join"),
         (Intrinsic::Cancel, "std::task::Scope::cancel"),
         (Intrinsic::Returned, "std::task::returned"),
+        (Intrinsic::Finished, "std::task::finished"),
         (Intrinsic::ChannelOpen, "std::channel::open"),
         (Intrinsic::Send, "std::channel::put"),
         (Intrinsic::Receive, "std::channel::take"),

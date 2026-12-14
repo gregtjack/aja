@@ -88,6 +88,7 @@ arrays](../language/lists.md#buffers-and-arrays).
 | `pop()` | Removes the last value and gives it, or `None` |
 | `truncate(n)`, `clear()` | Keeps the first `n` values; removes them all |
 | `extend(list)` | Adds a list's values at the end |
+| `append(array)` | Adds an array's values at the end, copied as one block |
 | `freeze()` | Its values as an `Array`, leaving the buffer empty |
 | `to_list()` | A list of its values |
 | `Array::from(list)` | An array of a list's values |
