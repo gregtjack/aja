@@ -14,6 +14,7 @@ enum Scalar {
     Int,
     UInt,
     Float,
+    F32,
     Bool,
     /// In the first kind only: the value is packed as its layout's
     /// [`Packing`] says, and the other kinds are empty.
@@ -64,6 +65,7 @@ impl Shape {
             Scalar::Int => Value::Int(bits as i64),
             Scalar::UInt => Value::UInt(bits),
             Scalar::Float => Value::Float(f64::from_bits(bits)),
+            Scalar::F32 => Value::F32(f32::from_bits(bits as u32)),
             Scalar::Bool => Value::Bool(bits != 0),
             Scalar::Empty | Scalar::Packed => unreachable!("missing inline field"),
         }
@@ -113,6 +115,7 @@ pub fn read_leaf(words: &[u64; 3], offset: u16, leaf: Leaf) -> Value {
         } => Value::Int((raw & ((1 << bits) - 1)) as i64),
         Leaf::UInt => Value::UInt(raw),
         Leaf::Float => Value::Float(f64::from_bits(raw)),
+        Leaf::F32 => Value::F32(f32::from_bits(raw as u32)),
         Leaf::Bool => Value::Bool(raw & 1 != 0),
     }
 }
@@ -123,6 +126,7 @@ fn leaf_bits(value: &Value, leaf: Leaf) -> u64 {
         Value::Int(x) => *x as u64,
         Value::UInt(x) => *x,
         Value::Float(x) => x.to_bits(),
+        Value::F32(x) => u64::from(x.to_bits()),
         Value::Bool(x) => u64::from(*x),
         _ => panic!("internal error: {value:?} in a packed {leaf:?} field"),
     };
@@ -233,6 +237,8 @@ pub enum Value {
     Buffer(Gc),
     /// An `Array` on the heap: a frozen buffer.
     Array(Gc),
+    /// An `f32`. A `float` is a `Float`.
+    F32(f32),
 }
 
 impl Value {
@@ -252,6 +258,7 @@ impl Value {
                 Value::Int(x) => (Scalar::Int, *x as u64),
                 Value::UInt(x) => (Scalar::UInt, *x),
                 Value::Float(x) => (Scalar::Float, x.to_bits()),
+                Value::F32(x) => (Scalar::F32, u64::from(x.to_bits())),
                 Value::Bool(x) => (Scalar::Bool, u64::from(*x)),
                 _ => return None,
             };
@@ -328,6 +335,7 @@ impl fmt::Debug for Value {
             Value::Int(i) => write!(f, "Int({i})"),
             Value::UInt(i) => write!(f, "UInt({i})"),
             Value::Float(n) => write!(f, "Float({n:?})"),
+            Value::F32(n) => write!(f, "F32({n:?})"),
             Value::Bool(b) => write!(f, "Bool({b})"),
             Value::Str(gc) => write!(f, "Str({gc})"),
             Value::Fn(gc) => write!(f, "Fn({gc})"),

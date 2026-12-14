@@ -38,7 +38,7 @@ fn occlusion(grid: List<int>, outside: Cell, d: Cell, corner: int) -> int {
     (if side1 || side2 { 1 } else { 0 }) + (if diagonal { 1 } else { 0 })
 }
 
-fn shaded(base: Color, shade: float) -> Color {
+fn shaded(base: Color, shade: f32) -> Color {
     if shade == 0.0 { base } else { raylib::ColorBrightness(base, -0.15 * shade) }
 }
 
@@ -50,7 +50,7 @@ fn corner_at(p: Cell, corner: int) -> Vector3 {
     let x = p.x + (corner & 1);
     let y = p.y + ((corner >> 1) & 1);
     let z = p.z + (corner >> 2);
-    vec3(x.to_float(), y.to_float(), z.to_float())
+    vec3(x.to_f32(), y.to_f32(), z.to_f32())
 }
 
 pub fn triangles(grid: List<int>, colors: List<Color>) -> Geometry {
@@ -85,21 +85,21 @@ pub fn triangles(grid: List<int>, colors: List<Color>) -> Geometry {
                             }
                         }
                     }
-                    let color = raylib::ColorBrightness(colors[kind], light);
+                    let color = raylib::ColorBrightness(colors[kind], light.to_f32());
                     let corners = face.corners;
                     let ao0 = occlusion(grid, outside, d, corners[0]);
                     let ao1 = occlusion(grid, outside, d, corners[1]);
                     let ao2 = occlusion(grid, outside, d, corners[2]);
                     let ao3 = occlusion(grid, outside, d, corners[3]);
-                    let n = vec3(d.x.to_float(), d.y.to_float(), d.z.to_float());
+                    let n = vec3(d.x.to_f32(), d.y.to_f32(), d.z.to_f32());
                     let a = corner_at(p, corners[0]);
                     let b = corner_at(p, corners[1]);
                     let c = corner_at(p, corners[2]);
                     let e = corner_at(p, corners[3]);
-                    let ca = shaded(color, ao0.to_float());
-                    let cb = shaded(color, ao1.to_float());
-                    let cc = shaded(color, ao2.to_float());
-                    let ce = shaded(color, ao3.to_float());
+                    let ca = shaded(color, ao0.to_f32());
+                    let cb = shaded(color, ao1.to_f32());
+                    let cc = shaded(color, ao2.to_f32());
+                    let ce = shaded(color, ao3.to_f32());
                     // A planar gradient gives the same result on either diagonal.
                     // Otherwise use the mean at the center so neither diagonal
                     // stretches one corner's shade across the entire face.
@@ -107,7 +107,7 @@ pub fn triangles(grid: List<int>, colors: List<Color>) -> Geometry {
                         add(a, n, ca); add(b, n, cb); add(c, n, cc);
                         add(a, n, ca); add(c, n, cc); add(e, n, ce);
                     } else {
-                        let mean = (ao0 + ao1 + ao2 + ao3).to_float() * 0.25;
+                        let mean = (ao0 + ao1 + ao2 + ao3).to_f32() * 0.25;
                         let mid = vec3((a.x + c.x) * 0.5, (a.y + c.y) * 0.5, (a.z + c.z) * 0.5);
                         let cm = shaded(color, mean);
                         add(a, n, ca); add(b, n, cb); add(mid, n, cm);

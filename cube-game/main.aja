@@ -41,7 +41,7 @@ fn quad(a: Vector2, b: Vector2, c: Vector2, d: Vector2, color: Color) {
     raylib::DrawTriangle(a, c, d, color);
 }
 
-fn icon(x: float, y: float, color: Color) {
+fn icon(x: f32, y: f32, color: Color) {
     let l = vec2(x - 13.0, y - 7.0);
     let r = vec2(x + 13.0, y - 7.0);
     let mid = vec2(x, y);
@@ -64,7 +64,7 @@ fn hud(colors: List<Color>, selected: int, flying: bool) {
         let x = cx + (i.to_i32() - 4) * 54;
         if i == selected { DrawRectangle(x - 26, y - 26, 52, 52, rgb(255, 242, 182)); }
         DrawRectangle(x - 23, y - 23, 46, 46, ink);
-        icon(x.to_float(), y.to_float(), colors[i]);
+        icon(x.to_f32(), y.to_f32(), colors[i]);
     }
     DrawRectangle(16, 16, 304, if flying { 94 } else { 68 }, ink);
     DrawText(if flying { "FLY   /   Space up   Shift down" } else { "WALK   /   Space to jump" }, 29, 28, 20, raylib::WHITE);
@@ -75,7 +75,7 @@ fn hud(colors: List<Color>, selected: int, flying: bool) {
     }
 }
 
-fn clouds(eye: raylib::Vector3) {
+fn clouds(eye: player::Point) {
     let cx = (eye.x / 24.0).floor().to_int();
     let cz = (eye.z / 24.0).floor().to_int();
     for row in (cz - 2)..(cz + 3) {
@@ -83,8 +83,9 @@ fn clouds(eye: raylib::Vector3) {
             let x = (col * 24 + ((row * 13) & 15)).to_float() - eye.x;
             let z = (row * 24 + ((col * 7) & 15)).to_float() - eye.z;
             let y = 25.0 + ((row + col) & 3).to_float() * 2.0 - eye.y;
-            raylib::DrawCube(vec3(x, y, z), 10.0, 1.6, 4.0, rgb(236, 246, 255));
-            raylib::DrawCube(vec3(x + 1.0, y + 1.0, z), 5.0, 2.0, 3.8, raylib::WHITE);
+            let at = player::near(player::point(x, y, z));
+            raylib::DrawCube(at, 10.0, 1.6, 4.0, rgb(236, 246, 255));
+            raylib::DrawCube(vec3(at.x + 1.0, at.y + 1.0, at.z), 5.0, 2.0, 3.8, raylib::WHITE);
         }
     }
 }
@@ -94,7 +95,7 @@ enum Choice { Stay, Resume, Quit }
 
 // A menu button centered on cx; true when it is clicked this frame.
 fn button(cx: i32, y: i32, text: str, mouse: Vector2) -> bool {
-    let r = raylib::rect((cx - 110).to_float(), y.to_float(), 220.0, 48.0);
+    let r = raylib::rect((cx - 110).to_f32(), y.to_f32(), 220.0, 48.0);
     let over = raylib::CheckCollisionPointRec(mouse, r);
     raylib::DrawRectangleRounded(r, 0.3, 8, if over { rgb(255, 242, 182) } else { rgba(255, 255, 255, 235) });
     DrawText(text, cx - raylib::MeasureText(text, 24) / 2, y + 12, 24, rgb(26, 34, 54));
@@ -107,7 +108,7 @@ fn pause_menu() -> Choice {
     DrawRectangle(0, 0, w, h, rgba(16, 22, 38, 150));
     let cx = w / 2;
     let top = h / 2 - 120;
-    raylib::DrawRectangleRounded(raylib::rect((cx - 160).to_float(), top.to_float(), 320.0, 240.0),
+    raylib::DrawRectangleRounded(raylib::rect((cx - 160).to_f32(), top.to_f32(), 320.0, 240.0),
         0.12, 8, rgba(26, 34, 54, 235));
     DrawText("Paused", cx - raylib::MeasureText("Paused", 36) / 2, top + 24, 36, raylib::WHITE);
     let mouse = raylib::GetMousePosition();
@@ -171,14 +172,14 @@ fn play(scope: task::Scope) {
             start = now;
             frames = 0;
         }
-        let dt = raylib::GetFrameTime().min(0.033);
+        let dt = raylib::GetFrameTime().to_float().min(0.033);
         // Capturing the cursor can report a full half-window mouse delta.
         if ready && !paused { p = player::move_player(scene.grid, p, dt); }
         ready = true;
         let d = player::direction(p);
         let eye = p.eye;
         scene = stream::advance(scene, eye);
-        let camera = raylib::camera3d(vec3(0.0, 0.0, 0.0), d, 68.0);
+        let camera = raylib::camera3d(vec3(0.0, 0.0, 0.0), player::near(d), 68.0);
         let count = colors.len() - 1;
         let wheel = if paused { 0.0 } else { raylib::GetMouseWheelMove() };
         if wheel > 0.0 { selected = (selected + count - 2) % count + 1; }
@@ -210,8 +211,8 @@ fn play(scope: task::Scope) {
         match hit {
             Some(h) => {
                 let t = h.target;
-                let center = vec3(t.x.to_float() + 0.5 - eye.x, t.y.to_float() + 0.5 - eye.y,
-                    t.z.to_float() + 0.5 - eye.z);
+                let center = player::near(player::point(t.x.to_float() + 0.5 - eye.x,
+                    t.y.to_float() + 0.5 - eye.y, t.z.to_float() + 0.5 - eye.z));
                 raylib::DrawCubeWires(center, 1.006, 1.006, 1.006, rgb(42, 39, 58));
             }
             None => {},

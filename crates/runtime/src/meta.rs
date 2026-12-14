@@ -123,6 +123,7 @@ impl Meta {
                     FieldMeta::Leaf(Leaf::UInt) => w.u32(1),
                     FieldMeta::Leaf(Leaf::Float) => w.u32(2),
                     FieldMeta::Leaf(Leaf::Bool) => w.u32(3),
+                    FieldMeta::Leaf(Leaf::F32) => w.u32(5),
                     FieldMeta::Struct(n) => {
                         w.u32(4);
                         w.u32(n);
@@ -202,6 +203,7 @@ impl Meta {
                         1 => FieldMeta::Leaf(Leaf::UInt),
                         2 => FieldMeta::Leaf(Leaf::Float),
                         3 => FieldMeta::Leaf(Leaf::Bool),
+                        5 => FieldMeta::Leaf(Leaf::F32),
                         _ => FieldMeta::Struct(r.u32()),
                     })
                 }),
@@ -368,6 +370,7 @@ mod tests {
                             signed: true,
                         }),
                         FieldMeta::Leaf(Leaf::Float),
+                        FieldMeta::Leaf(Leaf::F32),
                     ]),
                 },
                 LayoutMeta {

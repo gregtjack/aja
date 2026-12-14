@@ -953,6 +953,9 @@ impl int {
     // It as a float, as near as a float can be.
     pub native fn to_float(self) -> float;
 
+    // It as an f32, as near as an f32 can be.
+    pub native fn to_f32(self) -> f32;
+
     pub fn abs(self) -> int {
         if self < 0 {
             -self
@@ -1003,6 +1006,10 @@ impl float {
 
     pub native fn is_nan(self) -> bool;
 
+    // It as an f32: the nearest one, or an infinity if it is beyond the
+    // largest.
+    pub native fn to_f32(self) -> f32;
+
     pub fn abs(self) -> float {
         if self < 0.0 {
             -self
@@ -1026,6 +1033,72 @@ impl float {
             self
         }
     }
+}
+
+// Single precision: what C calls `float`, and what graphics libraries
+// mostly use. Arithmetic on f32s rounds each result to an f32, as C does.
+// A float literal is an f32 where one is expected: `let x: f32 = 0.5;`.
+impl f32 {
+    // It as a float, which has every f32.
+    pub native fn to_float(self) -> float;
+
+    // It without its fractional part, rounded towards zero. Stops the
+    // program if it is NaN or too large for an int.
+    pub fn to_int(self) -> int {
+        self.to_float().to_int()
+    }
+
+    pub fn floor(self) -> f32 {
+        self.to_float().floor().to_f32()
+    }
+
+    pub fn ceil(self) -> f32 {
+        self.to_float().ceil().to_f32()
+    }
+
+    // The nearest whole number, with halves rounded away from zero.
+    pub fn round(self) -> f32 {
+        self.to_float().round().to_f32()
+    }
+
+    // The square root, as near as an f32 can be.
+    pub fn sqrt(self) -> f32 {
+        self.to_float().sqrt().to_f32()
+    }
+
+    pub fn is_nan(self) -> bool {
+        self != self
+    }
+
+    pub fn abs(self) -> f32 {
+        if self < 0.0 {
+            -self
+        } else {
+            self
+        }
+    }
+
+    pub fn min(self, other: f32) -> f32 {
+        if other < self {
+            other
+        } else {
+            self
+        }
+    }
+
+    pub fn max(self, other: f32) -> f32 {
+        if other > self {
+            other
+        } else {
+            self
+        }
+    }
+}
+
+impl Show for f32 {
+    // It as `println` shows it: the fewest digits that give the same f32
+    // back, so `0.1` rather than the float it is nearest, `0.10000000149011612`.
+    native fn to_str(self) -> str;
 }
 
 impl Show for str {

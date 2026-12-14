@@ -8,8 +8,8 @@ fn main() {
 
     let night = raylib::rgb(24, 27, 45);
     let sun = raylib::GOLD;
-    var x = 32.0;
-    var speed = 180.0;
+    var x: f32 = 32.0;
+    var speed: f32 = 180.0;
     var paused = false;
     while !raylib::WindowShouldClose() {
         if raylib::IsKeyPressed(raylib::KEY_SPACE) { paused = !paused; }

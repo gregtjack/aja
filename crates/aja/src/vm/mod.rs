@@ -33,7 +33,7 @@ pub use profile::Profile;
 mod tests;
 
 use aja_runtime::rt;
-use bytecode::{Capture, Layout, Literals, Op, Proto, UOp};
+use bytecode::{Capture, FOp, Layout, Literals, Op, Proto, UOp};
 pub use compile::{Compiled, Compiler, ReplInput, Test};
 use heap::{Closure, Gc, Heap, MAX_STR_LEN};
 pub use scheduler::Schedule;
@@ -698,6 +698,7 @@ impl Vm {
                 Op::LoadInt { dst, value } => reg!(dst) = Value::Int(value),
                 Op::LoadUInt { dst, value } => reg!(dst) = Value::UInt(value),
                 Op::LoadFloat { dst, value } => reg!(dst) = Value::Float(value),
+                Op::LoadF32 { dst, value } => reg!(dst) = Value::F32(value),
                 Op::LoadStr { dst, index } => reg!(dst) = self.literals[index as usize].clone(),
                 Op::Move { dst, src } => reg!(dst) = reg!(src).clone(),
 
@@ -904,6 +905,20 @@ impl Vm {
                 Op::DivF { dst, a, b } => float_op!(dst, a, b, /),
                 Op::RemF { dst, a, b } => float_op!(dst, a, b, %),
                 Op::NegF { dst, src } => reg!(dst) = Value::Float(-get!(Float, src)),
+                Op::F32 { op, dst, a, b } => {
+                    let (x, y) = (get!(F32, a), get!(F32, b));
+                    reg!(dst) = match op {
+                        FOp::Add => Value::F32(x + y),
+                        FOp::Sub => Value::F32(x - y),
+                        FOp::Mul => Value::F32(x * y),
+                        FOp::Div => Value::F32(x / y),
+                        FOp::Rem => Value::F32(x % y),
+                        FOp::Lt => Value::Bool(x < y),
+                        FOp::Le => Value::Bool(x <= y),
+                        FOp::Eq => Value::Bool(x == y),
+                    };
+                }
+                Op::NegF32 { dst, src } => reg!(dst) = Value::F32(-get!(F32, src)),
                 Op::AddS { dst, a, b } => {
                     let (a, b) = (self.heap.str(get!(Str, a)), self.heap.str(get!(Str, b)));
                     if a.len() + b.len() > MAX_STR_LEN {

@@ -167,6 +167,7 @@ parameters. Its return value is not printed; use `println` for output.
 | `int`   | `42`, `-7`, `1_000`     | 64-bit signed integer                |
 | `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32` | `255`, `-128` | Sized integers. A literal is the integer type it is used as (`let b: u8 = 200;`), and an `int` otherwise. Convert with `n.to_u8()` (stops the program if it doesn't fit), `n.try_to_u8()` (an `Option`), or `n.wrap_to_u8()` (the low bits); `wrapping_add`, `wrapping_sub`, and `wrapping_mul` wrap around instead of overflowing |
 | `float` | `3.14`, `-0.5`          | 64-bit float                         |
+| `f32`   | `let x: f32 = 0.5;`     | 32-bit float, C's `float`. A float literal is whichever float type it is used as, and a `float` otherwise. Convert with `x.to_f32()` and `y.to_float()`; arithmetic rounds each result to an `f32` |
 | `bool`  | `true`, `false`         |                                      |
 | `str`   | `"hi\n"`, `"x is {x}"` | UTF-8; see [Strings](#strings). Escapes: `\n`, `\t`, `\r`, `\\`, `\"`, `\{`, `\}` |
 | `void`  | `void`                  | No value: what statements and functions without `-> T` give; `Ok(void)` for a `Result<void, E>` |
@@ -239,7 +240,9 @@ character at a time, loop over `chars()`.
 Numbers and bools have methods too: `n.to_str()`, `n.to_char()`, `n.to_float()`, `n.abs()`,
 `n.min(m)`, `n.max(m)`, `n.clamp(lo, hi)`, and `n.pow(e)` for `int`; `x.to_str()`,
 `x.to_int()` (rounding towards zero), `floor`, `ceil`, `round`, `sqrt`,
-`abs`, `min`, `max`, and `is_nan` for `float`; and `b.to_str()` for `bool`.
+`abs`, `min`, `max`, `is_nan`, and `to_f32` for `float`, and the same for `f32`
+with `to_float` in place of `to_f32`; and `b.to_str()` for `bool`. Every
+integer type has `to_float()` and `to_f32()`.
 `3.min(4)` is a method call; `3.5` is a float.
 
 ### Structs, enums, and `match`
@@ -296,7 +299,7 @@ fn area(s: Shape) -> int {
 The checker for these lives in `crates/frontend/src/check/data.rs`. Both the VM
 and compiled programs store a struct inline, in one 32-byte value, when its
 fields fit in 192 bits. A field takes the bits its type needs: 64 for an
-`int`, `u64` or `float`, 8 for a `u8`, 1 for a `bool`, and its own bits for
+`int`, `u64` or `float`, 32 for an `f32` or `u32`, 8 for a `u8`, 1 for a `bool`, and its own bits for
 a struct that is stored inline. A `Point { x, y, z }` of floats, a
 `Color { r, g, b, a }` of `u8`s, and a struct holding two colors and a float
 all fit, including in a list, without a separate heap object. Code that
@@ -719,8 +722,10 @@ fn main() {
 `aja check` checks Aja types without needing the library. `aja run` and
 `aja build` compile a small C bridge against the actual headers with `cc -O2`.
 The C compiler handles calling conventions and conversions such as passing
-an Aja `float` (double precision) to a C `float` parameter. Match the
-header's types and ranges: C can silently narrow numbers.
+an Aja `float` (double precision) to a C `float` parameter. Declare a C
+`float` as `f32` and a C `double` as `float` to keep exactly the C value,
+in structs too. Match the header's types and ranges: C can silently narrow
+numbers.
 
 When the compiler knows the target, Cranelift calls a typed bridge directly,
 passing numbers and struct fields as native arguments. Calls through unknown
@@ -1470,8 +1475,13 @@ fn main() {
 
 Functions and constants keep their Raylib names, so you can also write
 `import std::raylib::{DrawText, GOLD};`. Coordinates for `DrawCircle` and
-other integer APIs are `i32`. Use `vec2(x, y)` and `rect(x, y, width, height)`
-for floating-point `Vector2` and `Rectangle` arguments. `GetMousePosition()`
+other integer APIs are `i32`. Like Raylib's C API, the floating-point
+arguments, results and struct fields are `f32`, except `GetTime` and
+`WaitTime`, which are `double`s in C and `float`s here. Float literals become
+`f32`s where one is expected; convert a `float` with `x.to_f32()`. Use
+`vec2(x, y)` and `rect(x, y, width, height)` for `Vector2` and `Rectangle`
+arguments. In `f32`, `Vector2`, `Vector3`, `Vector4`, `Rectangle`, `Ray`,
+`BoundingBox` and `Camera2D` are small enough to be stored inline. `GetMousePosition()`
 returns a `Vector2` directly. `rgb` and `rgba`
 make a `Color` from `u8` channels.
 
@@ -1552,7 +1562,7 @@ let frames = raylib::GetAnimationFrameCount(clips, 0);
 
 // In the drawing loop, between BeginMode3D and EndMode3D:
 let t = raylib::GetTime();
-let frame = ((t - t.floor()) * frames.to_float()).to_int().to_i32();
+let frame = ((t - t.floor()) * frames.to_float()).to_int().to_i32();   // GetTime is a double
 assert(raylib::UpdateModelAnimation(model, clips, 0, frame));
 raylib::DrawModel(model, raylib::vec3(0.0, 0.0, 0.0), 1.0, raylib::WHITE);
 ```

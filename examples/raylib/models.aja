@@ -4,7 +4,7 @@ import std::raylib::{vec2, vec3, Vertex, Model};
 
 import std::math::{sin, cos, TAU};
 
-fn vertex(x: float, z: float, color: raylib::Color) -> Vertex {
+fn vertex(x: f32, z: f32, color: raylib::Color) -> Vertex {
     Vertex {
         position: vec3(x, 0.0, z), normal: vec3(0.0, 1.0, 0.0),
         uv: vec2(0.5 + x / 6.0, 0.5 + z / 6.0), color,
@@ -20,8 +20,8 @@ fn disk() -> Model {
         let a = i.to_float() * TAU / 48.0;
         let b = (i + 1).to_float() * TAU / 48.0;
         vertices = vertices.push(center)
-            .push(vertex(3.0 * sin(a), 3.0 * cos(a), rim))
-            .push(vertex(3.0 * sin(b), 3.0 * cos(b), rim));
+            .push(vertex((3.0 * sin(a)).to_f32(), (3.0 * cos(a)).to_f32(), rim))
+            .push(vertex((3.0 * sin(b)).to_f32(), (3.0 * cos(b)).to_f32(), rim));
     }
     // The model takes ownership of the mesh, including its GPU buffers.
     raylib::LoadModelFromMesh(raylib::MeshFromTriangles(vertices))
@@ -48,20 +48,22 @@ fn main() {
     let frames = raylib::GetAnimationFrameCount(clips, 0);
     let origin = vec3(0.0, 0.0, 0.0);
     let camera = raylib::camera3d(vec3(0.0, 5.4, 5.0), vec3(0.0, 0.8, 0.0), 43.0);
-    var time = 0.0;
+    var time: f32 = 0.0;
     var paused = false;
     while !raylib::WindowShouldClose() {
         if raylib::IsKeyPressed(raylib::KEY_SPACE) { paused = !paused; }
         if !paused { time = time + raylib::GetFrameTime(); }
-        let frame = ((time - time.floor()) * frames.to_float()).to_int().to_i32();
+        let frame = ((time - time.floor()) * frames.to_f32()).to_int().to_i32();
         assert(raylib::UpdateModelAnimation(butterfly, clips, 0, frame));
         raylib::SetShaderFloat(shader, pulse, time * 5.0);
         raylib::BeginDrawing();
         raylib::ClearBackground(raylib::rgb(10, 12, 28));
         raylib::BeginMode3D(camera);
         raylib::DrawModel(stage, origin, 1.0, raylib::WHITE);
-        let pos = vec3(0.0, 1.1 + 0.12 * sin(time * TAU), 0.0);
-        raylib::DrawModelEx(butterfly, pos, vec3(0.0, 1.0, 0.0), 15.0 * sin(time),
+        // std::math works in double precision.
+        let t = time.to_float();
+        let pos = vec3(0.0, (1.1 + 0.12 * sin(t * TAU)).to_f32(), 0.0);
+        raylib::DrawModelEx(butterfly, pos, vec3(0.0, 1.0, 0.0), (15.0 * sin(t)).to_f32(),
             vec3(1.0, 1.0, 1.0), raylib::WHITE);
         raylib::EndMode3D();
         raylib::DrawText("Flutter", 28, 24, 32, raylib::RAYWHITE);

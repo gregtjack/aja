@@ -1,29 +1,29 @@
 // Raylib 2D and 3D bindings for native programs. Link with -lraylib.
 // The C declarations use the API shared by Raylib 5.5 and 6.2.
 pub struct Color { pub r: u8, pub g: u8, pub b: u8, pub a: u8 }
-pub struct Vector2 { pub x: float, pub y: float }
-pub struct Vector3 { pub x: float, pub y: float, pub z: float }
-pub struct Vector4 { pub x: float, pub y: float, pub z: float, pub w: float }
+pub struct Vector2 { pub x: f32, pub y: f32 }
+pub struct Vector3 { pub x: f32, pub y: f32, pub z: f32 }
+pub struct Vector4 { pub x: f32, pub y: f32, pub z: f32, pub w: f32 }
 pub struct Matrix {
-    pub m0: float, pub m4: float, pub m8: float, pub m12: float,
-    pub m1: float, pub m5: float, pub m9: float, pub m13: float,
-    pub m2: float, pub m6: float, pub m10: float, pub m14: float,
-    pub m3: float, pub m7: float, pub m11: float, pub m15: float,
+    pub m0: f32, pub m4: f32, pub m8: f32, pub m12: f32,
+    pub m1: f32, pub m5: f32, pub m9: f32, pub m13: f32,
+    pub m2: f32, pub m6: f32, pub m10: f32, pub m14: f32,
+    pub m3: f32, pub m7: f32, pub m11: f32, pub m15: f32,
 }
 pub struct BoundingBox { pub min: Vector3, pub max: Vector3 }
 pub struct Ray { pub position: Vector3, pub direction: Vector3 }
 pub struct RayCollision {
     pub hit: bool,
-    pub distance: float,
+    pub distance: f32,
     pub point: Vector3,
     pub normal: Vector3,
 }
-pub struct Rectangle { pub x: float, pub y: float, pub width: float, pub height: float }
+pub struct Rectangle { pub x: f32, pub y: f32, pub width: f32, pub height: f32 }
 pub struct Camera2D {
     pub offset: Vector2,
     pub target: Vector2,
-    pub rotation: float,
-    pub zoom: float,
+    pub rotation: f32,
+    pub zoom: f32,
 }
 
 // fovy is a vertical angle in degrees for perspective, a height in world
@@ -32,7 +32,7 @@ pub struct Camera3D {
     pub position: Vector3,
     pub target: Vector3,
     pub up: Vector3,
-    pub fovy: float,
+    pub fovy: f32,
     pub projection: i32,
 }
 pub const CAMERA_PERSPECTIVE: i32 = 0;
@@ -50,18 +50,18 @@ pub struct RenderTexture2D { pub id: u32, pub texture: Texture2D, pub depth: Tex
 
 pub fn rgb(r: u8, g: u8, b: u8) -> Color { Color { r, g, b, a: 255 } }
 pub fn rgba(r: u8, g: u8, b: u8, a: u8) -> Color { Color { r, g, b, a } }
-pub fn vec2(x: float, y: float) -> Vector2 { Vector2 { x, y } }
-pub fn vec3(x: float, y: float, z: float) -> Vector3 { Vector3 { x, y, z } }
-pub fn vec4(x: float, y: float, z: float, w: float) -> Vector4 { Vector4 { x, y, z, w } }
-pub fn camera3d(position: Vector3, target: Vector3, fovy: float) -> Camera3D {
+pub fn vec2(x: f32, y: f32) -> Vector2 { Vector2 { x, y } }
+pub fn vec3(x: f32, y: f32, z: f32) -> Vector3 { Vector3 { x, y, z } }
+pub fn vec4(x: f32, y: f32, z: f32, w: f32) -> Vector4 { Vector4 { x, y, z, w } }
+pub fn camera3d(position: Vector3, target: Vector3, fovy: f32) -> Camera3D {
     Camera3D { position, target, up: vec3(0.0, 1.0, 0.0), fovy, projection: CAMERA_PERSPECTIVE }
 }
-pub fn rect(x: float, y: float, width: float, height: float) -> Rectangle {
+pub fn rect(x: f32, y: f32, width: f32, height: f32) -> Rectangle {
     Rectangle { x, y, width, height }
 }
 
 // Integer pixel coordinates as a point for drawing and collision tests.
-pub fn mouse_position() -> Vector2 { vec2(GetMouseX().to_float(), GetMouseY().to_float()) }
+pub fn mouse_position() -> Vector2 { vec2(GetMouseX().to_f32(), GetMouseY().to_f32()) }
 
 // Raylib's default palette.
 pub const LIGHTGRAY: Color = Color { r: 200, g: 200, b: 200, a: 255 };
@@ -118,7 +118,7 @@ pub extern "raylib.h" fn SetWindowMonitor(monitor: i32);
 pub extern "raylib.h" fn SetWindowMinSize(width: i32, height: i32);
 pub extern "raylib.h" fn SetWindowMaxSize(width: i32, height: i32);
 pub extern "raylib.h" fn SetWindowSize(width: i32, height: i32);
-pub extern "raylib.h" fn SetWindowOpacity(opacity: float);
+pub extern "raylib.h" fn SetWindowOpacity(opacity: f32);
 pub extern "raylib.h" fn SetWindowFocused();
 pub extern "raylib.h" fn GetScreenWidth() -> i32;
 pub extern "raylib.h" fn GetScreenHeight() -> i32;
@@ -138,7 +138,7 @@ pub extern "raylib.h" fn TakeScreenshot(file_name: str);
 
 // Timing and random numbers
 pub extern "raylib.h" fn SetTargetFPS(fps: i32);
-pub extern "raylib.h" fn GetFrameTime() -> float;
+pub extern "raylib.h" fn GetFrameTime() -> f32;
 pub extern "raylib.h" fn GetTime() -> float;
 pub extern "raylib.h" fn GetFPS() -> i32;
 pub extern "raylib.h" fn WaitTime(seconds: float);
@@ -183,11 +183,11 @@ pub extern "raylib.h" fn EndTextureMode();
 pub extern "raylib.h" fn DrawTexture(texture: Texture2D, x: i32, y: i32, tint: Color);
 pub extern "raylib.h" fn DrawTextureV(texture: Texture2D, position: Vector2, tint: Color);
 pub extern "raylib.h" fn DrawTextureEx(
-    texture: Texture2D, position: Vector2, rotation: float, scale: float, tint: Color
+    texture: Texture2D, position: Vector2, rotation: f32, scale: f32, tint: Color
 );
 pub extern "raylib.h" fn DrawTextureRec(texture: Texture2D, source: Rectangle, position: Vector2, tint: Color);
 pub extern "raylib.h" fn DrawTexturePro(
-    texture: Texture2D, source: Rectangle, dest: Rectangle, origin: Vector2, rotation: float, tint: Color
+    texture: Texture2D, source: Rectangle, dest: Rectangle, origin: Vector2, rotation: f32, tint: Color
 );
 
 pub const TEXTURE_FILTER_POINT: i32 = 0;
@@ -210,12 +210,12 @@ pub extern "raylib.h" fn TextLength(text: str) -> u32;
 pub extern "raylib.h" fn ColorToInt(color: Color) -> i32;
 pub extern "raylib.h" fn ColorIsEqual(col1: Color, col2: Color) -> bool;
 pub extern "raylib.h" fn GetColor(hex_value: u32) -> Color;
-pub extern "raylib.h" fn Fade(color: Color, alpha: float) -> Color;
+pub extern "raylib.h" fn Fade(color: Color, alpha: f32) -> Color;
 pub extern "raylib.h" fn ColorTint(color: Color, tint: Color) -> Color;
-pub extern "raylib.h" fn ColorBrightness(color: Color, factor: float) -> Color;
-pub extern "raylib.h" fn ColorContrast(color: Color, contrast: float) -> Color;
-pub extern "raylib.h" fn ColorAlpha(color: Color, alpha: float) -> Color;
-pub extern "raylib.h" fn ColorLerp(color1: Color, color2: Color, factor: float) -> Color;
+pub extern "raylib.h" fn ColorBrightness(color: Color, factor: f32) -> Color;
+pub extern "raylib.h" fn ColorContrast(color: Color, contrast: f32) -> Color;
+pub extern "raylib.h" fn ColorAlpha(color: Color, alpha: f32) -> Color;
+pub extern "raylib.h" fn ColorLerp(color1: Color, color2: Color, factor: f32) -> Color;
 
 // Pixels, lines and curves
 pub extern "raylib.h" fn DrawPixel(pos_x: i32, pos_y: i32, color: Color);
@@ -224,63 +224,63 @@ pub extern "raylib.h" fn DrawLine(
     start_pos_x: i32, start_pos_y: i32, end_pos_x: i32, end_pos_y: i32, color: Color
 );
 pub extern "raylib.h" fn DrawLineV(start_pos: Vector2, end_pos: Vector2, color: Color);
-pub extern "raylib.h" fn DrawLineEx(start_pos: Vector2, end_pos: Vector2, thick: float, color: Color);
-pub extern "raylib.h" fn DrawLineBezier(start_pos: Vector2, end_pos: Vector2, thick: float, color: Color);
-pub extern "raylib.h" fn DrawSplineSegmentLinear(p1: Vector2, p2: Vector2, thick: float, color: Color);
+pub extern "raylib.h" fn DrawLineEx(start_pos: Vector2, end_pos: Vector2, thick: f32, color: Color);
+pub extern "raylib.h" fn DrawLineBezier(start_pos: Vector2, end_pos: Vector2, thick: f32, color: Color);
+pub extern "raylib.h" fn DrawSplineSegmentLinear(p1: Vector2, p2: Vector2, thick: f32, color: Color);
 pub extern "raylib.h" fn DrawSplineSegmentBasis(
-    p1: Vector2, p2: Vector2, p3: Vector2, p4: Vector2, thick: float, color: Color
+    p1: Vector2, p2: Vector2, p3: Vector2, p4: Vector2, thick: f32, color: Color
 );
 pub extern "raylib.h" fn DrawSplineSegmentCatmullRom(
-    p1: Vector2, p2: Vector2, p3: Vector2, p4: Vector2, thick: float, color: Color
+    p1: Vector2, p2: Vector2, p3: Vector2, p4: Vector2, thick: f32, color: Color
 );
-pub extern "raylib.h" fn DrawSplineSegmentBezierQuadratic(p1: Vector2, c2: Vector2, p3: Vector2, thick: float, color: Color);
+pub extern "raylib.h" fn DrawSplineSegmentBezierQuadratic(p1: Vector2, c2: Vector2, p3: Vector2, thick: f32, color: Color);
 pub extern "raylib.h" fn DrawSplineSegmentBezierCubic(
-    p1: Vector2, c2: Vector2, c3: Vector2, p4: Vector2, thick: float, color: Color
+    p1: Vector2, c2: Vector2, c3: Vector2, p4: Vector2, thick: f32, color: Color
 );
 
 // Circles, ellipses and rings
-pub extern "raylib.h" fn DrawCircle(center_x: i32, center_y: i32, radius: float, color: Color);
-pub extern "raylib.h" fn DrawCircleV(center: Vector2, radius: float, color: Color);
-pub extern "raylib.h" fn DrawCircleLines(center_x: i32, center_y: i32, radius: float, color: Color);
-pub extern "raylib.h" fn DrawCircleLinesV(center: Vector2, radius: float, color: Color);
+pub extern "raylib.h" fn DrawCircle(center_x: i32, center_y: i32, radius: f32, color: Color);
+pub extern "raylib.h" fn DrawCircleV(center: Vector2, radius: f32, color: Color);
+pub extern "raylib.h" fn DrawCircleLines(center_x: i32, center_y: i32, radius: f32, color: Color);
+pub extern "raylib.h" fn DrawCircleLinesV(center: Vector2, radius: f32, color: Color);
 pub extern "raylib.h" fn DrawCircleSector(
-    center: Vector2, radius: float, start_angle: float, end_angle: float, segments: i32, color: Color
+    center: Vector2, radius: f32, start_angle: f32, end_angle: f32, segments: i32, color: Color
 );
 pub extern "raylib.h" fn DrawCircleSectorLines(
-    center: Vector2, radius: float, start_angle: float, end_angle: float, segments: i32, color: Color
+    center: Vector2, radius: f32, start_angle: f32, end_angle: f32, segments: i32, color: Color
 );
 pub extern "raylib.h" fn DrawEllipse(
-    center_x: i32, center_y: i32, radius_h: float, radius_v: float, color: Color
+    center_x: i32, center_y: i32, radius_h: f32, radius_v: f32, color: Color
 );
 pub extern "raylib.h" fn DrawEllipseLines(
-    center_x: i32, center_y: i32, radius_h: float, radius_v: float, color: Color
+    center_x: i32, center_y: i32, radius_h: f32, radius_v: f32, color: Color
 );
 pub extern "raylib.h" fn DrawRing(
-    center: Vector2, inner_radius: float, outer_radius: float, start_angle: float, end_angle: float, segments: i32, color: Color
+    center: Vector2, inner_radius: f32, outer_radius: f32, start_angle: f32, end_angle: f32, segments: i32, color: Color
 );
 pub extern "raylib.h" fn DrawRingLines(
-    center: Vector2, inner_radius: float, outer_radius: float, start_angle: float, end_angle: float, segments: i32, color: Color
+    center: Vector2, inner_radius: f32, outer_radius: f32, start_angle: f32, end_angle: f32, segments: i32, color: Color
 );
 
 // Rectangles and polygons
 pub extern "raylib.h" fn DrawRectangle(pos_x: i32, pos_y: i32, width: i32, height: i32, color: Color);
 pub extern "raylib.h" fn DrawRectangleV(position: Vector2, size: Vector2, color: Color);
 pub extern "raylib.h" fn DrawRectangleRec(rec: Rectangle, color: Color);
-pub extern "raylib.h" fn DrawRectanglePro(rec: Rectangle, origin: Vector2, rotation: float, color: Color);
+pub extern "raylib.h" fn DrawRectanglePro(rec: Rectangle, origin: Vector2, rotation: f32, color: Color);
 pub extern "raylib.h" fn DrawRectangleGradientV(pos_x: i32, pos_y: i32, width: i32, height: i32, top: Color, bottom: Color);
 pub extern "raylib.h" fn DrawRectangleGradientH(pos_x: i32, pos_y: i32, width: i32, height: i32, left: Color, right: Color);
 pub extern "raylib.h" fn DrawRectangleGradientEx(rec: Rectangle, col1: Color, col2: Color, col3: Color, col4: Color);
 pub extern "raylib.h" fn DrawRectangleLines(pos_x: i32, pos_y: i32, width: i32, height: i32, color: Color);
-pub extern "raylib.h" fn DrawRectangleLinesEx(rec: Rectangle, thick: float, color: Color);
-pub extern "raylib.h" fn DrawRectangleRounded(rec: Rectangle, roundness: float, segments: i32, color: Color);
-pub extern "raylib.h" fn DrawRectangleRoundedLines(rec: Rectangle, roundness: float, segments: i32, color: Color);
-pub extern "raylib.h" fn DrawRectangleRoundedLinesEx(rec: Rectangle, roundness: float, segments: i32, thick: float, color: Color);
+pub extern "raylib.h" fn DrawRectangleLinesEx(rec: Rectangle, thick: f32, color: Color);
+pub extern "raylib.h" fn DrawRectangleRounded(rec: Rectangle, roundness: f32, segments: i32, color: Color);
+pub extern "raylib.h" fn DrawRectangleRoundedLines(rec: Rectangle, roundness: f32, segments: i32, color: Color);
+pub extern "raylib.h" fn DrawRectangleRoundedLinesEx(rec: Rectangle, roundness: f32, segments: i32, thick: f32, color: Color);
 pub extern "raylib.h" fn DrawTriangle(v1: Vector2, v2: Vector2, v3: Vector2, color: Color);
 pub extern "raylib.h" fn DrawTriangleLines(v1: Vector2, v2: Vector2, v3: Vector2, color: Color);
-pub extern "raylib.h" fn DrawPoly(center: Vector2, sides: i32, radius: float, rotation: float, color: Color);
-pub extern "raylib.h" fn DrawPolyLines(center: Vector2, sides: i32, radius: float, rotation: float, color: Color);
+pub extern "raylib.h" fn DrawPoly(center: Vector2, sides: i32, radius: f32, rotation: f32, color: Color);
+pub extern "raylib.h" fn DrawPolyLines(center: Vector2, sides: i32, radius: f32, rotation: f32, color: Color);
 pub extern "raylib.h" fn DrawPolyLinesEx(
-    center: Vector2, sides: i32, radius: float, rotation: float, thick: float, color: Color
+    center: Vector2, sides: i32, radius: f32, rotation: f32, thick: f32, color: Color
 );
 
 // Pointer-backed resources stay in the C adapter. Copies share a handle;
@@ -298,19 +298,19 @@ pub struct Vertex {
     pub uv: Vector2,
     pub color: Color,
 }
-extern "aja_raylib.h" fn ar_cube(width: float, height: float, length: float) -> u64;
-extern "aja_raylib.h" fn ar_sphere(radius: float, rings: i32, slices: i32) -> u64;
-extern "aja_raylib.h" fn ar_plane(width: float, length: float, x: i32, z: i32) -> u64;
+extern "aja_raylib.h" fn ar_cube(width: f32, height: f32, length: f32) -> u64;
+extern "aja_raylib.h" fn ar_sphere(radius: f32, rings: i32, slices: i32) -> u64;
+extern "aja_raylib.h" fn ar_plane(width: f32, length: f32, x: i32, z: i32) -> u64;
 extern "aja_raylib.h" fn ar_mesh_valid(key: u64) -> bool;
 extern "aja_raylib.h" fn ar_mesh_bounds(key: u64) -> BoundingBox;
 
-pub fn GenMeshCube(width: float, height: float, length: float) -> Mesh {
+pub fn GenMeshCube(width: f32, height: f32, length: f32) -> Mesh {
     Mesh { key: ar_cube(width, height, length) }
 }
-pub fn GenMeshSphere(radius: float, rings: i32, slices: i32) -> Mesh {
+pub fn GenMeshSphere(radius: f32, rings: i32, slices: i32) -> Mesh {
     Mesh { key: ar_sphere(radius, rings, slices) }
 }
-pub fn GenMeshPlane(width: float, length: float, res_x: i32, res_z: i32) -> Mesh {
+pub fn GenMeshPlane(width: f32, length: f32, res_x: i32, res_z: i32) -> Mesh {
     Mesh { key: ar_plane(width, length, res_x, res_z) }
 }
 pub fn IsMeshValid(mesh: Mesh) -> bool { ar_mesh_valid(mesh.key) }
@@ -362,7 +362,7 @@ extern "aja_raylib.h" fn ar_model_valid(key: u64) -> bool;
 extern "aja_raylib.h" fn ar_model_bounds(key: u64) -> BoundingBox;
 extern "aja_raylib.h" fn ar_model_shader(key: u64, shader: u64) -> bool;
 extern "aja_raylib.h" fn ar_draw(
-    key: u64, pos: Vector3, axis: Vector3, angle: float, scale: Vector3, tint: Color, wires: bool
+    key: u64, pos: Vector3, axis: Vector3, angle: f32, scale: Vector3, tint: Color, wires: bool
 );
 
 pub fn LoadModel(path: str) -> Model { Model { key: ar_load_model(path) } }
@@ -371,16 +371,16 @@ pub fn IsModelValid(model: Model) -> bool { ar_model_valid(model.key) }
 pub fn GetModelBoundingBox(model: Model) -> BoundingBox { ar_model_bounds(model.key) }
 pub fn UnloadModel(model: Model) { ar_drop(model.key); }
 pub fn SetModelShader(model: Model, shader: Shader) -> bool { ar_model_shader(model.key, shader.key) }
-pub fn DrawModel(model: Model, position: Vector3, scale: float, tint: Color) {
+pub fn DrawModel(model: Model, position: Vector3, scale: f32, tint: Color) {
     DrawModelEx(model, position, vec3(0.0, 1.0, 0.0), 0.0, vec3(scale, scale, scale), tint);
 }
-pub fn DrawModelEx(model: Model, position: Vector3, axis: Vector3, angle: float, scale: Vector3, tint: Color) {
+pub fn DrawModelEx(model: Model, position: Vector3, axis: Vector3, angle: f32, scale: Vector3, tint: Color) {
     ar_draw(model.key, position, axis, angle, scale, tint, false);
 }
-pub fn DrawModelWires(model: Model, position: Vector3, scale: float, tint: Color) {
+pub fn DrawModelWires(model: Model, position: Vector3, scale: f32, tint: Color) {
     DrawModelWiresEx(model, position, vec3(0.0, 1.0, 0.0), 0.0, vec3(scale, scale, scale), tint);
 }
-pub fn DrawModelWiresEx(model: Model, position: Vector3, axis: Vector3, angle: float, scale: Vector3, tint: Color) {
+pub fn DrawModelWiresEx(model: Model, position: Vector3, axis: Vector3, angle: f32, scale: Vector3, tint: Color) {
     ar_draw(model.key, position, axis, angle, scale, tint, true);
 }
 
@@ -391,7 +391,7 @@ extern "aja_raylib.h" fn ar_shader_valid(key: u64) -> bool;
 extern "aja_raylib.h" fn ar_begin_shader(key: u64);
 extern "aja_raylib.h" fn ar_end_shader();
 extern "aja_raylib.h" fn ar_location(key: u64, name: str) -> i32;
-extern "aja_raylib.h" fn ar_float(key: u64, loc: i32, value: float);
+extern "aja_raylib.h" fn ar_float(key: u64, loc: i32, value: f32);
 extern "aja_raylib.h" fn ar_int(key: u64, loc: i32, value: i32);
 extern "aja_raylib.h" fn ar_vec2(key: u64, loc: i32, value: Vector2);
 extern "aja_raylib.h" fn ar_vec3(key: u64, loc: i32, value: Vector3);
@@ -406,7 +406,7 @@ pub fn UnloadShader(shader: Shader) { ar_drop(shader.key); }
 pub fn BeginShaderMode(shader: Shader) { ar_begin_shader(shader.key); }
 pub fn EndShaderMode() { ar_end_shader(); }
 pub fn GetShaderLocation(shader: Shader, name: str) -> i32 { ar_location(shader.key, name) }
-pub fn SetShaderFloat(shader: Shader, loc: i32, value: float) { ar_float(shader.key, loc, value); }
+pub fn SetShaderFloat(shader: Shader, loc: i32, value: f32) { ar_float(shader.key, loc, value); }
 pub fn SetShaderInt(shader: Shader, loc: i32, value: i32) { ar_int(shader.key, loc, value); }
 pub fn SetShaderVec2(shader: Shader, loc: i32, value: Vector2) { ar_vec2(shader.key, loc, value); }
 pub fn SetShaderVec3(shader: Shader, loc: i32, value: Vector3) { ar_vec3(shader.key, loc, value); }
@@ -436,54 +436,54 @@ pub fn UpdateModelAnimation(model: Model, clips: ModelAnimations, index: i32, fr
 pub extern "raylib.h" fn DrawLine3D(start_pos: Vector3, end_pos: Vector3, color: Color);
 pub extern "raylib.h" fn DrawPoint3D(position: Vector3, color: Color);
 pub extern "raylib.h" fn DrawCircle3D(
-    center: Vector3, radius: float, rotation_axis: Vector3, rotation_angle: float, color: Color
+    center: Vector3, radius: f32, rotation_axis: Vector3, rotation_angle: f32, color: Color
 );
 pub extern "raylib.h" fn DrawTriangle3D(v1: Vector3, v2: Vector3, v3: Vector3, color: Color);
-pub extern "raylib.h" fn DrawCube(position: Vector3, width: float, height: float, length: float, color: Color);
+pub extern "raylib.h" fn DrawCube(position: Vector3, width: f32, height: f32, length: f32, color: Color);
 pub extern "raylib.h" fn DrawCubeV(position: Vector3, size: Vector3, color: Color);
-pub extern "raylib.h" fn DrawCubeWires(position: Vector3, width: float, height: float, length: float, color: Color);
+pub extern "raylib.h" fn DrawCubeWires(position: Vector3, width: f32, height: f32, length: f32, color: Color);
 pub extern "raylib.h" fn DrawCubeWiresV(position: Vector3, size: Vector3, color: Color);
-pub extern "raylib.h" fn DrawSphere(center: Vector3, radius: float, color: Color);
-pub extern "raylib.h" fn DrawSphereEx(center: Vector3, radius: float, rings: i32, slices: i32, color: Color);
-pub extern "raylib.h" fn DrawSphereWires(center: Vector3, radius: float, rings: i32, slices: i32, color: Color);
+pub extern "raylib.h" fn DrawSphere(center: Vector3, radius: f32, color: Color);
+pub extern "raylib.h" fn DrawSphereEx(center: Vector3, radius: f32, rings: i32, slices: i32, color: Color);
+pub extern "raylib.h" fn DrawSphereWires(center: Vector3, radius: f32, rings: i32, slices: i32, color: Color);
 pub extern "raylib.h" fn DrawCylinder(
-    position: Vector3, radius_top: float, radius_bottom: float, height: float, sides: i32, color: Color
+    position: Vector3, radius_top: f32, radius_bottom: f32, height: f32, sides: i32, color: Color
 );
 pub extern "raylib.h" fn DrawCylinderEx(
-    start_pos: Vector3, end_pos: Vector3, start_radius: float, end_radius: float, sides: i32, color: Color
+    start_pos: Vector3, end_pos: Vector3, start_radius: f32, end_radius: f32, sides: i32, color: Color
 );
 pub extern "raylib.h" fn DrawCylinderWires(
-    position: Vector3, radius_top: float, radius_bottom: float, height: float, sides: i32, color: Color
+    position: Vector3, radius_top: f32, radius_bottom: f32, height: f32, sides: i32, color: Color
 );
 pub extern "raylib.h" fn DrawCylinderWiresEx(
-    start_pos: Vector3, end_pos: Vector3, start_radius: float, end_radius: float, sides: i32, color: Color
+    start_pos: Vector3, end_pos: Vector3, start_radius: f32, end_radius: f32, sides: i32, color: Color
 );
 pub extern "raylib.h" fn DrawCapsule(
-    start_pos: Vector3, end_pos: Vector3, radius: float, rings: i32, slices: i32, color: Color
+    start_pos: Vector3, end_pos: Vector3, radius: f32, rings: i32, slices: i32, color: Color
 );
 pub extern "raylib.h" fn DrawCapsuleWires(
-    start_pos: Vector3, end_pos: Vector3, radius: float, rings: i32, slices: i32, color: Color
+    start_pos: Vector3, end_pos: Vector3, radius: f32, rings: i32, slices: i32, color: Color
 );
 pub extern "raylib.h" fn DrawPlane(center: Vector3, size: Vector2, color: Color);
 pub extern "raylib.h" fn DrawRay(ray: Ray, color: Color);
-pub extern "raylib.h" fn DrawGrid(slices: i32, spacing: float);
+pub extern "raylib.h" fn DrawGrid(slices: i32, spacing: f32);
 pub extern "raylib.h" fn DrawBoundingBox(bounds: BoundingBox, color: Color);
 
 // Camera-facing textured quads
-pub extern "raylib.h" fn DrawBillboard(camera: Camera3D, texture: Texture2D, position: Vector3, scale: float, tint: Color);
+pub extern "raylib.h" fn DrawBillboard(camera: Camera3D, texture: Texture2D, position: Vector3, scale: f32, tint: Color);
 pub extern "raylib.h" fn DrawBillboardRec(
     camera: Camera3D, texture: Texture2D, source: Rectangle, position: Vector3, size: Vector2, tint: Color
 );
 pub extern "raylib.h" fn DrawBillboardPro(
     camera: Camera3D, texture: Texture2D, source: Rectangle, position: Vector3,
-    up: Vector3, size: Vector2, origin: Vector2, rotation: float, tint: Color
+    up: Vector3, size: Vector2, origin: Vector2, rotation: f32, tint: Color
 );
 
 // 3D collision and picking. Check hit before using distance, point or normal.
-pub extern "raylib.h" fn CheckCollisionSpheres(center1: Vector3, radius1: float, center2: Vector3, radius2: float) -> bool;
+pub extern "raylib.h" fn CheckCollisionSpheres(center1: Vector3, radius1: f32, center2: Vector3, radius2: f32) -> bool;
 pub extern "raylib.h" fn CheckCollisionBoxes(box1: BoundingBox, box2: BoundingBox) -> bool;
-pub extern "raylib.h" fn CheckCollisionBoxSphere(bounds: BoundingBox, center: Vector3, radius: float) -> bool;
-pub extern "raylib.h" fn GetRayCollisionSphere(ray: Ray, center: Vector3, radius: float) -> RayCollision;
+pub extern "raylib.h" fn CheckCollisionBoxSphere(bounds: BoundingBox, center: Vector3, radius: f32) -> bool;
+pub extern "raylib.h" fn GetRayCollisionSphere(ray: Ray, center: Vector3, radius: f32) -> RayCollision;
 pub extern "raylib.h" fn GetRayCollisionBox(ray: Ray, bounds: BoundingBox) -> RayCollision;
 pub extern "raylib.h" fn GetRayCollisionTriangle(ray: Ray, p1: Vector3, p2: Vector3, p3: Vector3) -> RayCollision;
 pub extern "raylib.h" fn GetRayCollisionQuad(ray: Ray, p1: Vector3, p2: Vector3, p3: Vector3, p4: Vector3) -> RayCollision;
@@ -491,11 +491,11 @@ pub extern "raylib.h" fn GetRayCollisionQuad(ray: Ray, p1: Vector3, p2: Vector3,
 // 2D collision tests
 pub extern "raylib.h" fn CheckCollisionRecs(rec1: Rectangle, rec2: Rectangle) -> bool;
 pub extern "raylib.h" fn GetCollisionRec(rec1: Rectangle, rec2: Rectangle) -> Rectangle;
-pub extern "raylib.h" fn CheckCollisionCircles(center1: Vector2, radius1: float, center2: Vector2, radius2: float) -> bool;
-pub extern "raylib.h" fn CheckCollisionCircleRec(center: Vector2, radius: float, rec: Rectangle) -> bool;
-pub extern "raylib.h" fn CheckCollisionCircleLine(center: Vector2, radius: float, p1: Vector2, p2: Vector2) -> bool;
+pub extern "raylib.h" fn CheckCollisionCircles(center1: Vector2, radius1: f32, center2: Vector2, radius2: f32) -> bool;
+pub extern "raylib.h" fn CheckCollisionCircleRec(center: Vector2, radius: f32, rec: Rectangle) -> bool;
+pub extern "raylib.h" fn CheckCollisionCircleLine(center: Vector2, radius: f32, p1: Vector2, p2: Vector2) -> bool;
 pub extern "raylib.h" fn CheckCollisionPointRec(point: Vector2, rec: Rectangle) -> bool;
-pub extern "raylib.h" fn CheckCollisionPointCircle(point: Vector2, center: Vector2, radius: float) -> bool;
+pub extern "raylib.h" fn CheckCollisionPointCircle(point: Vector2, center: Vector2, radius: f32) -> bool;
 pub extern "raylib.h" fn CheckCollisionPointTriangle(point: Vector2, p1: Vector2, p2: Vector2, p3: Vector2) -> bool;
 pub extern "raylib.h" fn CheckCollisionPointLine(point: Vector2, p1: Vector2, p2: Vector2, threshold: i32) -> bool;
 
@@ -521,8 +521,8 @@ pub extern "raylib.h" fn GetMouseDelta() -> Vector2;
 pub extern "raylib.h" fn GetMouseWheelMoveV() -> Vector2;
 pub extern "raylib.h" fn SetMousePosition(x: i32, y: i32);
 pub extern "raylib.h" fn SetMouseOffset(offset_x: i32, offset_y: i32);
-pub extern "raylib.h" fn SetMouseScale(scale_x: float, scale_y: float);
-pub extern "raylib.h" fn GetMouseWheelMove() -> float;
+pub extern "raylib.h" fn SetMouseScale(scale_x: f32, scale_y: f32);
+pub extern "raylib.h" fn GetMouseWheelMove() -> f32;
 pub extern "raylib.h" fn SetMouseCursor(cursor: i32);
 pub extern "raylib.h" fn ShowCursor();
 pub extern "raylib.h" fn HideCursor();
@@ -544,8 +544,8 @@ pub extern "raylib.h" fn IsGamepadButtonReleased(gamepad: i32, button: i32) -> b
 pub extern "raylib.h" fn IsGamepadButtonUp(gamepad: i32, button: i32) -> bool;
 pub extern "raylib.h" fn GetGamepadButtonPressed() -> i32;
 pub extern "raylib.h" fn GetGamepadAxisCount(gamepad: i32) -> i32;
-pub extern "raylib.h" fn GetGamepadAxisMovement(gamepad: i32, axis: i32) -> float;
-pub extern "raylib.h" fn SetGamepadVibration(gamepad: i32, left_motor: float, right_motor: float, duration: float);
+pub extern "raylib.h" fn GetGamepadAxisMovement(gamepad: i32, axis: i32) -> f32;
+pub extern "raylib.h" fn SetGamepadVibration(gamepad: i32, left_motor: f32, right_motor: f32, duration: f32);
 
 // Window flags
 pub const FLAG_VSYNC_HINT: u32 = 64;

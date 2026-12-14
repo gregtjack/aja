@@ -22,6 +22,9 @@ pub enum Kind {
     Int,
     UInt,
     Float,
+    /// An `f32`, which crosses the direct bridge as a `double`, holding it
+    /// exactly, and is narrowed for the C call.
+    F32,
     Bool,
     Str,
     Struct,
@@ -38,6 +41,7 @@ impl Kind {
             Type::Int(_) => Self::Int,
             Type::Bool => Self::Bool,
             Type::Float => Self::Float,
+            Type::F32 => Self::F32,
             Type::String => Self::Str,
             Type::Named(name, ..) if name == "Array" => Self::Array,
             Type::Named(..) => Self::Struct,
@@ -50,7 +54,7 @@ impl Kind {
         match self {
             Self::Int | Self::Bool => "int64_t",
             Self::UInt => "uint64_t",
-            Self::Float => "double",
+            Self::Float | Self::F32 => "double",
             Self::Str => "const char *",
             Self::Array => "const AjaWord *",
             Self::Void | Self::Struct => "void",
@@ -60,7 +64,7 @@ impl Kind {
     fn member(self) -> char {
         match self {
             Self::UInt => 'u',
-            Self::Float => 'f',
+            Self::Float | Self::F32 => 'f',
             Self::Str => 's',
             Self::Array => 'a',
             Self::Int | Self::Bool => 'i',
@@ -104,8 +108,19 @@ fn scalar(t: &Type) -> (&'static str, char) {
         ),
         Type::Bool => ("_Bool", 'i'),
         Type::Float => ("double", 'f'),
+        Type::F32 => ("float", 'f'),
         Type::String => ("const char *", 's'),
         _ => unreachable!("checked C scalar"),
+    }
+}
+
+/// The tag a scalar result of type `t` is returned with: its word's member,
+/// except for a `bool` (`b`) and an `f32` (`g`, in the `f` member).
+fn result_tag(t: &Type) -> char {
+    match t {
+        Type::Bool => 'b',
+        Type::F32 => 'g',
+        t => scalar(t).1,
     }
 }
 
@@ -248,7 +263,7 @@ impl Output {
             }
         } else {
             let (ty, member) = scalar(t);
-            let tag = if *t == Type::Bool { b'b' } else { member as u8 };
+            let tag = result_tag(t) as u8;
             self.parts.push(ResultPart::Scalar(tag));
             let i = self.words;
             writeln!(
@@ -372,7 +387,7 @@ impl Binding {
             }
             Some(t) => {
                 let (ty, member) = scalar(t);
-                let tag = if *t == Type::Bool { 'b' } else { member };
+                let tag = result_tag(t);
                 format!("{ty} aja_result = {call};\n{cleanup}  aja_out->{member} = aja_result; return '{tag}';")
             }
         };

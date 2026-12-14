@@ -83,6 +83,8 @@ unsafe fn scalar(tag: u8, word: Word) -> Result<Value, String> {
         b'i' => Value::Int(word.i),
         b'u' => Value::UInt(word.u),
         b'f' => Value::Float(word.f),
+        // An `f32` result travels as a double, which holds it exactly.
+        b'g' => Value::F32(word.f as f32),
         b'b' => Value::Bool(word.i != 0),
         _ => return Err("invalid C bridge signature".into()),
     })
@@ -124,6 +126,12 @@ pub(crate) fn array_words<'a>(
         // An i64 or an f64 is a word, with the same layout.
         Elements::Ints(v) => (v.as_ptr().cast(), n),
         Elements::Floats(v) => (v.as_ptr().cast(), n),
+        // C reads an f32 leaf from a word's double, so each is widened.
+        Elements::F32s(v) => {
+            scratch.clear();
+            scratch.extend(v.iter().map(|x| Word { f: f64::from(*x) }));
+            (scratch.as_ptr(), n)
+        }
         Elements::Values(v) => {
             let mut words = SmallVec::<[Word; 16]>::new();
             scratch.clear();
@@ -174,6 +182,7 @@ fn pack(
             Value::Int(i) => Word { i: *i },
             Value::UInt(u) => Word { u: *u },
             Value::Float(f) => Word { f: *f },
+            Value::F32(f) => Word { f: f64::from(*f) },
             Value::Bool(b) => Word { i: i64::from(*b) },
             Value::Str(gc) => Word {
                 s: heap.c_string(*gc)?,

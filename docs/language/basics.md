@@ -12,6 +12,7 @@ order: 1
 | `int` | Whole numbers | `42`, `-7`, `1_000_000`, `0xff`, `0b1010` |
 | `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32` | Whole numbers of a set width (see [Sized integers](#sized-integers)) | `255`, `-128` |
 | `float` | Numbers with a fractional part | `3.14`, `-0.5`, `2.0` |
+| `f32` | The same in single precision, as C's `float` | `let x: f32 = 0.5;` |
 | `bool` | True or false | `true`, `false` |
 | `str` | Text | `"hello"`, `"line\n"` |
 | `void` | Nothing | `void` |
@@ -182,6 +183,25 @@ hashes and checksums need, use `wrapping_add`, `wrapping_sub`, and
 let sum: u8 = 250;
 println(sum.wrapping_add(10));   // 4
 ```
+
+## Single precision: `f32`
+
+`float` has 64 bits. `f32` has 32, as C's `float` does: half the memory
+for a struct of them, and the type graphics libraries mostly take. A float
+literal is whichever of the two it is used as, and a `float` otherwise:
+
+```aja
+let a: f32 = 0.1;
+let b = a + 0.2;            // 0.2 is an f32 here, and so is `b`
+println(b);                 // 0.3
+println(0.1 + 0.2);         // 0.30000000000000004: floats
+```
+
+Each `f32` result is rounded to the nearest `f32`, as C rounds `float`
+arithmetic, and an `f32` prints with the fewest digits that give it back.
+`x.to_f32()` converts a `float` (to the nearest `f32`), `y.to_float()` an
+`f32` (exactly), and every integer type has `to_f32()`. An `f32` has the
+same methods as a `float`.
 
 ## Comparing and combining
 

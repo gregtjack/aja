@@ -30,15 +30,18 @@ fn main() {
         else if now - deadline >= period { deadline = now; }
 
         if raylib::IsKeyPressed(raylib::KEY_SPACE) { paused = !paused; }
-        if !paused { phase = phase + raylib::GetFrameTime() * 2.5; }
+        // The camera is worked out in double precision, as std::math works,
+        // and handed to Raylib in single.
+        if !paused { phase = phase + raylib::GetFrameTime().to_float() * 2.5; }
         if raylib::IsMouseButtonDown(raylib::MOUSE_BUTTON_LEFT) {
             let delta = raylib::GetMouseDelta();
-            yaw = yaw - delta.x * 0.008;
-            pitch = (pitch + delta.y * 0.008).max(0.12).min(1.48);
+            yaw = yaw - delta.x.to_float() * 0.008;
+            pitch = (pitch + delta.y.to_float() * 0.008).max(0.12).min(1.48);
         }
-        radius = (radius - raylib::GetMouseWheelMove()).max(12.0).min(32.0);
+        radius = (radius - raylib::GetMouseWheelMove().to_float()).max(12.0).min(32.0);
         let r = radius * cos(pitch);
-        let eye = vec3(r * sin(yaw), target.y + radius * sin(pitch), r * cos(yaw));
+        let eye = vec3((r * sin(yaw)).to_f32(), target.y + (radius * sin(pitch)).to_f32(),
+            (r * cos(yaw)).to_f32());
         let camera = raylib::camera3d(eye, target, 45.0);
         let ray = raylib::GetScreenToWorldRay(raylib::GetMousePosition(), camera);
 
@@ -46,15 +49,16 @@ fn main() {
         raylib::ClearBackground(night);
         raylib::BeginMode3D(camera);
         // A ray can cross several columns. Outline only the nearest one.
-        var nearest = 1000.0;
+        var nearest: f32 = 1000.0;
         var selected: Option<BoundingBox> = None;
         for row in 0..11 {
             for col in 0..11 {
                 let x = col.to_float() - 5.0;
                 let z = row.to_float() - 5.0;
                 let wave = 0.5 + 0.5 * cos((x * x + z * z).sqrt() * 1.3 - phase);
-                let h = 0.35 + 2.4 * wave;
-                let color = raylib::ColorLerp(deep, crest, wave);
+                let color = raylib::ColorLerp(deep, crest, wave.to_f32());
+                let (x, z) = (x.to_f32(), z.to_f32());
+                let h = 0.35 + 2.4 * wave.to_f32();
                 raylib::DrawCube(vec3(x, h * 0.5, z), 0.88, h, 0.88, color);
                 raylib::DrawPlane(vec3(x, h + 0.002, z), raylib::vec2(0.88, 0.88),
                     raylib::ColorBrightness(color, 0.25));

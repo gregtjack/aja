@@ -68,6 +68,7 @@ pub enum Ty {
     /// `int`, or a sized integer type such as `u8`.
     Int(IntKind),
     Float,
+    F32,
     Bool,
     Str,
     Void,
@@ -143,6 +144,8 @@ impl Class {
     /// A number that can be negative, for `-x`: float, or a signed integer
     /// type.
     pub const SIGNED: Class = Class(128);
+    /// A floating-point type, `float` or `f32`: what a float literal is.
+    pub const FLOAT: Class = Class(256);
     /// The traits, which bounds can name.
     const TRAITS: Class = Class(1 | 2 | 4);
     /// The traits, by the names bounds use for them.
@@ -204,11 +207,16 @@ impl Class {
     fn admits(self, t: &Ty) -> bool {
         let supports = match t {
             Ty::Never | Ty::Error => return true,
-            Ty::Int(kind) if kind.signed() => Class(u16::MAX),
-            Ty::Int(_) => Class(!Class::SIGNED.0),
-            Ty::Float => {
-                Class(Class::EQ.0 | Class::ADD.0 | Class::NUM.0 | Class::CMP.0 | Class::SIGNED.0)
-            }
+            Ty::Int(kind) if kind.signed() => Class(!Class::FLOAT.0),
+            Ty::Int(_) => Class(!(Class::SIGNED.0 | Class::FLOAT.0)),
+            Ty::Float | Ty::F32 => Class(
+                Class::EQ.0
+                    | Class::ADD.0
+                    | Class::NUM.0
+                    | Class::CMP.0
+                    | Class::SIGNED.0
+                    | Class::FLOAT.0,
+            ),
             Ty::Bool | Ty::Void => Class(Class::TRAITS.0 | Class::CMP.0),
             Ty::Str => Class(Class::TRAITS.0 | Class::ADD.0 | Class::CMP.0),
             _ => Class::ANY,
@@ -260,6 +268,7 @@ impl TypeError {
 pub enum OperandType {
     Int(IntKind),
     Float,
+    F32,
     Bool,
     Str,
     /// A struct, enum, or tuple, compared field by field.
@@ -282,6 +291,8 @@ pub enum TryOn {
 pub struct Types {
     operands: HashMap<SpanKey, OperandType>,
     ints: HashMap<SpanKey, IntKind>,
+    /// The float literals that are `f32`s.
+    f32s: HashSet<SpanKey>,
     fields: HashMap<SpanKey, (u16, Option<Id>)>,
     tries: HashMap<SpanKey, TryOn>,
     functions: HashMap<SpanKey, Id>,
@@ -309,6 +320,11 @@ impl Types {
 
     /// The type of the integer literal, or the pattern that is one, at
     /// `span`.
+    /// Whether the float literal at `span` is an `f32`.
+    pub fn is_f32(&self, span: Span) -> bool {
+        self.f32s.contains(&key(span))
+    }
+
     pub fn int(&self, span: Span) -> IntKind {
         self.ints.get(&key(span)).copied().unwrap_or(IntKind::Int)
     }
@@ -497,6 +513,8 @@ pub struct Checker {
     /// value, and its type, which is checked to have that value once
     /// checking is done.
     int_literals: Vec<(Span, i128, Ty)>,
+    /// Every float literal, with its type, which is `float` or `f32`.
+    float_literals: Vec<(Span, Ty)>,
     /// The field index of each field access.
     fields: HashMap<SpanKey, (u16, Option<Id>)>,
     /// What each `?` is applied to.
@@ -582,6 +600,7 @@ impl Checker {
             unmet: None,
             operands: Vec::new(),
             int_literals: Vec::new(),
+            float_literals: Vec::new(),
             fields: HashMap::new(),
             tries: HashMap::new(),
             functions: HashMap::new(),
@@ -635,12 +654,18 @@ impl Checker {
     /// source order.
     fn finish(&mut self) -> Result<Types, Vec<TypeError>> {
         let operands = std::mem::take(&mut self.operands);
-        // An integer literal that nothing gave another type is an int.
+        // An integer literal that nothing gave another type is an int,
+        // and a float literal a float.
         for v in 0..self.vars.len() {
-            if self.vars[v].0.is_none() && self.vars[v].1.has(Class::INT) {
-                self.vars[v].0 = Some(Ty::Int(IntKind::Int));
+            if self.vars[v].0.is_none() {
+                self.vars[v].0 = Self::literal_default(self.vars[v].1);
             }
         }
+        let f32s = std::mem::take(&mut self.float_literals)
+            .into_iter()
+            .filter(|(_, t)| self.zonk(t) == Ty::F32)
+            .map(|(span, _)| key(span))
+            .collect();
         let mut ints = HashMap::new();
         for (span, value, t) in std::mem::take(&mut self.int_literals) {
             let Ty::Int(kind) = self.zonk(&t) else {
@@ -666,6 +691,7 @@ impl Checker {
                     let t = match self.zonk(&t) {
                         Ty::Int(kind) => OperandType::Int(kind),
                         Ty::Float => OperandType::Float,
+                        Ty::F32 => OperandType::F32,
                         Ty::Bool => OperandType::Bool,
                         Ty::Str => OperandType::Str,
                         // A type parameter's values are compared as
@@ -687,6 +713,7 @@ impl Checker {
             return Ok(Types {
                 operands,
                 ints,
+                f32s,
                 fields,
                 tries,
                 functions,
@@ -1305,7 +1332,11 @@ impl Checker {
                 self.int_literals.push((span, *value, t.clone()));
                 t
             }
-            Expression::Float(_) => Ty::Float,
+            Expression::Float(_) => {
+                let t = self.fresh(Class::FLOAT);
+                self.float_literals.push((span, t.clone()));
+                t
+            }
             Expression::String(_) => Ty::Str,
             Expression::True | Expression::False => Ty::Bool,
             Expression::Void => Ty::Void,
@@ -2100,9 +2131,21 @@ impl Checker {
     /// int.
     fn default_ints(&mut self, t: &Ty) {
         for v in Self::free_vars(&self.zonk(t)) {
-            if self.vars[v].1.has(Class::INT) {
-                self.vars[v].0 = Some(Ty::Int(IntKind::Int));
+            if let Some(t) = Self::literal_default(self.vars[v].1) {
+                self.vars[v].0 = Some(t);
             }
+        }
+    }
+
+    /// The type a literal restricted to `class` has when nothing says
+    /// otherwise: `int` for an integer literal, `float` for a float one.
+    fn literal_default(class: Class) -> Option<Ty> {
+        if class.has(Class::INT) {
+            Some(Ty::Int(IntKind::Int))
+        } else if class.has(Class::FLOAT) {
+            Some(Ty::Float)
+        } else {
+            None
         }
     }
 
@@ -2246,7 +2289,13 @@ impl Checker {
     fn bind(&mut self, v: usize, t: &Ty) -> bool {
         let class = self.vars[v].1;
         if let Ty::Var(w) = t {
-            self.vars[*w].1 = self.vars[*w].1.meet(class);
+            let both = self.vars[*w].1.meet(class);
+            if !Self::satisfiable(both) {
+                // A note on the literal's type says why, as for a type.
+                self.unmet = Self::literal_default(both).map(|t| (t, both));
+                return false;
+            }
+            self.vars[*w].1 = both;
         } else if !self.admits(class, t) {
             self.unmet = Some((t.clone(), class));
             return false;
@@ -2263,11 +2312,24 @@ impl Checker {
     fn constrain(&mut self, t: &Ty, class: Class) -> bool {
         match self.resolve(t) {
             Ty::Var(v) => {
-                self.vars[v].1 = self.vars[v].1.meet(class);
+                let both = self.vars[v].1.meet(class);
+                if !Self::satisfiable(both) {
+                    return false;
+                }
+                self.vars[v].1 = both;
                 true
             }
             t => self.admits(class, &t),
         }
+    }
+
+    /// Whether a literal's variable can be restricted to `class`: an
+    /// integer literal can't be a float, and a float literal can't be
+    /// `Hash` or `Ord`, as no float type is. Every integer type has what
+    /// `int` has but `-`, and every float type what `float` has, so the
+    /// literal's default type decides.
+    fn satisfiable(class: Class) -> bool {
+        Self::literal_default(class).is_none_or(|t| class.admits(&t))
     }
 
     /// Whether the concrete type `t` belongs to `class`. A struct or enum
@@ -2310,9 +2372,10 @@ impl Checker {
     pub fn unmet_note(&self, t: &Ty, needed: Class) -> String {
         let needed = needed.traits();
         match self.zonk(t) {
-            Ty::Float => format!(
-                "float isn't {}, because NaN isn't equal to itself; \
+            t @ (Ty::Float | Ty::F32) => format!(
+                "{} isn't {}, because NaN isn't equal to itself; \
                  convert floats to something that is first",
+                self.show(&t),
                 needed.minus(Class::EQ).show()
             ),
             Ty::Fn(..) => format!("functions aren't {}: they can't be compared", needed.show()),
@@ -2378,7 +2441,7 @@ impl Checker {
     fn with_param_note(&self, err: TypeError, a: &Ty, b: &Ty) -> TypeError {
         // An integer literal is an int, as far as a message goes.
         let int = |c: &Checker, t: Ty| match t {
-            Ty::Var(v) if c.vars[v].1.has(Class::INT) => Ty::Int(IntKind::Int),
+            Ty::Var(v) => Self::literal_default(c.vars[v].1).unwrap_or(t),
             t => t,
         };
         match (int(self, self.zonk(a)), int(self, self.zonk(b))) {
@@ -2402,7 +2465,7 @@ impl Checker {
         if matches!((a, b), ("int", "float") | ("float", "int")) {
             return err.note("int and float are not converted automatically");
         }
-        let number = |t: &str| t == "float" || IntKind::named(t).is_some();
+        let number = |t: &str| t == "float" || t == "f32" || IntKind::named(t).is_some();
         if a != b && number(a) && number(b) {
             return err.note(format!(
                 "{a} and {b} are not converted automatically: convert one with a method such as \
@@ -2418,6 +2481,7 @@ impl Checker {
         match t {
             Type::Int(kind) => Ty::Int(*kind),
             Type::Float => Ty::Float,
+            Type::F32 => Ty::F32,
             Type::Bool => Ty::Bool,
             Type::String => Ty::Str,
             Type::Void => Ty::Void,
@@ -2441,6 +2505,7 @@ impl Checker {
         match self.zonk(t) {
             Ty::Int(kind) => kind.name().into(),
             Ty::Float => "float".into(),
+            Ty::F32 => "f32".into(),
             Ty::Bool => "bool".into(),
             Ty::Str => "str".into(),
             Ty::Void => "void".into(),
@@ -2456,6 +2521,8 @@ impl Checker {
                 // An integer literal, which is an int unless something
                 // makes it another integer type.
                 c if c.has(Class::INT) => "int".into(),
+                // A float literal, likewise.
+                c if c.has(Class::FLOAT) => "float".into(),
                 c if c.has(Class::NUM) => "{number}".into(),
                 c if c.has(Class::ADD) => "{number or str}".into(),
                 c if c.traits() != Class::ANY => format!("{{{}}}", c.show()),

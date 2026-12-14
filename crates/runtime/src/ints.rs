@@ -160,6 +160,10 @@ fn to_float(_: &mut Heap, args: &[Value]) -> Result<Value, String> {
     Ok(Value::Float(one(args)? as f64))
 }
 
+fn to_f32(_: &mut Heap, args: &[Value]) -> Result<Value, String> {
+    Ok(Value::F32(one(args)? as f32))
+}
+
 fn to_str(heap: &mut Heap, args: &[Value]) -> Result<Value, String> {
     let n = one(args)?;
     str_value(heap, n.to_string())
@@ -200,6 +204,7 @@ fn table() -> &'static HashMap<String, NativeFn> {
             if *name != "int" {
                 table.insert(format!("{name}::pow"), pow[k]);
                 table.insert(format!("{name}::to_float"), to_float);
+                table.insert(format!("{name}::to_f32"), to_f32);
                 table.insert(format!("{name}::to_str"), to_str);
             }
         }

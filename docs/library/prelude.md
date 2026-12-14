@@ -185,6 +185,10 @@ ones. Every integer type, `int` included, also has:
 | `sqrt()`, `abs()` | Its square root, or it without its sign |
 | `min(m)`, `max(m)` | The smaller or larger of the two |
 | `is_nan()` | Whether it's NaN, "not a number" |
+| `to_f32()` | The nearest `f32`, or an infinity beyond the largest |
+
+`f32` has the same methods as `float`, with `to_float()`, which is exact, in
+place of `to_f32()`. Every integer type has `to_f32()` beside `to_float()`.
 
 `b.to_str()` gives `"true"` or `"false"` for a `bool`.
 

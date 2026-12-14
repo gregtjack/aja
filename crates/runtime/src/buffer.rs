@@ -2,7 +2,8 @@
 //!
 //! A buffer's type says what its elements are, but natives see only values,
 //! so the storage is picked from the first element: ints (of any type but
-//! `u64`) and floats are kept unboxed, eight bytes each, and anything else
+//! `u64`) and floats are kept unboxed, eight bytes each, `f32`s four bytes
+//! each, and anything else
 //! as values. A packed struct is a value with no heap object, so a buffer
 //! of `Color`s or `Vector3`s is contiguous too. Every element of a buffer
 //! has its type, so they are all of the kind the first was.
@@ -17,6 +18,7 @@ pub enum Elements {
     Empty(usize),
     Ints(Vec<i64>),
     Floats(Vec<f64>),
+    F32s(Vec<f32>),
     Values(Vec<Value>),
 }
 
@@ -30,6 +32,7 @@ impl Elements {
             Elements::Empty(_) => 0,
             Elements::Ints(v) => v.len(),
             Elements::Floats(v) => v.len(),
+            Elements::F32s(v) => v.len(),
             Elements::Values(v) => v.len(),
         }
     }
@@ -44,6 +47,7 @@ impl Elements {
             Elements::Empty(_) => 0,
             Elements::Ints(v) => v.capacity() * size_of::<i64>(),
             Elements::Floats(v) => v.capacity() * size_of::<f64>(),
+            Elements::F32s(v) => v.capacity() * size_of::<f32>(),
             Elements::Values(v) => v.capacity() * size_of::<Value>(),
         }
     }
@@ -54,6 +58,7 @@ impl Elements {
             Elements::Empty(_) => unreachable!("an empty buffer has no element {i}"),
             Elements::Ints(v) => Value::Int(v[i]),
             Elements::Floats(v) => Value::Float(v[i]),
+            Elements::F32s(v) => Value::F32(v[i]),
             Elements::Values(v) => v[i].clone(),
         }
     }
@@ -69,6 +74,7 @@ impl Elements {
         match value {
             Value::Int(_) => Elements::Ints(room(n)),
             Value::Float(_) => Elements::Floats(room(n)),
+            Value::F32(_) => Elements::F32s(room(n)),
             _ => Elements::Values(room(n)),
         }
     }
@@ -93,6 +99,7 @@ impl Elements {
         match (&mut *self, value) {
             (Elements::Ints(v), Value::Int(x)) => v.push(x),
             (Elements::Floats(v), Value::Float(x)) => v.push(x),
+            (Elements::F32s(v), Value::F32(x)) => v.push(x),
             (Elements::Values(v), value) => v.push(value),
             (_, value) => self.as_values().push(value),
         }
@@ -103,6 +110,7 @@ impl Elements {
         match (&mut *self, value) {
             (Elements::Ints(v), Value::Int(x)) => v[i] = x,
             (Elements::Floats(v), Value::Float(x)) => v[i] = x,
+            (Elements::F32s(v), Value::F32(x)) => v[i] = x,
             (Elements::Values(v), value) => v[i] = value,
             (_, value) => self.as_values()[i] = value,
         }
@@ -120,6 +128,7 @@ impl Elements {
             Elements::Empty(_) => {}
             Elements::Ints(v) => v.truncate(len),
             Elements::Floats(v) => v.truncate(len),
+            Elements::F32s(v) => v.truncate(len),
             Elements::Values(v) => v.truncate(len),
         }
     }
@@ -138,6 +147,7 @@ impl Elements {
         Some(match value {
             Value::Int(x) => Elements::Ints(copies(*x, count)?),
             Value::Float(x) => Elements::Floats(copies(*x, count)?),
+            Value::F32(x) => Elements::F32s(copies(*x, count)?),
             v => Elements::Values(copies(v.clone(), count)?),
         })
     }
@@ -162,6 +172,7 @@ impl Elements {
             Elements::Empty(n) => *n = 0,
             Elements::Ints(v) => v.shrink_to_fit(),
             Elements::Floats(v) => v.shrink_to_fit(),
+            Elements::F32s(v) => v.shrink_to_fit(),
             Elements::Values(v) => v.shrink_to_fit(),
         }
     }
@@ -190,6 +201,12 @@ mod tests {
         assert!(matches!(floats, Elements::Values(_)));
         assert!(matches!(floats.get(0), Value::Float(x) if x == 0.5));
         assert!(matches!(floats.get(3), Value::Bool(true)));
+
+        let mut singles = Elements::with_capacity(0);
+        singles.push(Value::F32(0.1));
+        singles.set(0, Value::F32(-2.5));
+        assert!(matches!(&singles, Elements::F32s(v) if v == &[-2.5]));
+        assert_eq!(singles.bytes() % 4, 0);
     }
 
     #[test]

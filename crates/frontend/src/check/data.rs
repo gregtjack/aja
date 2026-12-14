@@ -600,7 +600,8 @@ impl Checker {
             return Ty::Error;
         }
         let builtin = [
-            "int", "float", "bool", "str", "void", "i8", "i16", "i32", "u8", "u16", "u32", "u64",
+            "int", "float", "f32", "bool", "str", "void", "i8", "i16", "i32", "u8", "u16", "u32",
+            "u64",
         ];
         let names: Vec<&str> = self
             .structs

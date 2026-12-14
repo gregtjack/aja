@@ -1,10 +1,12 @@
 import std::raylib;
-import std::raylib::{Model, Color, Shader, Vector3, vec3};
+import std::raylib::{Model, Color, Shader};
 import std::channel;
 import std::channel::{Sender, Receiver};
 import std::collections::{Map};
 import std::task::{Scope};
 import mesh;
+import player;
+import player::{Point};
 import world;
 import world::{Grid, Key, SIDE};
 
@@ -67,11 +69,11 @@ void main() \{
     let shader = raylib::LoadShaderFromMemory(vs, fs);
     assert(raylib::IsShaderValid(shader));
     // Leave half a chunk of headroom for the next strip to finish loading.
-    raylib::SetShaderFloat(shader, raylib::GetShaderLocation(shader, "horizon"), (RADIUS * SIDE - SIDE / 2).to_float());
+    raylib::SetShaderFloat(shader, raylib::GetShaderLocation(shader, "horizon"), (RADIUS * SIDE - SIDE / 2).to_f32());
     shader
 }
 
-fn center(eye: Vector3) -> Key { world::origin(eye.x.floor().to_int(), eye.z.floor().to_int()) }
+fn center(eye: Point) -> Key { world::origin(eye.x.floor().to_int(), eye.z.floor().to_int()) }
 
 fn schedule(s: Scene, home: Key) -> Scene {
     var grid = s.grid;
@@ -133,7 +135,7 @@ fn accept(s: Scene, result: Built) -> Scene {
     Scene { grid, tiles: s.tiles.push(tile), active: None, ..s }
 }
 
-pub fn start(scope: Scope, eye: Vector3, colors: List<Color>) -> Scene {
+pub fn start(scope: Scope, eye: Point, colors: List<Color>) -> Scene {
     let (jobs, queue): (Sender<Job>, Receiver<Job>) = channel::new(1);
     let (out, results): (Sender<Built>, Receiver<Built>) = channel::new(1);
     scope.spawn(fn() { generate(queue, out, colors); });
@@ -151,7 +153,7 @@ pub fn start(scope: Scope, eye: Vector3, colors: List<Color>) -> Scene {
     request(s)
 }
 
-pub fn advance(s: Scene, eye: Vector3) -> Scene {
+pub fn advance(s: Scene, eye: Point) -> Scene {
     let home = center(eye);
     let current = if home != s.center { schedule(s, home) } else { s };
     if current.active.is_none() { return request(current); }
@@ -178,9 +180,10 @@ pub fn edit(s: Scene, p: world::Cell, kind: int) -> Scene {
     request(Scene { grid, dirty, ..s })
 }
 
-pub fn draw(s: Scene, eye: Vector3) {
+pub fn draw(s: Scene, eye: Point) {
     for tile in s.tiles {
-        let at = vec3(tile.key.x.to_float() - eye.x, -eye.y, tile.key.z.to_float() - eye.z);
+        let at = player::near(player::point(tile.key.x.to_float() - eye.x, -eye.y,
+            tile.key.z.to_float() - eye.z));
         raylib::DrawModel(tile.model, at, 1.0, raylib::WHITE);
     }
 }

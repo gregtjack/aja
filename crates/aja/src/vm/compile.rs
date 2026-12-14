@@ -36,7 +36,9 @@ use crate::{
     prelude,
 };
 
-use super::bytecode::{Capture, FieldKind, Layout, Leaf, Literals, Op, Packing, Proto, Reg, UOp};
+use super::bytecode::{
+    Capture, FOp, FieldKind, Layout, Leaf, Literals, Op, Packing, Proto, Reg, UOp,
+};
 use aja_runtime::rt;
 
 /// The global names and their slots. It persists across REPL inputs, so a
@@ -204,7 +206,9 @@ impl Compiler {
             // `Point` for `impl Point`, `str` for `impl str` (in the prelude).
             let type_name = match target {
                 Type::Named(name, ..) => name.clone(),
-                Type::Int(_) | Type::Float | Type::Bool | Type::String => target.to_string().into(),
+                Type::Int(_) | Type::Float | Type::F32 | Type::Bool | Type::String => {
+                    target.to_string().into()
+                }
                 _ => continue,
             };
             for m in ms {
@@ -345,6 +349,7 @@ impl Compiler {
                 signed: kind.signed(),
             },
             Type::Float => Leaf::Float,
+            Type::F32 => Leaf::F32,
             Type::Bool => Leaf::Bool,
             Type::Named(name, args, _) if args.is_empty() && !visiting.contains(name) => {
                 let layout = self.pack_struct(name, visiting)?;
@@ -1623,6 +1628,10 @@ impl<'a> FnCompiler<'a> {
         let span = e.span;
         match &e.kind {
             Expression::Int(value) => self.load_int(dst, *value, span),
+            Expression::Float(value) if self.types.is_f32(span) => {
+                let value = *value as f32;
+                self.emit(Op::LoadF32 { dst, value }, span);
+            }
             Expression::Float(value) => {
                 self.emit(Op::LoadFloat { dst, value: *value }, span);
             }
@@ -1687,6 +1696,7 @@ impl<'a> FnCompiler<'a> {
                     },
                     Op1::Negate => match self.types.operand(e) {
                         OperandType::Float => Op::NegF { dst, src },
+                        OperandType::F32 => Op::NegF32 { dst, src },
                         OperandType::Int(kind) => {
                             after = fit(dst, kind, rt::ERR_NEG);
                             Op::NegI { dst, src }
@@ -1965,7 +1975,22 @@ impl<'a> FnCompiler<'a> {
         };
         let int = kind.is_some();
         let mut after = None;
-        let op = if kind == Some(IntKind::U64) {
+        let op = if t == OperandType::F32 {
+            let f = |op, a, b| Op::F32 { op, dst, a, b };
+            match op {
+                Op2::Addition => f(FOp::Add, a, b),
+                Op2::Subtraction => f(FOp::Sub, a, b),
+                Op2::Multiplication => f(FOp::Mul, a, b),
+                Op2::Division => f(FOp::Div, a, b),
+                Op2::Modulo => f(FOp::Rem, a, b),
+                Op2::LessThan => f(FOp::Lt, a, b),
+                Op2::LessEqual => f(FOp::Le, a, b),
+                Op2::GreaterThan => f(FOp::Lt, b, a),
+                Op2::GreaterEqual => f(FOp::Le, b, a),
+                Op2::Equal | Op2::NotEqual => f(FOp::Eq, a, b),
+                _ => unreachable!("the checker allows only arithmetic and comparison on f32s"),
+            }
+        } else if kind == Some(IntKind::U64) {
             let u = |op, a, b| Op::UInt { op, dst, a, b };
             match op {
                 Op2::Addition => u(UOp::Add, a, b),

@@ -21,7 +21,7 @@ use std::{collections::HashMap, sync::Arc};
 use cranelift_codegen::{
     ir::{
         condcodes::{FloatCC, IntCC},
-        types::{F64, I16, I32, I64, I8},
+        types::{F32, F64, I16, I32, I64, I8},
         AbiParam, Block, FuncRef, InstBuilder, MemFlagsData, SigRef, Signature, StackSlot,
         StackSlotData, StackSlotKind, Value,
     },
@@ -43,7 +43,7 @@ use crate::{
     ast::Source,
     diagnostic::Files,
     vm::{
-        bytecode::{FieldKind, Layout, Leaf, Op, Proto, Reg, UOp},
+        bytecode::{FOp, FieldKind, Layout, Leaf, Op, Proto, Reg, UOp},
         Compiled,
     },
 };
@@ -271,12 +271,12 @@ fn direct_signature(module: &ObjectModule, plan: &Direct) -> Signature {
     match plan.result {
         Kind::Struct => sig.params.push(AbiParam::new(ptr)),
         Kind::Void => (),
-        Kind::Float => sig.returns.push(AbiParam::new(F64)),
+        Kind::Float | Kind::F32 => sig.returns.push(AbiParam::new(F64)),
         _ => sig.returns.push(AbiParam::new(I64)),
     }
     sig.params.extend(plan.params.iter().map(|kind| {
         AbiParam::new(match kind {
-            Kind::Float => F64,
+            Kind::Float | Kind::F32 => F64,
             Kind::Str | Kind::Array => ptr,
             Kind::Int | Kind::UInt | Kind::Bool => I64,
             _ => unreachable!("flattened C parameter"),
@@ -831,6 +831,12 @@ impl<'a, 'b> FnCx<'a, 'b> {
             .load(F64, mem(), self.base, Self::at(r) + NUM_OFFSET)
     }
 
+    fn f32(&mut self, r: Reg) -> Value {
+        self.b
+            .ins()
+            .load(F32, mem(), self.base, Self::at(r) + F32_OFFSET)
+    }
+
     /// The bool in `r`, as a byte that is 0 or 1.
     fn bool(&mut self, r: Reg) -> Value {
         self.b
@@ -897,6 +903,16 @@ impl<'a, 'b> FnCx<'a, 'b> {
             .store(mem(), v, self.base, Self::at(dst) + NUM_OFFSET);
     }
 
+    /// Store an `f32`, or the 32 bits of one. The tag comes first: it
+    /// takes the value's first eight bytes, which the `f32` is within.
+    fn set_f32(&mut self, dst: Reg, v: Value) {
+        let tag = self.b.ins().iconst(I64, TAG_F32);
+        self.set_tag(dst, tag);
+        self.b
+            .ins()
+            .store(mem(), v, self.base, Self::at(dst) + F32_OFFSET);
+    }
+
     /// Store a bool: `v` is any integer that is 0 or 1.
     fn set_bool(&mut self, dst: Reg, v: Value) {
         let v = match self.b.func.dfg.value_type(v) {
@@ -957,6 +973,11 @@ impl<'a, 'b> FnCx<'a, 'b> {
                     let bits = match leaf {
                         Leaf::Bool => {
                             let b = self.bool(src);
+                            self.b.ins().uextend(I64, b)
+                        }
+                        Leaf::F32 => {
+                            let at = Self::at(src) + F32_OFFSET;
+                            let b = self.b.ins().load(I32, mem(), self.base, at);
                             self.b.ins().uextend(I64, b)
                         }
                         _ => self.int(src),
@@ -1020,6 +1041,10 @@ impl<'a, 'b> FnCx<'a, 'b> {
                 self.b
                     .ins()
                     .store(mem(), raw, self.base, Self::at(dst) + NUM_OFFSET);
+            }
+            Leaf::F32 => {
+                let v = self.b.ins().ireduce(I32, raw);
+                self.set_f32(dst, v);
             }
             Leaf::Bool => {
                 let v = self.b.ins().band_imm_s(raw, 1);
@@ -1188,6 +1213,10 @@ impl<'a, 'b> FnCx<'a, 'b> {
             Op::LoadFloat { dst, value } => {
                 let v = self.b.ins().f64const(value);
                 self.set_float(dst, v);
+            }
+            Op::LoadF32 { dst, value } => {
+                let v = self.b.ins().f32const(value);
+                self.set_f32(dst, v);
             }
             Op::LoadStr { dst, index } => {
                 let literals = self.b.ins().load(ptr, mem(), rt, RT_LITERALS);
@@ -1475,6 +1504,41 @@ impl<'a, 'b> FnCx<'a, 'b> {
                 let v = self.b.ins().fneg(x);
                 self.set_float(dst, v);
             }
+            Op::F32 { op, dst, a, b } => {
+                let (x, y) = (self.f32(a), self.f32(b));
+                let cc = match op {
+                    FOp::Lt => Some(FloatCC::LessThan),
+                    FOp::Le => Some(FloatCC::LessThanOrEqual),
+                    FOp::Eq => Some(FloatCC::Equal),
+                    _ => None,
+                };
+                if let Some(cc) = cc {
+                    let v = self.b.ins().fcmp(cc, x, y);
+                    self.set_bool(dst, v);
+                } else {
+                    let v = match op {
+                        FOp::Add => self.b.ins().fadd(x, y),
+                        FOp::Sub => self.b.ins().fsub(x, y),
+                        FOp::Mul => self.b.ins().fmul(x, y),
+                        FOp::Div => self.b.ins().fdiv(x, y),
+                        _ => {
+                            // A remainder is exact, so taking it in double
+                            // precision gives the f32 one.
+                            let x = self.b.ins().fpromote(F64, x);
+                            let y = self.b.ins().fpromote(F64, y);
+                            let call = self.b.ins().call(r.rem_float, &[x, y]);
+                            let v = self.b.inst_results(call)[0];
+                            self.b.ins().fdemote(F32, v)
+                        }
+                    };
+                    self.set_f32(dst, v);
+                }
+            }
+            Op::NegF32 { dst, src } => {
+                let x = self.f32(src);
+                let v = self.b.ins().fneg(x);
+                self.set_f32(dst, v);
+            }
             Op::AddS { dst, a, b } => {
                 let (d, x, y, top) = (self.addr(dst), self.addr(a), self.addr(b), self.top());
                 let call = self.b.ins().call(r.add_str, &[rt, d, x, y, top]);
@@ -1700,6 +1764,10 @@ impl<'a, 'b> FnCx<'a, 'b> {
                     self.b.ins().uextend(I64, v)
                 }
                 Kind::Float => self.b.ins().load(F64, mem(), base, offset + NUM_OFFSET),
+                Kind::F32 => {
+                    let x = self.b.ins().load(F32, mem(), base, offset + F32_OFFSET);
+                    self.b.ins().fpromote(F64, x)
+                }
                 Kind::Int | Kind::UInt => self.b.ins().load(I64, mem(), base, offset + NUM_OFFSET),
                 Kind::Void => unreachable!(),
             };
@@ -1768,6 +1836,11 @@ impl<'a, 'b> FnCx<'a, 'b> {
                 self.exit_if(self.b.inst_results(done)[0], Exit::At, ip);
             }
             Kind::Float => self.set_float(callee, self.b.inst_results(call)[0]),
+            Kind::F32 => {
+                let v = self.b.inst_results(call)[0];
+                let v = self.b.ins().fdemote(F32, v);
+                self.set_f32(callee, v);
+            }
             Kind::Bool => self.set_bool(callee, self.b.inst_results(call)[0]),
             Kind::Int => self.set_int(callee, self.b.inst_results(call)[0]),
             Kind::UInt => self.set_uint(callee, self.b.inst_results(call)[0]),
@@ -1924,6 +1997,9 @@ fn written(op: Op) -> Option<Reg> {
         | Op::UInt { dst, .. }
         | Op::Wrap { reg: dst, .. }
         | Op::LoadFloat { dst, .. }
+        | Op::LoadF32 { dst, .. }
+        | Op::F32 { dst, .. }
+        | Op::NegF32 { dst, .. }
         | Op::LoadStr { dst, .. }
         | Op::Move { dst, .. }
         | Op::GetGlobal { dst, .. }

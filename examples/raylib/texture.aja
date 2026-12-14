@@ -21,7 +21,7 @@ fn main() {
         rotation: 0.0, zoom: 1.5,
     };
     // Render textures have an inverted Y axis. Flip it with a negative height.
-    let source = raylib::rect(0.0, 0.0, tile.texture.width.to_float(), -tile.texture.height.to_float());
+    let source = raylib::rect(0.0, 0.0, tile.texture.width.to_f32(), -tile.texture.height.to_f32());
     while !raylib::WindowShouldClose() {
         let p = raylib::GetScreenToWorld2D(raylib::GetMousePosition(), camera);
         let dest = raylib::rect(p.x, p.y, 64.0, 64.0);
@@ -29,7 +29,7 @@ fn main() {
         raylib::ClearBackground(raylib::DARKBLUE);
         raylib::BeginMode2D(camera);
         raylib::DrawTexturePro(tile.texture, source, dest, raylib::vec2(32.0, 32.0),
-            raylib::GetTime() * 90.0, raylib::WHITE);
+            (raylib::GetTime() * 90.0).to_f32(), raylib::WHITE);
         raylib::EndMode2D();
         raylib::DrawFPS(raylib::GetScreenWidth() - 110, 24);
         raylib::EndDrawing();

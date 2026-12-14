@@ -438,6 +438,7 @@ impl Table {
                 (Value::Int(x), Value::Int(y)) => x == y,
                 (Value::UInt(x), Value::UInt(y)) => x == y,
                 (Value::Float(x), Value::Float(y)) => x == y,
+                (Value::F32(x), Value::F32(y)) => x == y,
                 (Value::Bool(x), Value::Bool(y)) => x == y,
                 (Value::Str(x), Value::Str(y)) => x == y || self.str(*x) == self.str(*y),
                 (Value::List(x), Value::List(y)) => {
@@ -848,7 +849,9 @@ impl Table {
                     Value::Void => "void".to_string(),
                     Value::Int(i) => i.to_string(),
                     Value::UInt(i) => i.to_string(),
+                    // The shortest digits that give the same value back.
                     Value::Float(n) => format!("{n:?}"),
+                    Value::F32(n) => format!("{n:?}"),
                     Value::Bool(b) => b.to_string(),
                     Value::Str(gc) => {
                         out.push_str(self.str(*gc));

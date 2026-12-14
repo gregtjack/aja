@@ -16,6 +16,10 @@ pub const TAG_BOOL: i64 = 3;
 /// A `u64`'s tag; its value is where an `Int`'s is.
 pub const TAG_UINT: i64 = 18;
 
+/// An `f32`'s tag; its value is four bytes at [`F32_OFFSET`].
+pub const TAG_F32: i64 = 23;
+pub const F32_OFFSET: i32 = 4;
+
 /// A packed struct's tag (`Value::Inline`). Its first eight bytes are
 /// [`crate::value::packed_header`], and its fields' bits are the three
 /// words from [`INLINE_WORDS_OFFSET`].
@@ -111,6 +115,14 @@ mod tests {
         let float = bytes(Value::Float(1.5));
         assert_eq!(float[0] as i64, TAG_FLOAT);
         assert_eq!(f64::from_le_bytes(num(&float)), 1.5);
+
+        let single = bytes(Value::F32(-2.25));
+        assert_eq!(single[0] as i64, TAG_F32);
+        let at = F32_OFFSET as usize;
+        assert_eq!(
+            f32::from_le_bytes(single[at..at + 4].try_into().unwrap()),
+            -2.25
+        );
 
         // A `Fn` is its tag and a 32-bit handle, so the notes fit after it.
         const { assert!(std::mem::size_of::<crate::heap::Gc>() <= 4) };

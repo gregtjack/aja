@@ -4841,3 +4841,162 @@ fn buffers_are_checked_like_the_sequences_they_are() {
     )
     .is_empty());
 }
+
+#[test]
+fn f32_arithmetic_rounds_to_single_precision() {
+    // Each result is the nearest f32, as C's `float` arithmetic gives.
+    assert_eq!(main_value("f32", "let a: f32 = 0.1; a + 0.2"), "F32(0.3)");
+    assert_eq!(
+        main_value("float", "0.1 + 0.2"),
+        "Float(0.30000000000000004)"
+    );
+    assert_eq!(
+        main_value("f32", "let big: f32 = 16777216.0; big + 1.0"),
+        "F32(16777216.0)"
+    );
+    assert_eq!(
+        main_value("f32", "let a: f32 = 1.0; a / 3.0"),
+        "F32(0.33333334)"
+    );
+    assert_eq!(main_value("f32", "let a: f32 = 7.5; a % 2.0"), "F32(1.5)");
+    assert_eq!(main_value("f32", "let a: f32 = 1.5; -a"), "F32(-1.5)");
+    assert_eq!(
+        main_value(
+            "bool",
+            "let a: f32 = 0.1; a < 0.2 && a <= 0.1 && a == 0.1 && a != 0.2"
+        ),
+        "Bool(true)"
+    );
+    assert_eq!(
+        main_value(
+            "bool",
+            "let n: f32 = (0.0 / 0.0).to_f32(); n != n && n.is_nan()"
+        ),
+        "Bool(true)"
+    );
+    // Conversions.
+    assert_eq!(
+        main_value("float", "let a: f32 = 0.1; a.to_float()"),
+        "Float(0.10000000149011612)"
+    );
+    assert_eq!(main_value("f32", "(1.0 / 3.0).to_f32()"), "F32(0.33333334)");
+    assert_eq!(main_value("f32", "16777217.to_f32()"), "F32(16777216.0)");
+    assert_eq!(
+        main_value("f32", "let b: u8 = 200; b.to_f32()"),
+        "F32(200.0)"
+    );
+    assert_eq!(
+        main_value(
+            "f32",
+            "(1000000000000000000000000000000000000000.0).to_f32()"
+        ),
+        "F32(inf)"
+    );
+    assert_eq!(
+        main_value("int", "let a: f32 = -2.7; a.to_int()"),
+        "Int(-2)"
+    );
+    assert_eq!(
+        main_value(
+            "bool",
+            "let a: f32 = -2.5;
+             [a.floor(), a.ceil(), a.round(), a.abs(), (2.0).to_f32().sqrt(), a.min(1.0), a.max(1.0)]
+                 == [-3.0, -2.0, -3.0, 2.5, 1.4142135, -2.5, 1.0]"
+        ),
+        "Bool(true)"
+    );
+    assert_eq!(
+        failure("fn main() { let a: f32 = (0.0 / 0.0).to_f32(); let n = a.to_int(); }"),
+        "NaN can't be converted to an int"
+    );
+}
+
+#[test]
+fn f32_values_print_with_their_own_shortest_digits() {
+    let (vm, result) = run_vm(
+        "struct V { x: f32, y: f32 }
+         fn main() -> (str, str, V) {
+             let a: f32 = 0.1;
+             (a.to_str(), \"{a} {(2.0).to_f32()}\", V { x: 0.1, y: -0.0 })
+         }",
+    );
+    assert_eq!(
+        vm.heap.display(&result.unwrap()),
+        "(\"0.1\", \"0.1 2.0\", V { x: 0.1, y: -0.0 })"
+    );
+}
+
+#[test]
+fn f32_structs_pack_twice_as_many_fields() {
+    let (vm, result) = run_vm(
+        "struct Rect { x: f32, y: f32, w: f32, h: f32 }
+         struct Ray { p: Rect, d: Rect }
+         struct Wide { x: float, y: float, w: float, h: float }
+         fn main() -> List<Rect> {
+             let r = Rect { x: 0.5, y: -1.25, w: 3.0, h: 4.0 };
+             let ray = Ray { p: r, d: Rect { x: 0.1, ..r } };
+             assert(ray.d.x == 0.1 && ray.p.y == -1.25 && ray.d.h == 4.0);
+             assert(Rect { w: 9.0, ..r } != r && Rect { ..r } == r);
+             let wide = Wide { x: 0.5, y: 1.0, w: 2.0, h: 3.0 };
+             assert(wide.h == 3.0);
+             [r, ray.d]
+         }",
+    );
+    let Value::List(list) = result.unwrap() else {
+        panic!()
+    };
+    for r in vm.heap.list(list).iter() {
+        assert!(r.handle().is_none(), "{r:?} should be packed");
+    }
+    // Four 64-bit floats don't fit in a register's 192 bits.
+    let (_, wide) = run_vm(
+        "struct Wide { x: float, y: float, w: float, h: float }
+         fn main() -> Wide { Wide { x: 0.5, y: 1.0, w: 2.0, h: 3.0 } }",
+    );
+    assert!(wide.unwrap().handle().is_some());
+    let (vm, singles) = run_vm(
+        "fn main() -> Array<f32> { let b: Buffer<f32> = Buffer::new(); b.push(0.1); b.push(2.5); b.freeze() }",
+    );
+    let Ok(Value::Array(gc)) = singles else {
+        panic!()
+    };
+    assert!(
+        matches!(vm.heap.elements(gc), aja_runtime::buffer::Elements::F32s(v) if v == &[0.1, 2.5])
+    );
+}
+
+#[test]
+fn float_literals_take_the_type_they_are_used_as() {
+    assert_eq!(
+        main_value("f32", "let xs: List<f32> = [1.5, 2.5]; xs[0] + xs[1]"),
+        "F32(4.0)"
+    );
+    assert_eq!(main_value("float", "let x = 1.5; x"), "Float(1.5)");
+    assert_eq!(
+        std_errors("fn main() { let x = 1 + 1.5; }"),
+        ["cannot apply '+' to int and float"]
+    );
+    assert_eq!(
+        std_errors("fn main() { let x: f32 = 1; }"),
+        ["mismatched types: 'x' is declared as f32 but was given int"]
+    );
+    assert_eq!(
+        std_errors("fn main() { let a: f32 = 1.0; let b: float = 2.0; let c = a + b; }"),
+        ["cannot apply '+' to f32 and float"]
+    );
+    assert_eq!(
+        std_errors("fn main() { let x = 1.5 & 2.0; }"),
+        ["'&' expects int operands, but the left operand is float"]
+    );
+    assert_eq!(
+        std_errors("fn main() { let a: f32 = 1.0; let x = a & a; }"),
+        ["'&' expects int operands, but the left operand is f32"]
+    );
+    assert_eq!(
+        std_errors(
+            "import std::collections::{Set};
+             fn main() { let s: Set<f32> = Set::new(); }"
+        )[0],
+        "type 'std::collections::Set' needs its type argument 'T' to be Hash, but f32 isn't"
+    );
+}

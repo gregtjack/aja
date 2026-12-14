@@ -883,6 +883,12 @@ static NATIVES: &[(&str, NativeFn)] = &[
         };
         Ok(Value::Float(*n as f64))
     }),
+    ("int::to_f32", |_, args| {
+        let [Value::Int(n)] = args else {
+            return Err(bad_args("int::to_f32", args));
+        };
+        Ok(Value::F32(*n as f32))
+    }),
     ("int::is_char", |_, args| {
         let [Value::Int(n)] = args else {
             return Err(bad_args("int::is_char", args));
@@ -933,6 +939,24 @@ static NATIVES: &[(&str, NativeFn)] = &[
             return Err(bad_args("float::is_nan", args));
         };
         Ok(Value::Bool(x.is_nan()))
+    }),
+    ("float::to_f32", |_, args| {
+        let [Value::Float(x)] = args else {
+            return Err(bad_args("float::to_f32", args));
+        };
+        Ok(Value::F32(*x as f32))
+    }),
+    ("f32::to_float", |_, args| {
+        let [Value::F32(x)] = args else {
+            return Err(bad_args("f32::to_float", args));
+        };
+        Ok(Value::Float(f64::from(*x)))
+    }),
+    ("f32::to_str", |heap, args| {
+        let [Value::F32(x)] = args else {
+            return Err(bad_args("f32::to_str", args));
+        };
+        str_value(heap, format!("{x:?}"))
     }),
     // ---- Lists (`List` in the prelude) ------------------------------------
     // ---- Buffers and arrays ---------------------------------------------------

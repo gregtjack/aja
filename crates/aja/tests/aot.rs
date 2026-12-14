@@ -671,6 +671,126 @@ fn main() {
 }
 
 #[test]
+fn f32_agrees_with_the_vm() {
+    let dir = Dir::new("f32");
+    let file = dir.program(
+        r#"
+struct V3 { x: f32, y: f32, z: f32 }
+struct Rect { x: f32, y: f32, w: f32, h: f32 }
+struct Mixed { at: V3, scale: float, id: u16, on: bool }
+
+fn len(v: V3) -> f32 { (v.x * v.x + v.y * v.y + v.z * v.z).sqrt() }
+
+fn main() {
+    let a: f32 = 0.1;
+    println(a, a + 0.2, a * 3.0, a / 7.0, a % 0.03, -a, a < 0.2, a == 0.1, 1.0.to_f32() / 3.0);
+    let big: f32 = 16777216.0;
+    println(big + 1.0, (0.0 / 0.0).to_f32().is_nan(), 7.to_f32(), (2.5).to_f32().to_float());
+    var acc: f32 = 0.0;
+    var r = Rect { x: 0.0, y: 0.0, w: 2.0, h: 1.0 };
+    for i in 0..20000 {
+        acc = acc + 0.001;
+        r = Rect { x: r.x + 0.25, w: r.w * 1.0001, ..r };
+        if i % 5000 == 0 { println(acc, r); }
+    }
+    let v = V3 { x: 3.0, y: 4.0, z: 12.0 };
+    let m = Mixed { at: v, scale: 0.1, id: 65535, on: true };
+    println(len(v), m, m.at.z, m == Mixed { scale: 0.1, ..m });
+    let b: Buffer<f32> = Buffer::filled(0.5, 3);
+    b.push(0.1);
+    println(b, b.freeze()[3]);
+    let q: f32 = (1.0 / 0.0).to_f32();
+    println(q.to_int());
+}
+"#,
+    );
+    same_as_vm(&file, &dir, &[], "");
+    let exe = build(&file, &dir);
+    let stressed = run(&mut workers(&exe, 4, true), "");
+    let vm = run(aja().arg(&file), "");
+    assert_eq!(outcome(&stressed), outcome(&vm));
+    assert!(
+        outcome(&vm).1.contains("inf can't be converted to an int"),
+        "{:?}",
+        outcome(&vm)
+    );
+}
+
+#[test]
+fn f32_crosses_into_c_as_float() {
+    let dir = Dir::new("f32-c");
+    std::fs::write(
+        dir.0.join("single.h"),
+        r#"
+typedef struct { float x, y, z; } V3;
+typedef struct { V3 p; double w; float s; } Mixed;
+static float scale(float a, double b) { return a * (float)b; }
+static V3 cross(V3 a, V3 b) {
+    return (V3){ a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x };
+}
+static Mixed mix(V3 p, float s) { return (Mixed){ p, 0.1, s }; }
+static float sum(int64_t n, const float *xs) {
+    float t = 0;
+    for (int64_t i = 0; i < n; i++) t += xs[i];
+    return t;
+}
+static float third(void) { return 1.0f / 3.0f; }
+static int64_t is_tenth(float x) { return x == 0.1f; }
+"#,
+    )
+    .unwrap();
+    let file = dir.program(
+        r#"
+struct V3 { x: f32, y: f32, z: f32 }
+struct Mixed { p: V3, w: float, s: f32 }
+extern "single.h" fn scale(a: f32, b: float) -> f32;
+extern "single.h" fn cross(a: V3, b: V3) -> V3;
+extern "single.h" fn mix(p: V3, s: f32) -> Mixed;
+extern "single.h" fn sum(n: int, xs: Array<f32>) -> f32;
+extern "single.h" fn third() -> f32;
+extern "single.h" fn is_tenth(x: f32) -> int;
+fn main() {
+    let x = V3 { x: 1.0, y: 0.0, z: 0.0 };
+    let y = V3 { x: 0.0, y: 1.0, z: 0.0 };
+    let one: f32 = 1.0;
+    assert(third() == one / 3.0 && is_tenth(0.1) == 1);
+    assert(scale(2.5, 2.0) == 5.0 && cross(x, y) == V3 { x: 0.0, y: 0.0, z: 1.0 });
+    let m = mix(x, 0.1);
+    assert(m.p == x && m.w == 0.1 && m.s == 0.1);
+    let f = cross;
+    let g = scale;
+    let h = third;
+    assert(f(y, x).z == -1.0 && g(2.5, 2.0) == 5.0 && h() == third());
+    let unboxed: Buffer<f32> = Buffer::from([0.1, 0.2, 0.3]);
+    let a = unboxed.freeze();
+    let s = sum(a.len(), a);
+    let expected: f32 = 0.1 + 0.2 + 0.3;
+    assert(s == expected && (sum)(a.len(), a) == s);
+    println("ok", m);
+}
+"#,
+    );
+    let out = aja()
+        .arg("run")
+        .arg("-I")
+        .arg(&dir.0)
+        .arg(file)
+        .env("AJA_STRESS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        outcome(&out),
+        (
+            "ok Mixed { p: V3 { x: 1.0, y: 0.0, z: 0.0 }, w: 0.1, s: 0.1 }\n".to_string(),
+            String::new(),
+            Some(0)
+        ),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn math_and_seeded_random_work_on_both_backends() {
     let dir = Dir::new("math-random");
     let file = dir.program(

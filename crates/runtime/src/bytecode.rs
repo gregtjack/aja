@@ -26,6 +26,20 @@ use crate::ast::{Id, Span};
 /// A register number, relative to the current call's window.
 pub type Reg = u16;
 
+/// An operation on two `f32`s. Each is done in single precision, as C
+/// does it on `float`s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Lt,
+    Le,
+    Eq,
+}
+
 /// An operation on two `u64`s (`Not` on one, `a`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UOp {
@@ -70,6 +84,11 @@ pub enum Op {
     LoadFloat {
         dst: Reg,
         value: f64,
+    },
+    /// Load an `f32`.
+    LoadF32 {
+        dst: Reg,
+        value: f32,
     },
     /// Load the string literal numbered `index` (see [`Literals`]).
     LoadStr {
@@ -310,6 +329,17 @@ pub enum Op {
         dst: Reg,
         src: Reg,
     },
+    /// `op` on the `f32`s in `a` and `b`.
+    F32 {
+        op: FOp,
+        dst: Reg,
+        a: Reg,
+        b: Reg,
+    },
+    NegF32 {
+        dst: Reg,
+        src: Reg,
+    },
     /// Concatenate two strings into a new one.
     AddS {
         dst: Reg,
@@ -469,6 +499,8 @@ pub enum Leaf {
     /// A `u64`.
     UInt,
     Float,
+    /// An `f32`, as its 32 bits.
+    F32,
     Bool,
 }
 
@@ -478,6 +510,7 @@ impl Leaf {
         match self {
             Leaf::Int { bits, .. } => bits as u16,
             Leaf::UInt | Leaf::Float => 64,
+            Leaf::F32 => 32,
             Leaf::Bool => 1,
         }
     }

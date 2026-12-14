@@ -526,7 +526,13 @@ impl<'a> Resolver<'a> {
                     self.ty(t);
                 }
             }
-            Type::Int(_) | Type::Float | Type::Bool | Type::String | Type::Void | Type::Error => {}
+            Type::Int(_)
+            | Type::Float
+            | Type::F32
+            | Type::Bool
+            | Type::String
+            | Type::Void
+            | Type::Error => {}
         }
     }
 

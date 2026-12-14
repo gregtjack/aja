@@ -57,6 +57,7 @@ pub fn builtin_name(t: &Ty) -> Option<&'static str> {
     match t {
         Ty::Int(kind) => Some(kind.name()),
         Ty::Float => Some("float"),
+        Ty::F32 => Some("f32"),
         Ty::Bool => Some("bool"),
         Ty::Str => Some("str"),
         _ => None,
@@ -67,6 +68,7 @@ pub fn builtin_name(t: &Ty) -> Option<&'static str> {
 pub(super) fn builtin_ty(name: &str) -> Option<Ty> {
     match name {
         "float" => Some(Ty::Float),
+        "f32" => Some(Ty::F32),
         "bool" => Some(Ty::Bool),
         "str" => Some(Ty::Str),
         name => crate::ast::types::IntKind::named(name).map(Ty::Int),
@@ -158,6 +160,7 @@ impl Checker {
         let builtin = match target {
             Type::Int(kind) => Some(kind.name()),
             Type::Float => Some("float"),
+            Type::F32 => Some("f32"),
             Type::Bool => Some("bool"),
             Type::String => Some("str"),
             _ => None,
@@ -551,7 +554,7 @@ impl Checker {
                         wanted.declared()
                     ))
                 }
-                Ty::Float => err
+                Ty::Float | Ty::F32 => err
                     .note(self.unmet_note(t, Class::ORD))
                     .help("compare floats with '<' and '>'"),
                 _ => err.note(self.unmet_note(t, Class::ORD)),

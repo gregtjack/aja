@@ -100,6 +100,8 @@ fn integers() -> String {
         out += &format!(
             "\n    // It as a float, as near as a float can be.\n\
              \x20   pub native fn to_float(self) -> float;\n\n\
+             \x20   // It as an f32, as near as an f32 can be.\n\
+             \x20   pub native fn to_f32(self) -> f32;\n\n\
              \x20   pub fn min(self, other: {name}) -> {name} {{\n\
              \x20       if other < self {{\n            other\n        }} else {{\n            self\n        }}\n\
              \x20   }}\n\n\

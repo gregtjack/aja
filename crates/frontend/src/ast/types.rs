@@ -99,7 +99,10 @@ impl IntKind {
 pub enum Type {
     /// `int`, or a sized integer type such as `u8`.
     Int(IntKind),
+    /// `float`, 64 bits wide.
     Float,
+    /// `f32`, a single-precision float.
+    F32,
     Bool,
     String,
     Fn {
@@ -119,7 +122,7 @@ pub enum Type {
 
 impl Type {
     pub fn is_c_scalar(&self) -> bool {
-        matches!(self, Type::Int(_) | Type::Float | Type::Bool)
+        matches!(self, Type::Int(_) | Type::Float | Type::F32 | Type::Bool)
     }
 }
 
@@ -128,6 +131,7 @@ impl Display for Type {
         match self {
             Type::Int(kind) => write!(f, "{}", kind.name()),
             Type::Float => write!(f, "float"),
+            Type::F32 => write!(f, "f32"),
             Type::Bool => write!(f, "bool"),
             Type::String => write!(f, "str"),
             Type::Fn {
@@ -158,6 +162,7 @@ impl TryFrom<String> for Type {
     fn try_from(value: String) -> Result<Self, color_eyre::eyre::Error> {
         match value.as_str() {
             "float" => Ok(Self::Float),
+            "f32" => Ok(Self::F32),
             "bool" => Ok(Self::Bool),
             "str" => Ok(Self::String),
             "void" => Ok(Self::Void),
