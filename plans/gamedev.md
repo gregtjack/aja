@@ -12,8 +12,15 @@ times during the same flight, with the same render distance and frame cap.
    loop, compiled code is 2.2× faster with 4.5× fewer GC cycles. Raylib's
    `Vertex`, `Ray` and `Camera3D` stay boxed until `f32` (item 4) halves
    their floats.
-2. **Contiguous storage.** Add typed mutable arrays and growable buffers with
-   task-local mutation, immutable handoff and bulk mesh upload.
+2. **Contiguous storage (done).** `Buffer<T>` grows and changes in place,
+   keeping ints, floats and packed structs unboxed. A buffer is task-local,
+   like a `var`; spawning or sending one is an error. `freeze()` moves its
+   storage into an immutable `Array<T>` in O(1), for handoff to other tasks.
+   `Array<T>` arguments reach C as C arrays, and `raylib::MeshFromArrays`
+   copies each vertex attribute to the GPU in one call. cube-game's mesher
+   now fills buffers instead of growing a `List<Vertex>`, whose elements
+   were each a heap object: meshing 64 chunks takes 49 ms instead of 72 ms.
+   Upload time was already dominated by the driver and is unchanged.
 3. **Task affinity.** Keep graphics calls on the main thread while compute
    tasks run on other cores.
 4. **`f32`.** Add single-precision arithmetic, storage and C interop.

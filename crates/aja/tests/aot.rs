@@ -55,6 +55,12 @@ fn main() {
     let mesh = raylib::MeshFromTriangles([v, Vertex { position: vec3(2.0, 0.0, 0.0), ..v },
         Vertex { position: vec3(0.0, 1.0, 0.0), ..v }]);
     assert(raylib::GetMeshBoundingBox(mesh).max.x == 2.0);
+    let corners = Array::from([vec3(0.0, 0.0, 0.0), vec3(0.0, 0.0, 3.0), vec3(0.0, 1.0, 0.0)]);
+    let bare = raylib::MeshFromArrays(corners, Array::from([]), Array::from([]), Array::from([]));
+    assert(raylib::GetMeshBoundingBox(bare).max.z == 3.0);
+    raylib::UnloadMesh(bare);
+    assert(!raylib::IsMeshValid(raylib::MeshFromArrays(corners, Array::from([]), Array::from([]),
+        Array::from([raylib::RED]))));
     let model = raylib::LoadModelFromMesh(mesh);
     assert(!raylib::IsMeshValid(mesh));
     raylib::UnloadMesh(mesh);
@@ -529,6 +535,138 @@ fn main() {
             String::new(),
             Some(0)
         )
+    );
+}
+
+#[test]
+fn buffers_and_arrays_agree_with_the_vm() {
+    let dir = Dir::new("buffers");
+    let file = dir.program(
+        r#"
+import std::task;
+import std::channel;
+struct Vec3 { x: float, y: float, z: float }
+struct Color { r: u8, g: u8, b: u8, a: u8 }
+struct Named { name: str, at: Vec3 }
+
+fn main() {
+    let points = Buffer::with_capacity(16);
+    let colors: Buffer<Color> = Buffer::new();
+    let names = Buffer::new();
+    for i in 0..3000 {
+        points.push(Vec3 { x: i.to_float(), y: -0.0, z: 0.5 });
+        colors.push(Color { r: i.wrap_to_u8(), g: 2, b: 3, a: 255 });
+        if i % 500 == 0 { names.push(Named { name: "p{i}", at: points[i] }); }
+    }
+    points.set(1, Vec3 { x: -1.0, y: 1.0, z: 1.0 });
+    println(points.len(), points[1], points[2999], colors[300], names);
+    let (tx, rx) = channel::new(2);
+    task::scope(fn(s) {
+        for t in 0..2 {
+            s.spawn(fn() {
+                let mine = Buffer::filled(t, 2);
+                for i in 0..5000 { mine.push(i % 7); }
+                let _ = tx.send(mine.freeze());
+            });
+        }
+    });
+    tx.close();
+    var total = 0;
+    for a in rx { for x in a { total = total + x; } }
+    let frozen = names.freeze();
+    println(total, frozen.len(), names.len(), frozen[3].name, frozen == frozen.to_buffer().freeze());
+    let floats = Buffer::from([1.5, 2.5]);
+    println(floats.pop(), floats, Array::from([[1], [2, 3]]), floats.to_list());
+    let empty: Buffer<int> = Buffer::new();
+    println(empty[0]);
+}
+"#,
+    );
+    same_as_vm(&file, &dir, &[], "");
+    let exe = build(&file, &dir);
+    let stressed = run(&mut workers(&exe, 4, true), "");
+    let vm = run(aja().arg(&file), "");
+    assert_eq!(outcome(&stressed), outcome(&vm));
+    assert!(outcome(&vm)
+        .1
+        .contains("index 0 is out of range for a buffer of length 0"));
+}
+
+#[test]
+fn arrays_cross_into_c_as_c_arrays() {
+    let dir = Dir::new("arrays-c");
+    std::fs::write(
+        dir.0.join("arrays.h"),
+        r#"
+typedef struct { float x, y, z; } Vec3;
+typedef struct { unsigned char r, g, b, a; } Color;
+typedef struct { Vec3 p; Color c; _Bool on; } Vert;
+static double total(int64_t n, const double *xs) {
+    double t = 0;
+    for (int64_t i = 0; i < n; i++) t += xs[i];
+    return t;
+}
+static int64_t score(int64_t n, const Vert *v, const int32_t *ids, int64_t m) {
+    int64_t k = 0;
+    for (int64_t i = 0; i < n; i++)
+        if (v[i].on && v[i].c.a == 7 && v[i].p.y == 0.5f) k += ids[i % m] + (int64_t)v[i].p.x;
+    return k;
+}
+static int64_t trues(int64_t n, const _Bool *b) {
+    int64_t k = 0;
+    for (int64_t i = 0; i < n; i++) k += b[i];
+    return k;
+}
+static Vec3 last(int64_t n, const Vec3 *v) { return v[n - 1]; }
+"#,
+    )
+    .unwrap();
+    let file = dir.program(
+        r#"
+struct Vec3 { x: float, y: float, z: float }
+struct Color { r: u8, g: u8, b: u8, a: u8 }
+struct Vert { p: Vec3, c: Color, on: bool }
+extern "arrays.h" fn total(n: int, xs: Array<float>) -> float;
+extern "arrays.h" fn score(n: int, v: Array<Vert>, ids: Array<i32>, m: int) -> int;
+extern "arrays.h" fn trues(n: int, b: Array<bool>) -> int;
+extern "arrays.h" fn last(n: int, v: Array<Vec3>) -> Vec3;
+fn main() {
+    let xs = Buffer::new();
+    for i in 0..1000 { xs.push(i.to_float()); }
+    let a = xs.freeze();
+    assert(total(a.len(), a) == 499500.0);
+    let f = total;
+    assert(f(0, Array::from([])) == 0.0 && f(2, Array::from([1.5, 2.0])) == 3.5);
+    let vs = Buffer::new();
+    for i in 0..10 {
+        vs.push(Vert { p: Vec3 { x: i.to_float(), y: 0.5, z: 0.0 },
+            c: Color { r: 1, g: 2, b: 3, a: 7 }, on: i % 2 == 0 });
+    }
+    let ids: Array<i32> = Array::from([10, 20, 30]);
+    let verts = vs.freeze();
+    assert(score(verts.len(), verts, ids, ids.len()) == 120);
+    let g = score;
+    assert(g(verts.len(), verts, ids, ids.len()) == 120);
+    assert(trues(3, Array::from([true, false, true])) == 2);
+    let ps = Array::from([Vec3 { x: 1.0, y: 2.0, z: 3.0 }, Vec3 { x: 4.0, y: 5.0, z: -6.0 }]);
+    assert(last(ps.len(), ps) == Vec3 { x: 4.0, y: 5.0, z: -6.0 });
+    println("ok");
+}
+"#,
+    );
+    let out = aja()
+        .arg("run")
+        .arg("-I")
+        .arg(&dir.0)
+        .arg(file)
+        .env("AJA_STRESS", "1")
+        .output()
+        .unwrap();
+    assert_eq!(
+        outcome(&out),
+        ("ok\n".to_string(), String::new(), Some(0)),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 }
 

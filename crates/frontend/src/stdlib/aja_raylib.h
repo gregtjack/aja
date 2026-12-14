@@ -1,5 +1,6 @@
 // Included once in the generated C translation unit. Raylib owns the pointer
 // fields; only typed keys cross into Aja. All calls run on the main thread.
+#include <string.h>
 #include <raylib.h>
 #include <rlgl.h>
 #include <stdint.h>
@@ -160,7 +161,7 @@ static uint64_t ar_mesh_model(uint64_t key) {
 }
 
 // Triangle lists are copied into Raylib-allocated buffers, never borrowed
-// from Aja. Upload only after all attributes have been filled.
+// from Aja.
 static uint64_t ar_vertices(int64_t n) {
     // Raylib's GPU upload APIs take signed byte counts.
     if (n <= 0 || n%3 || n > (int64_t)(INT_MAX/(3*sizeof(float)))) return 0;
@@ -174,23 +175,29 @@ static uint64_t ar_vertices(int64_t n) {
     if (!m.vertices || !m.normals || !m.texcoords || !m.colors) { UnloadMesh(m); return 0; }
     return ar_mesh(m);
 }
-static bool ar_vertex(uint64_t key, int64_t i, Vector3 p, Vector3 normal, Vector2 uv, Color c) {
+// Whole attribute arrays, as Aja's Array arguments arrive: each a C array
+// with one element per vertex. Missing normals are zero, texture
+// coordinates zero, and colors white.
+_Static_assert(sizeof(Vector3) == 3*sizeof(float), "Vector3 is three floats");
+_Static_assert(sizeof(Vector2) == 2*sizeof(float), "Vector2 is two floats");
+_Static_assert(sizeof(Color) == 4, "Color is four bytes");
+static uint64_t ar_mesh_arrays(int64_t n, const Vector3 *p, const Vector3 *normals, bool has_normals,
+                               const Vector2 *uv, bool has_uv, const Color *colors, bool has_colors) {
+    uint64_t key = ar_vertices(n);
     ArSlot *s = ar_get(key, AR_MESH);
-    if (!s || s->mesh.vboId || i < 0 || i >= s->mesh.vertexCount) return false;
+    if (!s) return 0;
     Mesh *m = &s->mesh;
-    m->vertices[3*i] = p.x; m->vertices[3*i+1] = p.y; m->vertices[3*i+2] = p.z;
-    m->normals[3*i] = normal.x; m->normals[3*i+1] = normal.y; m->normals[3*i+2] = normal.z;
-    m->texcoords[2*i] = uv.x; m->texcoords[2*i+1] = uv.y;
-    m->colors[4*i] = c.r; m->colors[4*i+1] = c.g; m->colors[4*i+2] = c.b; m->colors[4*i+3] = c.a;
-    return true;
+    memcpy(m->vertices, p, n*sizeof(Vector3));
+    if (has_normals) memcpy(m->normals, normals, n*sizeof(Vector3));
+    else memset(m->normals, 0, n*sizeof(Vector3));
+    if (has_uv) memcpy(m->texcoords, uv, n*sizeof(Vector2));
+    else memset(m->texcoords, 0, n*sizeof(Vector2));
+    if (has_colors) memcpy(m->colors, colors, n*sizeof(Color));
+    else memset(m->colors, 255, n*sizeof(Color));
+    UploadMesh(m, false);
+    if (!m->vboId) { ar_drop(key); return 0; }
+    return key;
 }
-static bool ar_upload(uint64_t key) {
-    ArSlot *s = ar_get(key, AR_MESH);
-    if (!s || s->mesh.vboId) return false;
-    UploadMesh(&s->mesh, false);
-    return s->mesh.vboId != NULL;
-}
-
 static uint64_t ar_shader(const char *vs, const char *fs, bool memory) {
     if (!*vs && !*fs) return 0;
     if (!*vs) vs = NULL;

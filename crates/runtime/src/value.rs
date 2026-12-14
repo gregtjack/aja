@@ -229,6 +229,10 @@ pub enum Value {
     ),
     /// A named struct with only scalar fields. No traced references.
     Inline(Shape, [u64; 3]),
+    /// A `Buffer` on the heap, which changes in place.
+    Buffer(Gc),
+    /// An `Array` on the heap: a frozen buffer.
+    Array(Gc),
 }
 
 impl Value {
@@ -303,6 +307,8 @@ impl Value {
             | Value::Cell(gc)
             | Value::Data(gc)
             | Value::List(gc)
+            | Value::Buffer(gc)
+            | Value::Array(gc)
             | Value::Map(gc)
             | Value::Set(gc)
             | Value::SortedMap(gc)
@@ -330,6 +336,8 @@ impl fmt::Debug for Value {
                 f.debug_tuple("Inline").field(shape).field(words).finish()
             }
             Value::List(gc) => write!(f, "List({gc})"),
+            Value::Buffer(gc) => write!(f, "Buffer({gc})"),
+            Value::Array(gc) => write!(f, "Array({gc})"),
             Value::Map(gc) => write!(f, "Map({gc})"),
             Value::Set(gc) => write!(f, "Set({gc})"),
             Value::SortedMap(gc) => write!(f, "SortedMap({gc})"),

@@ -735,12 +735,15 @@ impl Checker {
                 for p in params {
                     let supported = match &p.t {
                         Some(Type::String) => true,
+                        Some(Type::Named(n, args, _)) if n == "Array" && args.len() == 1 => {
+                            program.c_value(&args[0])
+                        }
                         Some(t) => program.c_value(t),
                         None => false,
                     };
                     if !supported {
                         self.error(TypeError::new("unsupported extern parameter", p.span)
-                            .help("use a number, bool, str, or a non-recursive struct of numbers, booleans and other such structs"));
+                            .help("use a number, bool, str, a non-recursive struct of numbers, booleans and other such structs, or an Array of numbers, booleans or such structs"));
                     }
                 }
                 if rtype
@@ -1225,10 +1228,10 @@ impl Checker {
         let t = self.expr(list);
         let i = self.expr(index);
         self.expect(&Ty::Int(IntKind::Int), &i, index.span, |_, f| {
-            format!("mismatched types: a list's index is an int, found {f}")
+            format!("mismatched types: an index is an int, found {f}")
         });
         match self.settle(&t) {
-            Ty::Named(n, args) if n == "List" => args[0].clone(),
+            Ty::Named(n, args) if n == "List" || n == "Buffer" || n == "Array" => args[0].clone(),
             Ty::Error | Ty::Never => Ty::Error,
             Ty::Var(_) => {
                 self.error(
@@ -1245,7 +1248,7 @@ impl Checker {
                 let shown = self.show(&other);
                 self.error(
                     TypeError::new(format!("{shown} can't be indexed"), list.span)
-                        .help("only lists can be indexed, as in `xs[0]`"),
+                        .help("only lists, buffers, and arrays can be indexed, as in `xs[0]`"),
                 );
                 Ty::Error
             }

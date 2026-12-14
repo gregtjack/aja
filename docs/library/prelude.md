@@ -71,6 +71,29 @@ iterators](../language/lists.md).
 | `iter()` | An `Iter` of the values |
 | `List::repeat(v, n)` | A list of `n` copies of `v` |
 
+## Buffers and arrays
+
+`Buffer<T>`: values side by side in memory that change in place. A buffer
+belongs to the task that made it. `Array<T>`: a frozen buffer, which never
+changes and can go to any task. See [Buffers and
+arrays](../language/lists.md#buffers-and-arrays).
+
+| Method | Gives |
+|--------|-------|
+| `Buffer::new()`, `Buffer::with_capacity(n)` | An empty buffer; the second with room for `n` values |
+| `Buffer::filled(v, n)`, `Buffer::from(list)` | A buffer of `n` copies of `v`, or of a list's values |
+| `b[i]`, `b.get(i)` | The value at `i`; stops the program, or gives `None`, if there isn't one |
+| `len()`, `is_empty()` | How many values it holds |
+| `push(v)`, `set(i, v)` | Adds `v` at the end; replaces the value at `i` |
+| `pop()` | Removes the last value and gives it, or `None` |
+| `truncate(n)`, `clear()` | Keeps the first `n` values; removes them all |
+| `extend(list)` | Adds a list's values at the end |
+| `freeze()` | Its values as an `Array`, leaving the buffer empty |
+| `to_list()` | A list of its values |
+| `Array::from(list)` | An array of a list's values |
+| `a[i]`, `a.get(i)`, `len()`, `is_empty()`, `to_list()` | As for a buffer |
+| `to_buffer()` | A new buffer holding a copy of its values |
+
 For lists of values that can be compared with `==`:
 
 | Method | Gives |

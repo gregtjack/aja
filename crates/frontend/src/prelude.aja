@@ -563,6 +563,145 @@ impl<T> IntoIter<T> for List<T> {
     }
 }
 
+// A sequence of values of one type that changes in place: `push`, `set`,
+// and `truncate` change the buffer itself, and every name for it sees the
+// change. Its values are kept side by side in memory; ints, floats, and
+// structs of numbers and bools take no heap objects of their own.
+//
+// A buffer belongs to the task that made it. A task can't be given one, or
+// sent one, while another task might change it: `freeze` it into an
+// `Array`, which never changes, to hand its values on. `b[i]` is the value
+// at index `i`, as for a list.
+native struct Buffer<T>;
+
+impl<T> Buffer<T> {
+    // An empty buffer.
+    pub native fn new() -> Buffer<T>;
+
+    // An empty buffer with room for `capacity` values before it grows.
+    pub native fn with_capacity(capacity: int) -> Buffer<T>;
+
+    // A buffer of `count` copies of `value`.
+    pub native fn filled(value: T, count: int) -> Buffer<T>;
+
+    // A buffer of the values of `values`.
+    pub native fn from(values: List<T>) -> Buffer<T>;
+
+    // How many values it holds.
+    pub native fn len(self) -> int;
+
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    // Add `value` at the end.
+    pub native fn push(self, value: T);
+
+    // Replace the value at `index` with `value`. Stops the program if
+    // `index` is out of range.
+    pub native fn set(self, index: int, value: T);
+
+    // Remove the last value and return it, or `None` if it is empty.
+    pub fn pop(self) -> Option<T> {
+        if self.len() == 0 {
+            None
+        } else {
+            Some(self.remove_last())
+        }
+    }
+
+    native fn remove_last(self) -> T;
+
+    // Keep only the first `len` values (all of them, if it has fewer).
+    pub native fn truncate(self, len: int);
+
+    // Remove every value.
+    pub fn clear(self) {
+        self.truncate(0);
+    }
+
+    // Add the values of `values` at the end.
+    pub native fn extend(self, values: List<T>);
+
+    // The value at `index`, or `None` if it is out of range.
+    pub fn get(self, index: int) -> Option<T> {
+        if 0 <= index && index < self.len() {
+            Some(self[index])
+        } else {
+            None
+        }
+    }
+
+    // Its values as an `Array`, which never changes and can be shared with
+    // other tasks. The values move rather than being copied, so this takes
+    // the same time however many there are, and leaves the buffer empty.
+    pub native fn freeze(self) -> Array<T>;
+
+    // A list of its values as they are now.
+    pub native fn to_list(self) -> List<T>;
+}
+
+impl<T> IntoIter<T> for Buffer<T> {
+    // The values in order, reading each when it is reached.
+    fn iter(self) -> Iter<T> {
+        var i = 0;
+        Iter::new(fn() -> Option<T> {
+            if i < self.len() {
+                i = i + 1;
+                Some(self[i - 1])
+            } else {
+                None
+            }
+        })
+    }
+}
+
+// A sequence of values of one type, side by side in memory, that never
+// changes: what `Buffer::freeze` makes. Like a list, it can be shared with
+// any task, and `a[i]` is the value at index `i`.
+native struct Array<T>;
+
+impl<T> Array<T> {
+    // An array of the values of `values`.
+    pub native fn from(values: List<T>) -> Array<T>;
+
+    // How many values it holds.
+    pub native fn len(self) -> int;
+
+    pub fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    // The value at `index`, or `None` if it is out of range.
+    pub fn get(self, index: int) -> Option<T> {
+        if 0 <= index && index < self.len() {
+            Some(self[index])
+        } else {
+            None
+        }
+    }
+
+    // A list of its values.
+    pub native fn to_list(self) -> List<T>;
+
+    // A new buffer holding a copy of its values, to change.
+    pub native fn to_buffer(self) -> Buffer<T>;
+}
+
+impl<T> IntoIter<T> for Array<T> {
+    fn iter(self) -> Iter<T> {
+        var i = 0;
+        Iter::new(fn() -> Option<T> {
+            if i < self.len() {
+                i = i + 1;
+                Some(self[i - 1])
+            } else {
+                None
+            }
+        })
+    }
+}
+
 // Methods for lists of values that can be compared with `==`.
 impl<T: Eq> List<T> {
     // Whether some value is equal to `value`.

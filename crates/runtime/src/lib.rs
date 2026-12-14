@@ -10,6 +10,7 @@
 pub mod ast {
     pub use aja_diagnostic::source::{Id, Location, Source, Span};
 }
+pub mod buffer;
 pub mod builtins;
 pub mod bytecode;
 pub use aja_diagnostic as diagnostic;

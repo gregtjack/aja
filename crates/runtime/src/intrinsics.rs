@@ -74,9 +74,10 @@ pub fn call<H: Host>(host: &mut H, f: Intrinsic, args: &[Value]) -> Outcome {
             // a list, or a call.
             if heap.reaches_cell(&Value::Fn(f)) {
                 return Outcome::Error(
-                    "cannot spawn this function: it can reach a `var` of the task \
-                     spawning it, and a `var` belongs to one task (give the task copies \
-                     of what it needs, made with `let`)"
+                    "cannot spawn this function: it can reach a `var` or a `Buffer` of \
+                     the task spawning it, and those belong to one task (give the task \
+                     copies of what it needs, made with `let`, or `Buffer::freeze` a \
+                     buffer into an `Array`)"
                         .to_string(),
                 );
             }
@@ -254,8 +255,9 @@ pub fn channel_op(table: &Table, tasks: &mut impl Tasks, f: Intrinsic, args: &[V
             }
             if table.reaches_cell(&value) {
                 return Outcome::Error(
-                    "cannot send this value: it can reach a `var` of the task sending it, \
-                     and a `var` belongs to one task (send a copy, made with `let`)"
+                    "cannot send this value: it can reach a `var` or a `Buffer` of the \
+                     task sending it, and those belong to one task (send a copy, made \
+                     with `let`, or `Buffer::freeze` a buffer into an `Array`)"
                         .to_string(),
                 );
             }

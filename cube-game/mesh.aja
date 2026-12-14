@@ -1,5 +1,5 @@
 import std::raylib;
-import std::raylib::{Color, Model, Vertex, vec2, vec3, rgb};
+import std::raylib::{Color, Model, Vector3, vec3, rgb};
 import world::{Cell, cell, sample, SIDE, HEIGHT, AIR};
 
 pub fn palette() -> List<Color> {
@@ -42,18 +42,28 @@ fn shaded(base: Color, shade: float) -> Color {
     if shade == 0.0 { base } else { raylib::ColorBrightness(base, -0.15 * shade) }
 }
 
-fn vertex(p: Cell, d: Cell, corner: int, base: Color, shade: int) -> Vertex {
+// A chunk's triangles, three vertices each, as arrays of their attributes.
+// Arrays never change, so the mesher's task can hand them to the renderer.
+pub struct Geometry { pub positions: Array<Vector3>, pub normals: Array<Vector3>, pub colors: Array<Color> }
+
+fn corner_at(p: Cell, corner: int) -> Vector3 {
     let x = p.x + (corner & 1);
     let y = p.y + ((corner >> 1) & 1);
     let z = p.z + (corner >> 2);
-    let color = shaded(base, shade.to_float());
-    Vertex { position: vec3(x.to_float(), y.to_float(), z.to_float()),
-        normal: vec3(d.x.to_float(), d.y.to_float(), d.z.to_float()), uv: vec2(0.0, 0.0), color }
+    vec3(x.to_float(), y.to_float(), z.to_float())
 }
 
-pub fn triangles(grid: List<int>, colors: List<Color>) -> List<Vertex> {
+pub fn triangles(grid: List<int>, colors: List<Color>) -> Geometry {
     let sides = faces();
-    var vertices: List<Vertex> = [];
+    let positions: Buffer<Vector3> = Buffer::new();
+    let normals: Buffer<Vector3> = Buffer::new();
+    let tints: Buffer<Color> = Buffer::new();
+    // Every vertex of a face shares its normal.
+    let add = fn(p: Vector3, normal: Vector3, color: Color) {
+        positions.push(p);
+        normals.push(normal);
+        tints.push(color);
+    };
     for z in 0..SIDE {
         for x in 0..SIDE {
             for y in 0..HEIGHT {
@@ -81,34 +91,42 @@ pub fn triangles(grid: List<int>, colors: List<Color>) -> List<Vertex> {
                     let ao1 = occlusion(grid, outside, d, corners[1]);
                     let ao2 = occlusion(grid, outside, d, corners[2]);
                     let ao3 = occlusion(grid, outside, d, corners[3]);
-                    let a = vertex(p, d, corners[0], color, ao0);
-                    let b = vertex(p, d, corners[1], color, ao1);
-                    let c = vertex(p, d, corners[2], color, ao2);
-                    let e = vertex(p, d, corners[3], color, ao3);
+                    let n = vec3(d.x.to_float(), d.y.to_float(), d.z.to_float());
+                    let a = corner_at(p, corners[0]);
+                    let b = corner_at(p, corners[1]);
+                    let c = corner_at(p, corners[2]);
+                    let e = corner_at(p, corners[3]);
+                    let ca = shaded(color, ao0.to_float());
+                    let cb = shaded(color, ao1.to_float());
+                    let cc = shaded(color, ao2.to_float());
+                    let ce = shaded(color, ao3.to_float());
                     // A planar gradient gives the same result on either diagonal.
                     // Otherwise use the mean at the center so neither diagonal
                     // stretches one corner's shade across the entire face.
-                    vertices = if ao0 + ao2 == ao1 + ao3 {
-                        vertices.push(a).push(b).push(c).push(a).push(c).push(e)
+                    if ao0 + ao2 == ao1 + ao3 {
+                        add(a, n, ca); add(b, n, cb); add(c, n, cc);
+                        add(a, n, ca); add(c, n, cc); add(e, n, ce);
                     } else {
                         let mean = (ao0 + ao1 + ao2 + ao3).to_float() * 0.25;
-                        let center = vec3((a.position.x + c.position.x) * 0.5,
-                            (a.position.y + c.position.y) * 0.5,
-                            (a.position.z + c.position.z) * 0.5);
-                        let mid = Vertex { position: center, color: shaded(color, mean), ..a };
-                        vertices.push(a).push(b).push(mid).push(b).push(c).push(mid)
-                            .push(c).push(e).push(mid).push(e).push(a).push(mid)
-                    };
+                        let mid = vec3((a.x + c.x) * 0.5, (a.y + c.y) * 0.5, (a.z + c.z) * 0.5);
+                        let cm = shaded(color, mean);
+                        add(a, n, ca); add(b, n, cb); add(mid, n, cm);
+                        add(b, n, cb); add(c, n, cc); add(mid, n, cm);
+                        add(c, n, cc); add(e, n, ce); add(mid, n, cm);
+                        add(e, n, ce); add(a, n, ca); add(mid, n, cm);
+                    }
                 }
             }
         }
     }
-    vertices
+    Geometry { positions: positions.freeze(), normals: normals.freeze(), colors: tints.freeze() }
 }
 
-// GPU resources belong to the render task.
-pub fn upload(vertices: List<Vertex>, shader: raylib::Shader) -> Model {
-    let model = raylib::LoadModelFromMesh(raylib::MeshFromTriangles(vertices));
+// GPU resources belong to the render task. Each attribute array is copied
+// to the GPU in one call.
+pub fn upload(g: Geometry, shader: raylib::Shader) -> Model {
+    let mesh = raylib::MeshFromArrays(g.positions, g.normals, Array::from([]), g.colors);
+    let model = raylib::LoadModelFromMesh(mesh);
     assert(raylib::IsModelValid(model));
     assert(raylib::SetModelShader(model, shader));
     model

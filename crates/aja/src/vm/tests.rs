@@ -4675,3 +4675,169 @@ fn main() -> int {
     // 1000 + 33 + (34 + 33) + 2 + 33 + 33
     assert_eq!(value(src), "Int(1168)");
 }
+
+#[test]
+fn buffers_change_in_place_and_freeze_into_arrays() {
+    assert_eq!(
+        main_value(
+            "bool",
+            "let b = Buffer::new();
+             let alias = b;
+             for i in 0..5 { b.push(i * 10); }
+             alias.set(0, -1);
+             assert(b[0] == -1 && b.len() == 5 && b.get(5) == None && b.get(4) == Some(40));
+             assert(b.pop() == Some(40) && b.len() == 4);
+             b.extend([7, 8]);
+             b.truncate(5);
+             let frozen = b.freeze();
+             assert(b.is_empty() && b.pop() == None);
+             b.push(99);
+             assert(frozen.len() == 5 && b.len() == 1);
+             var sum = 0;
+             for x in frozen { sum = sum + x; }
+             assert(sum == -1 + 10 + 20 + 30 + 7);
+             assert(frozen == Array::from([-1, 10, 20, 30, 7]) && frozen < Array::from([0]));
+             let copy = frozen.to_buffer();
+             copy.set(0, 5);
+             assert(frozen[0] == -1 && copy[0] == 5 && copy != frozen.to_buffer() && copy == copy);
+             frozen.to_list() == [-1, 10, 20, 30, 7] && copy.to_list()[0] == 5"
+        ),
+        "Bool(true)"
+    );
+    assert_eq!(
+        failure("fn main() { let b = Buffer::filled(0.5, 3); b.set(3, 1.0); }"),
+        "index 3 is out of range for a buffer of length 3"
+    );
+    assert_eq!(
+        failure("fn main() { let a = Array::from([true]); let x = a[-1]; }"),
+        "index -1 is out of range for an array of length 1"
+    );
+    assert_eq!(
+        failure("fn main() { let b: Buffer<int> = Buffer::filled(0, -2); }"),
+        "Buffer::filled was given a negative count, -2"
+    );
+}
+
+#[test]
+fn buffers_of_numbers_and_packed_structs_hold_no_heap_objects() {
+    let (vm, result) = run_vm(
+        "struct Vec3 { x: float, y: float, z: float }
+         struct Color { r: u8, g: u8, b: u8, a: u8 }
+         fn main() -> List<Array<Vec3>> {
+             let ints = Buffer::with_capacity(2);
+             let floats = Buffer::new();
+             let points = Buffer::new();
+             let colors: Buffer<Color> = Buffer::new();
+             for i in 0..100 {
+                 ints.push(i);
+                 floats.push(i.to_float());
+                 points.push(Vec3 { x: i.to_float(), y: 0.5, z: -0.0 });
+                 colors.push(Color { r: 1, g: 2, b: 3, a: i.wrap_to_u8() });
+             }
+             assert(ints[99] == 99 && floats[50] == 50.0 && points[7].x == 7.0 && colors[3].a == 3);
+             [points.freeze(), Array::from([Vec3 { x: 1.0, y: 2.0, z: 3.0 }])]
+         }",
+    );
+    let Value::List(list) = result.unwrap() else {
+        panic!()
+    };
+    for array in vm.heap.list(list).iter() {
+        let Value::Array(gc) = array else {
+            panic!("{array:?}")
+        };
+        let elements = vm.heap.elements(*gc);
+        assert!(elements.iter().all(|v| v.handle().is_none()));
+    }
+    let Value::Array(points) = vm.heap.list(list).get(0).unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        vm.heap.display(&vm.heap.elements(*points).get(2)),
+        "Vec3 { x: 2.0, y: 0.5, z: -0.0 }"
+    );
+    let ints = run_vm(
+        "fn main() -> Array<int> { let b = Buffer::new(); b.push(1); b.push(2); b.freeze() }",
+    );
+    let (vm, Ok(Value::Array(gc))) = ints else {
+        panic!()
+    };
+    assert!(matches!(vm.heap.elements(gc), aja_runtime::buffer::Elements::Ints(v) if v == &[1, 2]));
+    assert_eq!(vm.heap.repr(&Value::Array(gc)), "Array[1, 2]");
+}
+
+#[test]
+fn a_buffer_stays_with_its_task_but_its_array_can_go() {
+    for stress in [false, true] {
+        let msg = std_failure(
+            "import std::task;
+             fn main() {
+                 let b: Buffer<int> = Buffer::new();
+                 task::scope(fn(s) { s.spawn(fn() { b.push(1); }); });
+             }",
+            stress,
+        );
+        assert!(
+            msg.starts_with("cannot spawn this function: it can reach a `var` or a `Buffer`"),
+            "{msg}"
+        );
+        // Inside an array or a list, still.
+        let msg = std_failure(
+            "import std::channel;
+             fn main() {
+                 let (tx, rx) = channel::new(1);
+                 let _ = tx.send(Array::from([Buffer::from([1])]));
+             }",
+            stress,
+        );
+        assert!(
+            msg.starts_with("cannot send this value: it can reach a `var` or a `Buffer`"),
+            "{msg}"
+        );
+    }
+    assert_eq!(
+        std_value(
+            "import std::task;
+             import std::channel;
+             fn main() -> int {
+                 let (tx, rx) = channel::new(4);
+                 task::scope(fn(s) {
+                     for t in 0..4 {
+                         s.spawn(fn() {
+                             let b = Buffer::new();
+                             for i in 0..1000 { b.push(t * 1000 + i); }
+                             let _ = tx.send(b.freeze());
+                         });
+                     }
+                 });
+                 tx.close();
+                 var total = 0;
+                 for a in rx { for x in a { total = total + x; } }
+                 total
+             }"
+        ),
+        (0..4000i64).sum::<i64>().to_string()
+    );
+}
+
+#[test]
+fn buffers_are_checked_like_the_sequences_they_are() {
+    assert_eq!(
+        std_errors(
+            "import std::collections::{Set};
+             fn main() { let s: Set<Buffer<int>> = Set::new(); }"
+        )[0],
+        "type 'std::collections::Set' needs its type argument 'T' to be Hash, but Buffer<int> isn't"
+    );
+    assert_eq!(
+        std_errors(
+            "fn main() { let b: Buffer<int> = Buffer::new(); b.push(1.5); let x: float = b[0]; }"
+        )
+        .len(),
+        2
+    );
+    assert!(std_errors(
+        "import std::collections::{Set};
+         fn main() { let s: Set<Array<int>> = Set::new(); }"
+    )
+    .is_empty());
+}

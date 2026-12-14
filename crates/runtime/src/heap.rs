@@ -43,6 +43,7 @@ use std::{
 };
 
 use super::{
+    buffer::Elements,
     bytecode::{Layout, Proto},
     hamt::Hamt,
     list::List,
@@ -93,6 +94,11 @@ enum Obj {
     /// A list. It never changes after it is made, but shares parts with
     /// the lists made from it.
     List(List),
+    /// A `Buffer`: elements that change in place. Only the task that made
+    /// it uses it, until it finishes (see [`Table::reaches_cell`]).
+    Buffer(Elements),
+    /// An `Array`: a frozen buffer, which never changes.
+    Array(Elements),
     /// A `std::collections::Map`, which never changes after it is made.
     Map(Hamt),
     /// A `std::collections::Set`: a map whose values are all `void`.
@@ -171,6 +177,7 @@ impl Obj {
                 Obj::Data(_, fields) => fields.len() * size_of::<Value>(),
                 Obj::Str(s) => s.terminated.len(),
                 Obj::List(l) => l.unshared_bytes(),
+                Obj::Buffer(e) | Obj::Array(e) => e.bytes(),
                 Obj::Map(m) | Obj::Set(m) => m.unshared_bytes(),
                 Obj::SortedMap(t) | Obj::SortedSet(t) => t.unshared_bytes(),
                 Obj::Scope(_) => size_of::<ScopeState>(),
@@ -245,7 +252,10 @@ impl Table {
             }
             let mut add = |v: &Value| work.extend(v.handle());
             match self.get(gc) {
-                Obj::Cell(_) => return true,
+                // A buffer changes in place, so it belongs to one task,
+                // as a `var` does.
+                Obj::Cell(_) | Obj::Buffer(_) => return true,
+                Obj::Array(e) => e.values().iter().for_each(&mut add),
                 Obj::Closure(c) => c.upvalues.iter().for_each(&mut add),
                 Obj::Data(_, fields) => fields.iter().for_each(&mut add),
                 Obj::List(l) => {
@@ -361,6 +371,14 @@ impl Table {
         Ok(s.terminated.as_ptr().cast())
     }
 
+    /// The elements of a buffer or an array.
+    pub fn elements(&self, gc: Gc) -> &Elements {
+        match self.get(gc) {
+            Obj::Buffer(e) | Obj::Array(e) => e,
+            _ => panic!("internal error: object {gc} is not a buffer or array"),
+        }
+    }
+
     pub fn list(&self, gc: Gc) -> &List {
         match self.get(gc) {
             Obj::List(l) => l,
@@ -430,6 +448,14 @@ impl Table {
                     work.extend(lx.iter().cloned().zip(ly.iter().cloned()));
                     true
                 }
+                (Value::Array(x), Value::Array(y)) => {
+                    let (ex, ey) = (self.elements(*x), self.elements(*y));
+                    if ex.len() != ey.len() {
+                        return false;
+                    }
+                    work.extend(ex.iter().zip(ey.iter()));
+                    true
+                }
                 (Value::Map(x), Value::Map(y)) | (Value::Set(x), Value::Set(y)) => {
                     // Equal maps can have differently shaped tries, so each
                     // key of one is looked up in the other.
@@ -466,8 +492,10 @@ impl Table {
                     true
                 }
                 (Value::Void, Value::Void) => true,
-                // A scope or task is equal only to itself.
-                (Value::Scope(x), Value::Scope(y))
+                // A scope or task is equal only to itself, as is a buffer,
+                // which changes.
+                (Value::Buffer(x), Value::Buffer(y))
+                | (Value::Scope(x), Value::Scope(y))
                 | (Value::Task(x), Value::Task(y))
                 | (Value::Channel(x), Value::Channel(y)) => x == y,
                 // The type checker only allows `==` on types made of the above.
@@ -535,7 +563,20 @@ impl Table {
                 (Value::Str(x), Value::Str(y)) if x == y => Ordering::Equal,
                 // UTF-8 bytes sort in the order of the code points they encode.
                 (Value::Str(x), Value::Str(y)) => self.str(*x).cmp(self.str(*y)),
-                (Value::List(x), Value::List(y)) if x == y => Ordering::Equal,
+                (Value::List(x), Value::List(y)) | (Value::Array(x), Value::Array(y)) if x == y => {
+                    Ordering::Equal
+                }
+                (Value::Array(x), Value::Array(y)) => {
+                    let (ex, ey) = (self.elements(*x), self.elements(*y));
+                    work.push(Work::Lengths(ex.len(), ey.len()));
+                    let pairs: Vec<Work> = ex
+                        .iter()
+                        .zip(ey.iter())
+                        .map(|(x, y)| Work::Values(x, y))
+                        .collect();
+                    work.extend(pairs.into_iter().rev());
+                    Ordering::Equal
+                }
                 (Value::List(x), Value::List(y)) => {
                     let (lx, ly) = (self.list(*x), self.list(*y));
                     work.push(Work::Lengths(lx.len(), ly.len()));
@@ -616,6 +657,12 @@ impl Table {
                     h.write_usize(list.len());
                     let values: Vec<Value> = list.iter().cloned().collect();
                     work.extend(values.into_iter().rev());
+                }
+                Value::Array(gc) => {
+                    let e = self.elements(*gc);
+                    h.write_u8(10);
+                    h.write_usize(e.len());
+                    work.extend(e.iter().rev());
                 }
                 Value::Map(gc) | Value::Set(gc) => {
                     let m = self.hamt(*gc);
@@ -728,6 +775,23 @@ impl Table {
                             }
                         }
                         stack.extend(items.into_iter().rev());
+                        continue;
+                    }
+                    Value::Buffer(gc) | Value::Array(gc) => {
+                        // Elements kept unboxed have no value to point at,
+                        // so they are shown here.
+                        out.push_str(if matches!(value, Value::Buffer(_)) {
+                            "Buffer["
+                        } else {
+                            "Array["
+                        });
+                        for (i, v) in self.elements(*gc).iter().enumerate() {
+                            if i > 0 {
+                                out.push_str(", ");
+                            }
+                            out.push_str(&self.show(&v, true));
+                        }
+                        out.push(']');
                         continue;
                     }
                     Value::List(gc) => {
@@ -1023,6 +1087,32 @@ impl Heap {
         }))
     }
 
+    pub fn alloc_buffer(&mut self, elements: Elements) -> Gc {
+        self.alloc(Obj::Buffer(elements))
+    }
+
+    pub fn alloc_array(&mut self, elements: Elements) -> Gc {
+        self.alloc(Obj::Array(elements))
+    }
+
+    /// Change the elements of buffer `gc`, counting what they grow by
+    /// towards the next collection.
+    pub fn change_buffer<T>(&mut self, gc: Gc, f: impl FnOnce(&mut Elements) -> T) -> T {
+        let Obj::Buffer(e) = self.get_mut(gc) else {
+            panic!("internal error: object {gc} is not a buffer");
+        };
+        let before = e.bytes();
+        let out = f(e);
+        let grew = e.bytes().saturating_sub(before);
+        if grew > 0 {
+            self.bytes += grew;
+            if self.bytes >= COUNT_EVERY {
+                self.count();
+            }
+        }
+        out
+    }
+
     pub fn alloc_list(&mut self, list: List) -> Gc {
         self.alloc(Obj::List(list))
     }
@@ -1201,6 +1291,9 @@ impl Heap {
                 Obj::Closure(c) => work.extend(c.upvalues.iter().filter_map(Value::handle)),
                 Obj::Cell(v) => work.extend(v.handle()),
                 Obj::Data(_, fields) => work.extend(fields.iter().filter_map(Value::handle)),
+                Obj::Buffer(e) | Obj::Array(e) => {
+                    work.extend(e.values().iter().filter_map(Value::handle))
+                }
                 Obj::Str(_)
                 | Obj::Scope(_)
                 | Obj::List(_)

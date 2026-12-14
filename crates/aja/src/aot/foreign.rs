@@ -25,6 +25,9 @@ pub enum Kind {
     Bool,
     Str,
     Struct,
+    /// An `Array`: in the flattened parameters, a pointer to its elements'
+    /// leaves, followed by an `Int`, their number.
+    Array,
     Void,
 }
 
@@ -36,6 +39,7 @@ impl Kind {
             Type::Bool => Self::Bool,
             Type::Float => Self::Float,
             Type::String => Self::Str,
+            Type::Named(name, ..) if name == "Array" => Self::Array,
             Type::Named(..) => Self::Struct,
             Type::Void => Self::Void,
             _ => unreachable!("checked C binding"),
@@ -48,6 +52,7 @@ impl Kind {
             Self::UInt => "uint64_t",
             Self::Float => "double",
             Self::Str => "const char *",
+            Self::Array => "const AjaWord *",
             Self::Void | Self::Struct => "void",
         }
     }
@@ -57,6 +62,7 @@ impl Kind {
             Self::UInt => 'u',
             Self::Float => 'f',
             Self::Str => 's',
+            Self::Array => 'a',
             Self::Int | Self::Bool => 'i',
             _ => unreachable!("a word holds a scalar"),
         }
@@ -103,18 +109,96 @@ fn scalar(t: &Type) -> (&'static str, char) {
     }
 }
 
+/// The C type of an `Array`'s elements of type `t`.
+fn c_type_of(t: &Type) -> String {
+    match t {
+        Type::Named(id, _, _) => id.rsplit("::").next().unwrap().to_string(),
+        t => scalar(t).0.to_string(),
+    }
+}
+
+/// How many scalar leaves a value of type `t` has.
+fn leaves(t: &Type, program: &Program) -> usize {
+    match t {
+        Type::Named(id, _, _) => program
+            .c_fields(id)
+            .expect("checked C struct")
+            .iter()
+            .map(|f| leaves(&f.t, program))
+            .sum(),
+        _ => 1,
+    }
+}
+
+/// A C initializer for a value of type `t` from the leaves `aja_w[*next]`
+/// on: one element of an `Array`.
+fn element(t: &Type, program: &Program, next: &mut usize) -> String {
+    if let Type::Named(id, _, _) = t {
+        let fields = program.c_fields(id).expect("checked C struct");
+        let init = fields
+            .iter()
+            .map(|f| format!(".{} = {}", f.name, element(&f.t, program, next)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return format!("{{{init}}}");
+    }
+    let (ty, member) = scalar(t);
+    let i = *next;
+    *next += 1;
+    format!("({ty})aja_w[{i}].{member}")
+}
+
+/// What a C call needs around it: the arrays its `Array` arguments are
+/// copied into, field by field, and freeing them afterwards.
+#[derive(Default)]
+struct Around {
+    setup: String,
+    cleanup: String,
+}
+
 fn input(
     t: &Type,
     program: &Program,
     params: &mut Vec<Kind>,
     plan: &mut Vec<Input>,
     direct: bool,
+    around: &mut Around,
 ) -> String {
     let kind = Kind::of(t);
     plan.push(Input {
         kind,
         fields: Vec::new(),
     });
+    if let (Kind::Array, Type::Named(_, args, _)) = (kind, t) {
+        let item = &args[0];
+        let n = params.len();
+        params.push(Kind::Array);
+        params.push(Kind::Int);
+        let (ptr, count) = if direct {
+            (format!("aja_arg_{n}"), format!("aja_arg_{}", n + 1))
+        } else {
+            (format!("aja_in[{n}].a"), format!("aja_in[{}].i", n + 1))
+        };
+        let ty = c_type_of(item);
+        let init = element(item, program, &mut 0);
+        let init = match item {
+            Type::Named(..) => format!("({ty}){init}"),
+            _ => init,
+        };
+        let stride = leaves(item, program);
+        writeln!(
+            around.setup,
+            "  size_t aja_len_{n} = (size_t){count};\n  \
+             {ty} *aja_arr_{n} = malloc(aja_len_{n} ? aja_len_{n} * sizeof({ty}) : 1);\n  \
+             if (!aja_arr_{n}) abort();\n  \
+             for (size_t aja_i = 0; aja_i < aja_len_{n}; aja_i++) {{\n    \
+             const AjaWord *aja_w = {ptr} + aja_i * {stride};\n    \
+             aja_arr_{n}[aja_i] = {init};\n  }}"
+        )
+        .unwrap();
+        writeln!(around.cleanup, "  free(aja_arr_{n});").unwrap();
+        return format!("aja_arr_{n}");
+    }
     if let Type::Named(id, _, _) = t {
         let fields = program.c_fields(id).expect("checked C struct");
         let children = &mut plan.last_mut().unwrap().fields;
@@ -124,7 +208,7 @@ fn input(
                 format!(
                     ".{} = {}",
                     f.name,
-                    input(&f.t, program, params, children, direct)
+                    input(&f.t, program, params, children, direct, around)
                 )
             })
             .collect::<Vec<_>>()
@@ -195,13 +279,14 @@ impl Binding {
         let make_call = |direct| {
             let mut flat = Vec::new();
             let mut plan = Vec::new();
+            let mut around = Around::default();
             let args = params
                 .iter()
                 .map(|p| {
                     let t = p.t.as_ref().unwrap();
-                    let value = input(t, program, &mut flat, &mut plan, direct);
+                    let value = input(t, program, &mut flat, &mut plan, direct, &mut around);
                     match t {
-                        Type::Named(id, _, _) => {
+                        Type::Named(id, _, _) if id != "Array" => {
                             format!("({}){value}", id.rsplit("::").next().unwrap())
                         }
                         _ => value,
@@ -209,9 +294,9 @@ impl Binding {
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            (format!("{symbol}({args})"), flat, plan)
+            (format!("{symbol}({args})"), flat, plan, around)
         };
-        let (mut call, flat, plan) = make_call(true);
+        let (mut call, flat, plan, around) = make_call(true);
         let n = flat.len();
         let mut body = String::new();
         let direct = if n <= MAX_DIRECT_WORDS && output.words <= MAX_DIRECT_WORDS {
@@ -235,19 +320,23 @@ impl Binding {
                 decl.join(", ")
             )
             .unwrap();
+            body.push_str(&around.setup);
             match result {
-                None | Some(Type::Void) => writeln!(body, "  {call};").unwrap(),
+                None | Some(Type::Void) => {
+                    writeln!(body, "  {call};").unwrap();
+                    body.push_str(&around.cleanup);
+                }
                 Some(Type::Named(id, _, _)) => {
                     let ty = id.rsplit("::").next().unwrap();
                     writeln!(body, "  {ty} aja_result = {call};").unwrap();
+                    body.push_str(&around.cleanup);
                     body.push_str(&output.code);
                 }
-                Some(t) => writeln!(
-                    body,
-                    "  {} aja_result = {call}; return aja_result;",
-                    scalar(t).0
-                )
-                .unwrap(),
+                Some(t) => {
+                    writeln!(body, "  {} aja_result = {call};", scalar(t).0).unwrap();
+                    body.push_str(&around.cleanup);
+                    body.push_str("  return aja_result;\n");
+                }
             }
             body.push_str("}\n");
             call = format!("aja_direct_{slot}({})", forwarded.join(", "));
@@ -258,26 +347,36 @@ impl Binding {
                 output_words: output.words,
             }))
         } else {
-            call = make_call(false).0;
             None
         };
+        // Without a direct bridge to forward to, the uniform one copies the
+        // arrays itself.
+        let around = match direct {
+            Some(_) => Around::default(),
+            None => {
+                let (indirect, _, _, around) = make_call(false);
+                call = indirect;
+                around
+            }
+        };
+        let (setup, cleanup) = (&around.setup, &around.cleanup);
         let generic = match result {
-            None | Some(Type::Void) => format!("{call}; return 'v';"),
+            None | Some(Type::Void) => format!("{call};\n{cleanup}  return 'v';"),
             Some(Type::Named(..)) if direct.is_some() => format!(
                 "if (aja_capacity < {}) return 0;\n  {call}; return 'd';",
                 output.words
             ),
             Some(Type::Named(id, _, _)) => {
                 let ty = id.rsplit("::").next().unwrap();
-                format!("if (aja_capacity < {}) return 0;\n  {ty} aja_result = {call};\n{}  return 'd';", output.words, output.code)
+                format!("if (aja_capacity < {}) return 0;\n  {ty} aja_result = {call};\n{cleanup}{}  return 'd';", output.words, output.code)
             }
             Some(t) => {
                 let (ty, member) = scalar(t);
                 let tag = if *t == Type::Bool { 'b' } else { member };
-                format!("{ty} aja_result = {call}; aja_out->{member} = aja_result; return '{tag}';")
+                format!("{ty} aja_result = {call};\n{cleanup}  aja_out->{member} = aja_result; return '{tag}';")
             }
         };
-        writeln!(body,"uint32_t aja_bridge_{slot}(const AjaWord *aja_in, size_t aja_count, AjaWord *aja_out, size_t aja_capacity) {{\n  if (aja_count != {n}) return 0;\n  {generic}\n}}").unwrap();
+        writeln!(body,"uint32_t aja_bridge_{slot}(const AjaWord *aja_in, size_t aja_count, AjaWord *aja_out, size_t aja_capacity) {{\n  if (aja_count != {n}) return 0;\n{setup}  {generic}\n}}").unwrap();
         Self {
             slot,
             direct,
@@ -289,7 +388,7 @@ impl Binding {
 }
 
 pub fn source(bindings: &[Binding]) -> String {
-    let mut c = String::from("#include <stdint.h>\n#include <stddef.h>\n");
+    let mut c = String::from("#include <stdint.h>\n#include <stddef.h>\n#include <stdlib.h>\n");
     let mut headers = std::collections::HashSet::new();
     for b in bindings {
         if headers.insert(&b.header) {
@@ -301,7 +400,7 @@ pub fn source(bindings: &[Binding]) -> String {
             }
         }
     }
-    c.push_str("typedef union { int64_t i; uint64_t u; double f; const char *s; } AjaWord;\n");
+    c.push_str("typedef union AjaWord { int64_t i; uint64_t u; double f; const char *s; const union AjaWord *a; } AjaWord;\n");
     for b in bindings {
         c.push_str(&b.body);
     }

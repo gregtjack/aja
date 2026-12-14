@@ -277,7 +277,7 @@ fn direct_signature(module: &ObjectModule, plan: &Direct) -> Signature {
     sig.params.extend(plan.params.iter().map(|kind| {
         AbiParam::new(match kind {
             Kind::Float => F64,
-            Kind::Str => ptr,
+            Kind::Str | Kind::Array => ptr,
             Kind::Int | Kind::UInt | Kind::Bool => I64,
             _ => unreachable!("flattened C parameter"),
         })
@@ -293,6 +293,7 @@ struct Runtime {
     call: FuncId,
     c_fields: FuncId,
     c_string: FuncId,
+    c_array: FuncId,
     c_result: FuncId,
     new_cell: FuncId,
     get_cell: FuncId,
@@ -334,6 +335,7 @@ impl Runtime {
             call: import("aja_rt_call", &[p, p, I64, p, I64, p], &[p])?,
             c_fields: import("aja_rt_c_fields", &[p, p, p], &[])?,
             c_string: import("aja_rt_c_string", &[p, p], &[p])?,
+            c_array: import("aja_rt_c_array", &[p, p, I64, p], &[p])?,
             c_result: import("aja_rt_c_result", &[p, p, p, p], &[I64])?,
             new_cell: import("aja_rt_new_cell", &[p, p, p, p], &[])?,
             get_cell: import("aja_rt_get_cell", &[p, p, p], &[])?,
@@ -544,6 +546,7 @@ struct RuntimeRefs {
     call: FuncRef,
     c_fields: FuncRef,
     c_string: FuncRef,
+    c_array: FuncRef,
     c_result: FuncRef,
     new_cell: FuncRef,
     get_cell: FuncRef,
@@ -595,6 +598,10 @@ struct FnCx<'a, 'b> {
     /// Where direct C calls have the runtime copy their struct arguments'
     /// fields: each struct, nested ones included, gets its own place.
     c_fields: Option<StackSlot>,
+    /// Where the runtime writes the length of an `Array` argument.
+    c_count: Option<StackSlot>,
+    /// Whether the C call being made has had an `Array` argument yet.
+    c_array_seen: bool,
     /// The block that returns because the task was cancelled, if any
     /// instruction needs it.
     stopped: Option<Block>,
@@ -626,6 +633,7 @@ impl<'a, 'b> FnCx<'a, 'b> {
             call: m.declare_func_in_func(r.call, func),
             c_fields: m.declare_func_in_func(r.c_fields, func),
             c_string: m.declare_func_in_func(r.c_string, func),
+            c_array: m.declare_func_in_func(r.c_array, func),
             c_result: m.declare_func_in_func(r.c_result, func),
             new_cell: m.declare_func_in_func(r.new_cell, func),
             get_cell: m.declare_func_in_func(r.get_cell, func),
@@ -674,6 +682,8 @@ impl<'a, 'b> FnCx<'a, 'b> {
             known: HashMap::new(),
             c_output: None,
             c_fields: None,
+            c_count: None,
+            c_array_seen: false,
             stopped: None,
         };
         fc.body()?;
@@ -1662,6 +1672,29 @@ impl<'a, 'b> FnCx<'a, 'b> {
                     self.exit_if(failed, Exit::At, ip);
                     ptr
                 }
+                Kind::Array => {
+                    let obj = self.b.ins().iadd_imm_s(base, offset as i64);
+                    let slot = *self.c_count.get_or_insert_with(|| {
+                        self.b.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            8,
+                            3,
+                        ))
+                    });
+                    let ptr_ty = self.ptr();
+                    let count_at = self.b.ins().stack_addr(ptr_ty, slot, 0);
+                    let first = self.b.ins().iconst(I64, i64::from(!self.c_array_seen));
+                    self.c_array_seen = true;
+                    let call = self
+                        .b
+                        .ins()
+                        .call(self.runtime.c_array, &[self.rt, obj, first, count_at]);
+                    let ptr = self.b.inst_results(call)[0];
+                    let failed = self.b.ins().icmp_imm_s(IntCC::Equal, ptr, 0);
+                    self.exit_if(failed, Exit::At, ip);
+                    args.push(ptr);
+                    self.b.ins().load(I64, mem(), count_at, 0)
+                }
                 Kind::Bool => {
                     let v = self.b.ins().load(I8, mem(), base, offset + BOOL_OFFSET);
                     self.b.ins().uextend(I64, v)
@@ -1718,6 +1751,7 @@ impl<'a, 'b> FnCx<'a, 'b> {
             let ptr = self.ptr();
             self.b.ins().stack_addr(ptr, slot, 0)
         });
+        self.c_array_seen = false;
         self.c_args(ip, window, &plan.args, scratch, &mut 0, &mut args);
         let call = self.b.ins().call(f, &args);
         match plan.result {
@@ -1737,7 +1771,7 @@ impl<'a, 'b> FnCx<'a, 'b> {
             Kind::Bool => self.set_bool(callee, self.b.inst_results(call)[0]),
             Kind::Int => self.set_int(callee, self.b.inst_results(call)[0]),
             Kind::UInt => self.set_uint(callee, self.b.inst_results(call)[0]),
-            Kind::Str => unreachable!(),
+            Kind::Str | Kind::Array => unreachable!(),
         }
         true
     }

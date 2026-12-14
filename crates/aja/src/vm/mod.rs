@@ -788,9 +788,8 @@ impl Vm {
                     let Value::Int(i) = reg!(index) else {
                         internal_error("Int", &reg!(index));
                     };
-                    let items = self.heap.list(get!(List, list));
-                    match native::in_range(i, items.len()) {
-                        Ok(i) => reg!(dst) = items.get(i).unwrap().clone(),
+                    match native::index(&self.heap, &reg!(list), i) {
+                        Ok(v) => reg!(dst) = v,
                         Err(msg) => throw!(msg),
                     }
                 }

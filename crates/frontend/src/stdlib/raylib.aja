@@ -303,9 +303,6 @@ extern "aja_raylib.h" fn ar_sphere(radius: float, rings: i32, slices: i32) -> u6
 extern "aja_raylib.h" fn ar_plane(width: float, length: float, x: i32, z: i32) -> u64;
 extern "aja_raylib.h" fn ar_mesh_valid(key: u64) -> bool;
 extern "aja_raylib.h" fn ar_mesh_bounds(key: u64) -> BoundingBox;
-extern "aja_raylib.h" fn ar_vertices(count: int) -> u64;
-extern "aja_raylib.h" fn ar_vertex(key: u64, i: int, p: Vector3, n: Vector3, uv: Vector2, c: Color) -> bool;
-extern "aja_raylib.h" fn ar_upload(key: u64) -> bool;
 
 pub fn GenMeshCube(width: float, height: float, length: float) -> Mesh {
     Mesh { key: ar_cube(width, height, length) }
@@ -321,18 +318,41 @@ pub fn GetMeshBoundingBox(mesh: Mesh) -> BoundingBox { ar_mesh_bounds(mesh.key) 
 pub fn UnloadMesh(mesh: Mesh) { ar_drop(mesh.key); }
 
 // Three consecutive vertices per triangle, counterclockwise from the front.
-pub fn MeshFromTriangles(vertices: List<Vertex>) -> Mesh {
-    let key = ar_vertices(vertices.len());
-    if key == 0 { return Mesh { key: 0 }; }
-    for i in 0..vertices.len() {
-        let v = vertices[i];
-        if !ar_vertex(key, i, v.position, v.normal, v.uv, v.color) {
-            ar_drop(key);
-            return Mesh { key: 0 };
-        }
+extern "aja_raylib.h" fn ar_mesh_arrays(
+    n: int, positions: Array<Vector3>, normals: Array<Vector3>, has_normals: bool,
+    texcoords: Array<Vector2>, has_texcoords: bool, colors: Array<Color>, has_colors: bool
+) -> u64;
+
+// A mesh of triangles from whole arrays of vertex attributes, uploaded in
+// one call: three positions per triangle, and for each position a normal,
+// texture coordinates and a color. Any of those three arrays can be empty:
+// normals and texture coordinates are then zero, and colors white. The mesh
+// is invalid if there are no triangles or the lengths don't match.
+pub fn MeshFromArrays(
+    positions: Array<Vector3>, normals: Array<Vector3>, texcoords: Array<Vector2>, colors: Array<Color>
+) -> Mesh {
+    let n = positions.len();
+    let fits = fn(len: int) -> bool { len == 0 || len == n };
+    if !fits(normals.len()) || !fits(texcoords.len()) || !fits(colors.len()) {
+        return Mesh { key: 0 };
     }
-    if !ar_upload(key) { ar_drop(key); return Mesh { key: 0 }; }
-    Mesh { key }
+    Mesh { key: ar_mesh_arrays(n, positions, normals, normals.len() > 0,
+        texcoords, texcoords.len() > 0, colors, colors.len() > 0) }
+}
+
+pub fn MeshFromTriangles(vertices: List<Vertex>) -> Mesh {
+    let n = vertices.len();
+    let positions = Buffer::with_capacity(n);
+    let normals = Buffer::with_capacity(n);
+    let texcoords = Buffer::with_capacity(n);
+    let colors = Buffer::with_capacity(n);
+    for v in vertices {
+        positions.push(v.position);
+        normals.push(v.normal);
+        texcoords.push(v.uv);
+        colors.push(v.color);
+    }
+    MeshFromArrays(positions.freeze(), normals.freeze(), texcoords.freeze(), colors.freeze())
 }
 
 // Models. LoadModelFromMesh transfers mesh ownership to the model.

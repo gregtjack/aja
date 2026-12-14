@@ -514,6 +514,9 @@ pub struct Worker {
     /// Its place in [`Runtime::seats`].
     seat: usize,
     heap: Heap,
+    /// The flattened `Array` arguments of the latest direct C call, kept
+    /// until the next one.
+    c_arrays: Vec<Vec<crate::foreign::Word>>,
     /// The running task's stack, and the task.
     stack: Stack,
     task: TaskId,
@@ -1316,6 +1319,37 @@ pub unsafe extern "C" fn aja_rt_c_fields(cx: *mut Context, obj: *const Value, ds
     }
 }
 
+/// The elements of the array in `obj`, flattened for a direct C call, with
+/// their number in `count`. The first array of a call (`first`) reuses the
+/// worker's scratch space; the call's other arrays get their own.
+#[no_mangle]
+pub unsafe extern "C" fn aja_rt_c_array(
+    cx: *mut Context,
+    obj: *const Value,
+    first: i64,
+    count: *mut i64,
+) -> *const crate::foreign::Word {
+    let Value::Array(gc) = &*obj else {
+        internal_error("Array", &*obj)
+    };
+    let w = worker(cx);
+    if first != 0 {
+        w.c_arrays.clear();
+    }
+    let mut scratch = Vec::new();
+    match crate::foreign::array_words(&w.heap, *gc, &mut scratch) {
+        Ok((ptr, n)) => {
+            w.c_arrays.push(scratch);
+            count.write(n as i64);
+            ptr
+        }
+        Err(message) => {
+            w.fail(message);
+            std::ptr::null()
+        }
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn aja_rt_c_string(cx: *mut Context, obj: *const Value) -> *const c_char {
     let Value::Str(gc) = &*obj else {
@@ -1669,14 +1703,13 @@ pub unsafe extern "C" fn aja_rt_index(
     list: *const Value,
     index: *const Value,
 ) -> i64 {
-    let (Value::List(list), Value::Int(i)) = (&*list, &*index) else {
-        internal_error("List and Int", &*index);
+    let Value::Int(i) = &*index else {
+        internal_error("Int", &*index);
     };
     let w = worker(cx);
-    let items = w.heap.list(*list);
-    match native::in_range(*i, items.len()) {
-        Ok(i) => {
-            dst.write(items.get(i).unwrap().clone());
+    match native::index(&w.heap, &*list, *i) {
+        Ok(v) => {
+            dst.write(v);
             0
         }
         Err(message) => {
@@ -1905,6 +1938,7 @@ unsafe fn run(
                 runtime: rt,
                 seat,
                 heap: view,
+                c_arrays: Vec::new(),
                 stack: Stack::default(),
                 task: 0,
                 locked: None,

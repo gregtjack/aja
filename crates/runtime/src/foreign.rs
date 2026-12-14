@@ -11,6 +11,8 @@ pub union Word {
     u: u64,
     f: f64,
     s: *const c_char,
+    /// The elements of an `Array`, each as its scalar leaves in order.
+    a: *const Word,
 }
 
 pub type Bridge = unsafe extern "C" fn(*const Word, usize, *mut Word, usize) -> u32;
@@ -106,18 +108,67 @@ unsafe fn unpack(
     }
 }
 
-fn pack(heap: &Heap, args: &[Value], words: &mut SmallVec<[Word; 16]>) -> Result<(), String> {
+/// The elements of the array `gc`, flattened as C reads them: each one's
+/// scalar leaves in order. Ints and floats are already words, so they are
+/// borrowed; anything else is flattened into `scratch`.
+pub(crate) fn array_words<'a>(
+    heap: &'a Heap,
+    gc: crate::heap::Gc,
+    scratch: &'a mut Vec<Word>,
+) -> Result<(*const Word, usize), String> {
+    use crate::buffer::Elements;
+    let elements = heap.elements(gc);
+    let n = elements.len();
+    Ok(match elements {
+        Elements::Empty(_) => (std::ptr::NonNull::dangling().as_ptr(), 0),
+        // An i64 or an f64 is a word, with the same layout.
+        Elements::Ints(v) => (v.as_ptr().cast(), n),
+        Elements::Floats(v) => (v.as_ptr().cast(), n),
+        Elements::Values(v) => {
+            let mut words = SmallVec::<[Word; 16]>::new();
+            scratch.clear();
+            for value in v {
+                words.clear();
+                pack(
+                    heap,
+                    std::slice::from_ref(value),
+                    &mut words,
+                    &mut Vec::new(),
+                )?;
+                scratch.extend_from_slice(&words);
+            }
+            (scratch.as_ptr(), n)
+        }
+    })
+}
+
+fn pack(
+    heap: &Heap,
+    args: &[Value],
+    words: &mut SmallVec<[Word; 16]>,
+    arrays: &mut Vec<Vec<Word>>,
+) -> Result<(), String> {
     for arg in args {
         let word = match arg {
             Value::Inline(shape, bits) => {
                 // The bridge uses the same 64-bit payloads, including
                 // zero-extended booleans and the original float bits.
                 let fields: SmallVec<[Value; 8]> = shape.fields(bits).collect();
-                pack(heap, &fields, words)?;
+                pack(heap, &fields, words, arrays)?;
                 continue;
             }
             Value::Data(gc) => {
-                pack(heap, heap.data(*gc).1, words)?;
+                pack(heap, heap.data(*gc).1, words, arrays)?;
+                continue;
+            }
+            Value::Array(gc) => {
+                // The flattened words stay in `arrays` until the call returns;
+                // a Vec's elements don't move when it is moved.
+                let mut scratch = Vec::new();
+                let (ptr, n) = array_words(heap, *gc, &mut scratch)?;
+                arrays.push(scratch);
+                words.push(Word { a: ptr });
+                words.push(Word { i: n as i64 });
                 continue;
             }
             Value::Int(i) => Word { i: *i },
@@ -147,7 +198,8 @@ pub(crate) unsafe fn call(
     // six. Keep common calls inline and spill larger signatures as needed.
     let mut words = SmallVec::<[Word; 16]>::with_capacity(args.len());
     // No GC safepoint between borrowing string bytes and returning from C.
-    pack(heap, args, &mut words)?;
+    let mut arrays = Vec::new();
+    pack(heap, args, &mut words, &mut arrays)?;
     if let Some(plan) = plan {
         let mut out: SmallVec<[Word; 16]> = smallvec::smallvec![Word { i: 0 }; plan.words];
         if bridge(words.as_ptr(), words.len(), out.as_mut_ptr(), out.len()) != b'd' as u32 {

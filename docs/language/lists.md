@@ -103,6 +103,39 @@ people.sort_by(fn(a, b) { a.age.compare(b.age).then(a.name.compare(b.name)) })
 
 Both sorts are stable.
 
+## Buffers and arrays
+
+A list never changes, so building one shares structure with the lists
+before it. When that sharing costs more than it saves, as for a mesh's
+vertices built in one go, use a `Buffer`: values side by side in memory
+that change in place.
+
+```aja
+let squares: Buffer<int> = Buffer::with_capacity(10);
+for i in 0..10 {
+    squares.push(i * i);
+}
+squares.set(0, -1);
+println(squares[3], squares.len());   // 9 10
+```
+
+`push`, `set`, `pop`, `truncate`, `clear`, and `extend` change the buffer
+itself. Ints, floats, and structs of numbers and bools are stored without
+heap objects of their own.
+
+A buffer belongs to the task that made it, like a `var`: giving one to a
+spawned task, or sending one on a channel, stops the program. To hand the
+values on, `freeze` the buffer into an `Array`, which never changes. The
+values move rather than being copied, and the buffer is left empty:
+
+```aja
+let frozen: Array<int> = squares.freeze();
+println(frozen[1], squares.len());   // 1 0
+```
+
+An array can be shared with any task, compared with `==`, and passed to C
+as a C array. `a.to_buffer()` copies it into a new buffer to change.
+
 ## Iterators
 
 An `Iter<T>` produces values one at a time. Ranges like `0..10` are

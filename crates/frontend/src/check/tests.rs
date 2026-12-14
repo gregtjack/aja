@@ -1365,7 +1365,7 @@ fn list_types() {
     );
     assert_eq!(
         error("fn main() { let x = [1][true]; }").0,
-        "mismatched types: a list's index is an int, found bool"
+        "mismatched types: an index is an int, found bool"
     );
     assert_eq!(
         error("fn main() { let x = 5[0]; }").0,

@@ -12,7 +12,7 @@ const RADIUS: int = 16;
 
 struct Tile { key: Key, model: Model }
 struct Job { key: Key, edits: Map<int, int>, existing: Option<List<int>> }
-struct Built { key: Key, data: List<int>, vertices: List<raylib::Vertex> }
+struct Built { key: Key, data: List<int>, geometry: mesh::Geometry }
 pub struct Scene {
     pub grid: Grid, center: Key, tiles: List<Tile>, pending: List<Key>,
     dirty: List<Key>, active: Option<Key>, jobs: Sender<Job>, results: Receiver<Built>, shader: Shader,
@@ -24,8 +24,8 @@ fn generate(jobs: Receiver<Job>, results: Sender<Built>, colors: List<Color>) {
             Some(blocks) => blocks,
             None => world::terrain(job.key, job.edits),
         };
-        let vertices = mesh::triangles(data, colors);
-        let _ = results.send(Built { key: job.key, data, vertices });
+        let geometry = mesh::triangles(data, colors);
+        let _ = results.send(Built { key: job.key, data, geometry });
     }
     results.close();
 }
@@ -120,7 +120,7 @@ fn accept(s: Scene, result: Built) -> Scene {
     let key = result.key;
     // An edit may have invalidated the snapshot, or travel made it obsolete.
     if !nearby(key, s.center) || s.dirty.contains(key) { return Scene { active: None, ..s }; }
-    let tile = Tile { key, model: mesh::upload(result.vertices, s.shader) };
+    let tile = Tile { key, model: mesh::upload(result.geometry, s.shader) };
     if s.grid.loaded.contains_key(key) {
         for i in 0..s.tiles.len() {
             if s.tiles[i].key == key {

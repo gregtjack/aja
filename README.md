@@ -172,6 +172,7 @@ parameters. Its return value is not printed; use `println` for output.
 | `void`  | `void`                  | No value: what statements and functions without `-> T` give; `Ok(void)` for a `Result<void, E>` |
 | `(int, str) -> bool` | `fn(x: int) -> int { x + 1 }` | First-class; closures capture their scope |
 | `List<T>` | `[1, 2, 3]`, `[]`        | Immutable; see [Lists](#lists)       |
+| `Buffer<T>`, `Array<T>` | `Buffer::new()`, `b.freeze()` | Contiguous; a buffer changes in place, an array never changes; see [Buffers and arrays](#buffers-and-arrays) |
 | structs and enums | `Point { x: 1, y: 2 }`, `Shape::Circle(p, 3)` | Defined at the top level; see below |
 
 ### Strings
@@ -460,6 +461,43 @@ for i in 0..10 {
 - Every value in a list has the same type. An empty `[]` gets its type from
   how it is used, or from an annotation: `let xs: List<str> = [];`.
 
+### Buffers and arrays
+
+When a list's sharing costs more than it saves, as for the vertices of a
+mesh built and thrown away each frame, use a buffer: values side by side in
+memory that change in place.
+
+```rust
+let points: Buffer<Vector3> = Buffer::with_capacity(1024);
+for i in 0..100 {
+    points.push(vec3(i.to_float(), 0.0, 0.0));
+}
+points.set(0, vec3(-1.0, 0.0, 0.0));
+let frozen: Array<Vector3> = points.freeze();   // points is now empty
+println(frozen[0], frozen.len());                // Vector3 { x: -1.0, ... } 100
+```
+
+- **A buffer changes in place.** `push`, `set`, `pop`, `truncate`, `clear`,
+  and `extend` change the buffer itself, and every name for it sees the
+  change. `b[i]` and `b.get(i)` read it as for a list. Ints, floats, and
+  [packed structs](#structs-enums-and-match) take no heap objects of their
+  own, so a buffer of a million `Vector3`s is one block of memory.
+- **A buffer belongs to its task.** Like a `var`, it can't be given to a
+  spawned task or sent on a channel, even inside a list or struct: the
+  program stops with an error saying so.
+- **`b.freeze()` makes an `Array`,** which never changes, so it can go to
+  any task, like a list. The values move rather than being copied, so
+  freezing takes the same time however many there are, and leaves the
+  buffer empty for reuse. `a.to_buffer()` copies an array into a new buffer.
+- Arrays compare, order and hash value by value, like lists. A buffer is
+  `==` only to itself, since what it holds changes, and can't be a map key.
+- An `Array` can be passed to [C](#calling-c) as a C array.
+- **Methods:** `Buffer::new()`, `Buffer::with_capacity(n)`,
+  `Buffer::filled(v, n)`, `Buffer::from(list)`, `len`, `is_empty`, `get`,
+  `push`, `set`, `pop`, `truncate`, `clear`, `extend(list)`, `freeze`,
+  `to_list`; `Array::from(list)`, `len`, `is_empty`, `get`, `to_list`,
+  `to_buffer`. `for x in b` goes over either.
+
 ### Loops and iterators
 
 ```rust
@@ -714,6 +752,12 @@ aja run -I "$rl/include" -L "$rl/lib" -lraylib examples/raylib/main.aja
   C `int`; Aja `int` is signed 64-bit. Omit the result for C `void`.
 - A `str` argument is borrowed as a NUL-terminated `const char *`, valid only
   during the call. Embedded NUL bytes are a runtime error.
+- An `Array<T>` argument, where `T` is a number, `bool`, or such a struct, is
+  passed as a pointer to a C array of `T` (declare it `const T *`), valid
+  only during the call. Its elements are copied into the array field by
+  field, as struct arguments are. Pass its length as another argument:
+  `extern "lib.h" fn total(n: int, xs: Array<float>) -> float;` for
+  `double total(int64_t n, const double *xs)`.
 - Structs can be passed and returned by value. Match the C typedef and
   field names. The bridge copies fields by name in both directions, so
   order and padding don't matter. Fields can be numbers, `bool`, or other
@@ -1521,6 +1565,11 @@ raylib::DrawModel(model, raylib::vec3(0.0, 0.0, 0.0), 1.0, raylib::WHITE);
   `List<Vertex>` to `MeshFromTriangles`. Each vertex has `position`, `normal`,
   `uv` and `color`. Supply three vertices per triangle, counterclockwise as
   seen from the front. Empty or incomplete triangle lists give an invalid mesh.
+  `MeshFromArrays(positions, normals, texcoords, colors)` takes each attribute
+  as an [`Array`](#buffers-and-arrays) and uploads it in one copy; any but the
+  positions can be empty, giving zero normals and texture coordinates and
+  white vertices. Build them in `Buffer`s and `freeze` them, on another task
+  if you like.
   `LoadModelFromMesh(mesh)` **transfers ownership**: unload the returned model,
   or use `UnloadMesh` if you never transfer the mesh.
 - **Shaders:** `LoadShader(vs, fs)` reads files; `LoadShaderFromMemory(vs, fs)`

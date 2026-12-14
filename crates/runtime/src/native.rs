@@ -11,6 +11,7 @@ use std::{
 };
 
 use super::{
+    buffer::Elements,
     hamt::Hamt,
     heap::{Gc, Heap, MAX_STR_LEN},
     sorted::Tree,
@@ -934,6 +935,121 @@ static NATIVES: &[(&str, NativeFn)] = &[
         Ok(Value::Bool(x.is_nan()))
     }),
     // ---- Lists (`List` in the prelude) ------------------------------------
+    // ---- Buffers and arrays ---------------------------------------------------
+    ("Buffer::new", |heap, _| {
+        Ok(Value::Buffer(heap.alloc_buffer(Elements::with_capacity(0))))
+    }),
+    ("Buffer::with_capacity", |heap, args| {
+        let [Value::Int(n)] = args else {
+            return Err(bad_args("Buffer::with_capacity", args));
+        };
+        let n = count("Buffer::with_capacity", *n)?;
+        Ok(Value::Buffer(heap.alloc_buffer(Elements::with_capacity(n))))
+    }),
+    ("Buffer::filled", |heap, args| {
+        let [value, Value::Int(n)] = args else {
+            return Err(bad_args("Buffer::filled", args));
+        };
+        let n = count("Buffer::filled", *n)?;
+        let elements = Elements::filled(value, n)
+            .ok_or_else(|| format!("not enough memory for a buffer of {n} values"))?;
+        Ok(Value::Buffer(heap.alloc_buffer(elements)))
+    }),
+    ("Buffer::from", |heap, args| {
+        let [Value::List(l)] = args else {
+            return Err(bad_args("Buffer::from", args));
+        };
+        let elements = from_list(heap, *l);
+        Ok(Value::Buffer(heap.alloc_buffer(elements)))
+    }),
+    ("Buffer::len", |heap, args| {
+        let [Value::Buffer(b)] = args else {
+            return Err(bad_args("Buffer::len", args));
+        };
+        Ok(Value::Int(heap.elements(*b).len() as i64))
+    }),
+    ("Buffer::push", |heap, args| {
+        let [Value::Buffer(b), value] = args else {
+            return Err(bad_args("Buffer::push", args));
+        };
+        heap.change_buffer(*b, |e| e.push(value.clone()));
+        Ok(Value::Void)
+    }),
+    ("Buffer::set", |heap, args| {
+        let [Value::Buffer(b), Value::Int(i), value] = args else {
+            return Err(bad_args("Buffer::set", args));
+        };
+        let i = index_in("a buffer", *i, heap.elements(*b).len())?;
+        heap.change_buffer(*b, |e| e.set(i, value.clone()));
+        Ok(Value::Void)
+    }),
+    ("Buffer::remove_last", |heap, args| {
+        let [Value::Buffer(b)] = args else {
+            return Err(bad_args("Buffer::remove_last", args));
+        };
+        heap.change_buffer(*b, |e| e.pop())
+            .ok_or_else(|| "cannot remove the last value of an empty buffer".to_string())
+    }),
+    ("Buffer::truncate", |heap, args| {
+        let [Value::Buffer(b), Value::Int(n)] = args else {
+            return Err(bad_args("Buffer::truncate", args));
+        };
+        let n = count("Buffer::truncate", *n)?;
+        heap.change_buffer(*b, |e| e.truncate(n));
+        Ok(Value::Void)
+    }),
+    ("Buffer::extend", |heap, args| {
+        let [Value::Buffer(b), Value::List(l)] = args else {
+            return Err(bad_args("Buffer::extend", args));
+        };
+        let values: Vec<Value> = heap.list(*l).iter().cloned().collect();
+        heap.change_buffer(*b, |e| values.into_iter().for_each(|v| e.push(v)));
+        Ok(Value::Void)
+    }),
+    ("Buffer::freeze", |heap, args| {
+        let [Value::Buffer(b)] = args else {
+            return Err(bad_args("Buffer::freeze", args));
+        };
+        // The elements move: the buffer is left empty, for reuse.
+        let mut elements = heap.change_buffer(*b, |e| std::mem::replace(e, Elements::Empty(0)));
+        elements.shrink();
+        Ok(Value::Array(heap.alloc_array(elements)))
+    }),
+    ("Buffer::to_list", |heap, args| {
+        let [Value::Buffer(b)] = args else {
+            return Err(bad_args("Buffer::to_list", args));
+        };
+        let list = heap.elements(*b).iter().collect();
+        Ok(Value::List(heap.alloc_list(list)))
+    }),
+    ("Array::from", |heap, args| {
+        let [Value::List(l)] = args else {
+            return Err(bad_args("Array::from", args));
+        };
+        let mut elements = from_list(heap, *l);
+        elements.shrink();
+        Ok(Value::Array(heap.alloc_array(elements)))
+    }),
+    ("Array::len", |heap, args| {
+        let [Value::Array(a)] = args else {
+            return Err(bad_args("Array::len", args));
+        };
+        Ok(Value::Int(heap.elements(*a).len() as i64))
+    }),
+    ("Array::to_list", |heap, args| {
+        let [Value::Array(a)] = args else {
+            return Err(bad_args("Array::to_list", args));
+        };
+        let list = heap.elements(*a).iter().collect();
+        Ok(Value::List(heap.alloc_list(list)))
+    }),
+    ("Array::to_buffer", |heap, args| {
+        let [Value::Array(a)] = args else {
+            return Err(bad_args("Array::to_buffer", args));
+        };
+        let elements = heap.elements(*a).clone();
+        Ok(Value::Buffer(heap.alloc_buffer(elements)))
+    }),
     ("List::len", |heap, args| {
         let [Value::List(l)] = args else {
             return Err(bad_args("List::len", args));
@@ -1225,6 +1341,52 @@ pub fn in_range(i: i64, len: usize) -> Result<usize, String> {
             "index {i} is out of range for a list of length {len}"
         ))
     }
+}
+
+/// `seq[i]`, for a list, buffer, or array.
+pub fn index(heap: &crate::heap::Table, seq: &Value, i: i64) -> Result<Value, String> {
+    match seq {
+        Value::List(l) => {
+            let items = heap.list(*l);
+            Ok(items.get(in_range(i, items.len())?).unwrap().clone())
+        }
+        Value::Buffer(gc) | Value::Array(gc) => {
+            let e = heap.elements(*gc);
+            let what = if matches!(seq, Value::Buffer(_)) {
+                "a buffer"
+            } else {
+                "an array"
+            };
+            Ok(e.get(index_in(what, i, e.len())?))
+        }
+        _ => crate::internal_error("List, Buffer, or Array", seq),
+    }
+}
+
+/// `i` as an index into a buffer or array (`what`) of length `len`.
+pub fn index_in(what: &str, i: i64, len: usize) -> Result<usize, String> {
+    if i >= 0 && (i as usize) < len {
+        Ok(i as usize)
+    } else {
+        Err(format!(
+            "index {i} is out of range for {what} of length {len}"
+        ))
+    }
+}
+
+/// `n` as a number of elements for `name`.
+fn count(name: &str, n: i64) -> Result<usize, String> {
+    usize::try_from(n).map_err(|_| format!("{name} was given a negative count, {n}"))
+}
+
+/// The values of list `l`, as a buffer's or array's elements.
+fn from_list(heap: &Heap, l: Gc) -> Elements {
+    let list = heap.list(l);
+    let mut elements = Elements::with_capacity(list.len());
+    for v in list.iter() {
+        elements.push(v.clone());
+    }
+    elements
 }
 
 /// Arguments the type checker should have rejected.

@@ -89,7 +89,9 @@ pub fn owner(name: &str, source: Source) -> String {
 /// handle each of these.
 fn native_traits(name: &str) -> Class {
     match name {
-        "List" => Class::EQ.meet(Class::HASH).meet(Class::ORD),
+        "List" | "Array" => Class::EQ.meet(Class::HASH).meet(Class::ORD),
+        // A buffer changes, so it is equal only to itself, and has no hash.
+        "Buffer" => Class::EQ,
         "std::collections::Map" | "std::collections::Set" => Class::EQ.meet(Class::HASH),
         // Ordered entry by entry, in key order, as a list of pairs would be.
         "std::collections::SortedMap" | "std::collections::SortedSet" => {
