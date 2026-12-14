@@ -23,7 +23,7 @@ also works.
 | Hold Left Ctrl | Fly 3× faster (24 blocks/second), including ascent and descent |
 | Left / right mouse | Remove / place a block |
 | 1–7 or scroll wheel | Select grass, clay, rock, sand, wood, pine or gold foliage |
-| Close the window | Quit (Esc does nothing) |
+| Esc | Pause: frees the cursor and opens a menu to resume or quit |
 
 Aim at a block within eight units. The outline marks the target; placing adds
 a block against the face you're pointing at. The bottom layer is permanent.

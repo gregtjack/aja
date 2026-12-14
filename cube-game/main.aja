@@ -89,6 +89,35 @@ fn clouds(eye: raylib::Vector3) {
     }
 }
 
+// What the pause menu was asked to do this frame.
+enum Choice { Stay, Resume, Quit }
+
+// A menu button centered on cx; true when it is clicked this frame.
+fn button(cx: i32, y: i32, text: str, mouse: Vector2) -> bool {
+    let r = raylib::rect((cx - 110).to_float(), y.to_float(), 220.0, 48.0);
+    let over = raylib::CheckCollisionPointRec(mouse, r);
+    raylib::DrawRectangleRounded(r, 0.3, 8, if over { rgb(255, 242, 182) } else { rgba(255, 255, 255, 235) });
+    DrawText(text, cx - raylib::MeasureText(text, 24) / 2, y + 12, 24, rgb(26, 34, 54));
+    over && raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_LEFT)
+}
+
+fn pause_menu() -> Choice {
+    let w = raylib::GetScreenWidth();
+    let h = raylib::GetScreenHeight();
+    DrawRectangle(0, 0, w, h, rgba(16, 22, 38, 150));
+    let cx = w / 2;
+    let top = h / 2 - 120;
+    raylib::DrawRectangleRounded(raylib::rect((cx - 160).to_float(), top.to_float(), 320.0, 240.0),
+        0.12, 8, rgba(26, 34, 54, 235));
+    DrawText("Paused", cx - raylib::MeasureText("Paused", 36) / 2, top + 24, 36, raylib::WHITE);
+    let mouse = raylib::GetMousePosition();
+    let resume = button(cx, top + 84, "Resume", mouse);
+    let quit = button(cx, top + 144, "Quit", mouse);
+    let hint = "Esc to resume";
+    DrawText(hint, cx - raylib::MeasureText(hint, 18) / 2, top + 206, 18, rgb(255, 228, 157));
+    if resume { Choice::Resume } else if quit { Choice::Quit } else { Choice::Stay }
+}
+
 fn main() {
     task::scope(fn(scope) { play(scope); });
 }
@@ -100,7 +129,7 @@ fn play(scope: task::Scope) {
     raylib::InitWindow(1152, 720, "Sunvale | Cube Game");
     defer raylib::CloseWindow();
     raylib::SetWindowMinSize(480, 320);
-    // Esc doesn't quit; close the window to leave.
+    // Esc opens the pause menu instead of quitting.
     raylib::SetExitKey(raylib::KEY_NULL);
     let colors = mesh::palette();
     var selected = world::GRASS;
@@ -117,8 +146,19 @@ fn play(scope: task::Scope) {
     var start = raylib::GetTime();
     let period = 1.0 / TARGET_FPS.to_float();
     var deadline = start;
+    // Paused, the cursor is free and the world keeps streaming, but the
+    // player neither moves nor edits.
+    var paused = false;
+    var quit = false;
 
-    while !raylib::WindowShouldClose() {
+    while !quit && !raylib::WindowShouldClose() {
+        var resume = false;
+        if raylib::IsKeyPressed(raylib::KEY_ESCAPE) {
+            if paused { resume = true; } else {
+                paused = true;
+                raylib::EnableCursor();
+            }
+        }
         if raylib::IsKeyPressed(raylib::KEY_G) { graph = !graph; }
         // Count completed frames against real time, before the physics clamp.
         if ready { frames = frames + 1; }
@@ -133,23 +173,23 @@ fn play(scope: task::Scope) {
         }
         let dt = raylib::GetFrameTime().min(0.033);
         // Capturing the cursor can report a full half-window mouse delta.
-        if ready { p = player::move_player(scene.grid, p, dt); }
+        if ready && !paused { p = player::move_player(scene.grid, p, dt); }
         ready = true;
         let d = player::direction(p);
         let eye = p.eye;
         scene = stream::advance(scene, eye);
         let camera = raylib::camera3d(vec3(0.0, 0.0, 0.0), d, 68.0);
         let count = colors.len() - 1;
-        let wheel = raylib::GetMouseWheelMove();
+        let wheel = if paused { 0.0 } else { raylib::GetMouseWheelMove() };
         if wheel > 0.0 { selected = (selected + count - 2) % count + 1; }
         if wheel < 0.0 { selected = selected % count + 1; }
         for i in 1..colors.len() {
-            if raylib::IsKeyPressed(raylib::KEY_ZERO + i.to_i32()) { selected = i; }
+            if !paused && raylib::IsKeyPressed(raylib::KEY_ZERO + i.to_i32()) { selected = i; }
         }
 
         let hit = player::pick(scene.grid, eye, d);
         match hit {
-            Some(h) => {
+            Some(h) if !paused => {
                 let dig = raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_LEFT);
                 let place = raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_RIGHT);
                 let at = if dig { h.target } else { h.adjacent };
@@ -157,7 +197,7 @@ fn play(scope: task::Scope) {
                     scene = stream::edit(scene, at, if dig { world::AIR } else { selected });
                 }
             }
-            None => {},
+            _ => {},
         };
 
         raylib::BeginDrawing();
@@ -179,6 +219,19 @@ fn play(scope: task::Scope) {
         raylib::EndMode3D();
         hud(colors, selected, p.flying);
         draw_fps(label, graph, history, next);
+        if paused {
+            match pause_menu() {
+                Choice::Resume => { resume = true; }
+                Choice::Quit => { quit = true; }
+                Choice::Stay => {}
+            }
+        }
+        if resume {
+            paused = false;
+            raylib::DisableCursor();
+            // Skip the jump in mouse delta from recapturing the cursor.
+            ready = false;
+        }
         // Pace presentation, not the start of simulation. Chunk uploads and
         // drawing consume the budget before we yield spare time to generation.
         deadline = deadline + period;
