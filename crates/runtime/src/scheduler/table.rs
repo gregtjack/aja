@@ -29,7 +29,7 @@ use std::{
     cell::UnsafeCell,
     ptr,
     sync::atomic::{
-        AtomicPtr, AtomicU64, AtomicU8, AtomicUsize,
+        AtomicBool, AtomicPtr, AtomicU64, AtomicU8, AtomicUsize,
         Ordering::{AcqRel, Acquire, Relaxed, Release, SeqCst},
     },
 };
@@ -68,6 +68,9 @@ pub enum Cancel {
 pub struct Slot<S> {
     word: AtomicU64,
     cancel: AtomicU8,
+    /// Whether its current wait is in deferred code, set before its word
+    /// says it waits.
+    deferred: AtomicBool,
     /// Its call stack, while it isn't running.
     pub(crate) stack: UnsafeCell<S>,
     /// How its last intrinsic that can fail went (see
@@ -82,6 +85,7 @@ impl<S: TaskStack> Slot<S> {
         Slot {
             word: AtomicU64::new(0),
             cancel: AtomicU8::new(Cancel::No as u8),
+            deferred: AtomicBool::new(false),
             stack: UnsafeCell::new(S::default()),
             status: UnsafeCell::new((0, String::new())),
             waiting_on: UnsafeCell::new(None),
@@ -117,6 +121,16 @@ impl<S> Slot<S> {
         // SeqCst, as `Scheduler::cancel_scope` must see this or be seen.
         self.word.store(n << NUMBER_SHIFT | PARKING, SeqCst);
         n
+    }
+
+    /// Note that the task's current wait is, or isn't, in deferred code.
+    pub fn set_waits_in_deferred(&self, waits: bool) {
+        self.deferred.store(waits, Relaxed);
+    }
+
+    /// Whether the task's current wait is in deferred code.
+    pub fn waits_in_deferred(&self) -> bool {
+        self.deferred.load(Relaxed)
     }
 
     /// The task's stack is down after it started to wait. Returns whether
@@ -185,6 +199,7 @@ impl<S> Slot<S> {
         let n = self.number() + 1;
         self.word.store(n << NUMBER_SHIFT | RUNNABLE, Release);
         self.cancel.store(Cancel::No as u8, Release);
+        self.deferred.store(false, Relaxed);
         *self.waiting_on.get() = None;
         *self.status.get() = (0, String::new());
     }

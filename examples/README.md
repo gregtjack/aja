@@ -12,6 +12,7 @@ Run any of these with `cargo run -- examples/<name>.aja`.
 | [math.aja](math.aja) | Float math (Newton's method), primes, Collatz |
 | [integers.aja](integers.aja) | Sized integers (`u8`, `u32`, `u64`, ...): literals that take the type they are used as, converting with `to_`, `try_to_`, and `wrap_to_`, bitwise operators within a width, and a hash that needs `wrapping_mul` |
 | [garbage.aja](garbage.aja) | The garbage collector freeing a million self-referencing closures |
+| [gc_map.aja](gc_map.aja) | Keeping a large map alive while making garbage, to measure collection pauses with `AJA_GC=trace` |
 | [strings.aja](strings.aja) | Template strings (`"{name} is {age}"`), a `to_str` method for a struct, string methods (`split`, `trim`, `join`, `parse_int`, ...), and the collector freeing big strings |
 | [data.aja](data.aja) | Structs, enums with data, recursive types, and `match` with nested patterns and guards |
 | [tuples.aja](tuples.aja) | Tuples: returning several values, `.0` / `.1`, patterns in `let`, `for`, and `match`, and comparing with `==` |

@@ -1008,7 +1008,7 @@ static NATIVES: &[(&str, NativeFn)] = &[
         let [Value::Buffer(b), value] = args else {
             return Err(bad_args("Buffer::push", args));
         };
-        heap.change_buffer(*b, |e| e.push(value.clone()));
+        heap.buffer_push(*b, value.clone());
         Ok(Value::Void)
     }),
     ("Buffer::set", |heap, args| {
@@ -1016,14 +1016,14 @@ static NATIVES: &[(&str, NativeFn)] = &[
             return Err(bad_args("Buffer::set", args));
         };
         let i = index_in("a buffer", *i, heap.elements(*b).len())?;
-        heap.change_buffer(*b, |e| e.set(i, value.clone()));
+        heap.set_buffer_element(*b, i, value.clone());
         Ok(Value::Void)
     }),
     ("Buffer::remove_last", |heap, args| {
         let [Value::Buffer(b)] = args else {
             return Err(bad_args("Buffer::remove_last", args));
         };
-        heap.change_buffer(*b, |e| e.pop())
+        heap.buffer_pop(*b)
             .ok_or_else(|| "cannot remove the last value of an empty buffer".to_string())
     }),
     ("Buffer::truncate", |heap, args| {
@@ -1031,7 +1031,7 @@ static NATIVES: &[(&str, NativeFn)] = &[
             return Err(bad_args("Buffer::truncate", args));
         };
         let n = count("Buffer::truncate", *n)?;
-        heap.change_buffer(*b, |e| e.truncate(n));
+        heap.buffer_truncate(*b, n);
         Ok(Value::Void)
     }),
     ("Buffer::extend", |heap, args| {
@@ -1039,7 +1039,7 @@ static NATIVES: &[(&str, NativeFn)] = &[
             return Err(bad_args("Buffer::extend", args));
         };
         let values: Vec<Value> = heap.list(*l).iter().cloned().collect();
-        heap.change_buffer(*b, |e| values.into_iter().for_each(|v| e.push(v)));
+        heap.buffer_extend(*b, values);
         Ok(Value::Void)
     }),
     ("Buffer::append", |heap, args| {
@@ -1048,7 +1048,7 @@ static NATIVES: &[(&str, NativeFn)] = &[
         };
         // An array never changes, so copying it out first is safe.
         let values = heap.elements(*a).clone();
-        heap.change_buffer(*b, |e| e.append(&values));
+        heap.buffer_append(*b, &values);
         Ok(Value::Void)
     }),
     ("Buffer::freeze", |heap, args| {
@@ -1056,7 +1056,7 @@ static NATIVES: &[(&str, NativeFn)] = &[
             return Err(bad_args("Buffer::freeze", args));
         };
         // The elements move: the buffer is left empty, for reuse.
-        let mut elements = heap.change_buffer(*b, |e| std::mem::replace(e, Elements::Empty(0)));
+        let mut elements = heap.buffer_freeze(*b);
         elements.shrink();
         Ok(Value::Array(heap.alloc_array(elements)))
     }),

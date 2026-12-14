@@ -1,0 +1,24 @@
+// Keeps a large map alive while making short-lived garbage. Run with
+// `AJA_GC=trace` to see each collection mark the map and drop what the loop
+// made, as a measure of collection pauses when a program keeps a large
+// structure alive.
+
+import std::collections::{Map};
+
+fn main() {
+    var kept: Map<int, int> = Map::new();
+    var i = 0;
+    while i < 100_000 {
+        kept = kept.insert(i, i * 2);
+        i = i + 1;
+    }
+
+    var total = 0;
+    i = 0;
+    while i < 500_000 {
+        let s = "garbage {i}";
+        total = total + s.len();
+        i = i + 1;
+    }
+    println("kept {kept.len()} entries, made {total} bytes of garbage");
+}

@@ -345,7 +345,8 @@ impl Vm {
     /// Free every object the program can no longer reach.
     #[cfg(test)]
     pub fn collect_garbage(&mut self) {
-        self.collect_garbage_with(Vec::new());
+        self.collect_garbage_inner(Vec::new(), true);
+        self.heap.sweep_all();
     }
 
     // Allocation may collect, so every value still in use must be in a
@@ -410,6 +411,10 @@ impl Vm {
 
     /// Collect, keeping `extra` and everything it reaches alive too.
     fn collect_garbage_with(&mut self, extra: Vec<Gc>) {
+        self.collect_garbage_inner(extra, false);
+    }
+
+    fn collect_garbage_inner(&mut self, extra: Vec<Gc>, major: bool) {
         let started = self.profile.as_ref().map(|_| std::time::Instant::now());
         // Every task's registers and frames, the running one's included.
         // Registers above every frame's window hold only dead values; inside
@@ -425,13 +430,23 @@ impl Vm {
             regs.extend(&task_regs[..live_regs(task_regs, frames)]);
             roots.extend(frames.iter().map(|f| f.closure));
         }
-        self.heap.collect(
-            regs.into_iter()
-                .chain(self.scheduler.results())
-                .chain(&self.globals)
-                .chain(&self.literals),
-            roots,
-        );
+        if major {
+            self.heap.collect_major(
+                regs.into_iter()
+                    .chain(self.scheduler.results())
+                    .chain(&self.globals)
+                    .chain(&self.literals),
+                roots,
+            );
+        } else {
+            self.heap.collect(
+                regs.into_iter()
+                    .chain(self.scheduler.results())
+                    .chain(&self.globals)
+                    .chain(&self.literals),
+                roots,
+            );
+        }
         if let (Some(profile), Some(started)) = (&mut self.profile, started) {
             profile.collections += 1;
             profile.gc_time += started.elapsed();
@@ -443,7 +458,10 @@ impl Vm {
         if slot >= self.globals.len() {
             self.globals.resize(slot + 1, Value::Void);
         }
+        let old = self.globals[slot].handle();
+        let new = value.handle();
         self.globals[slot] = value;
+        self.heap.globals_write(old, new);
     }
 
     /// Call `closure`, which takes no arguments.

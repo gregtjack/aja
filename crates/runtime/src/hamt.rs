@@ -14,20 +14,67 @@
 //! Nodes are reference-counted and changed through [`Arc::make_mut`], so a
 //! node only this map uses is changed in place, and a shared one is copied.
 
-use std::{collections::HashSet, mem::size_of, sync::Arc};
+use std::{
+    mem::size_of,
+    sync::{
+        atomic::{AtomicU32, Ordering::Relaxed},
+        Arc,
+    },
+};
 
-use super::value::Value;
+use super::{heap::current_birth, value::Value};
 
 const BITS: u32 = 5;
 const MASK: u64 = (1 << BITS) - 1;
 
 #[derive(Clone)]
-enum Node {
+enum NodeKind {
     /// The children present, in order of the 5 bits of hash that pick them;
     /// bit `i` of the bitmap is set if child `i` is.
     Branch(u32, Vec<Child>),
     /// Two or more entries whose keys have this same hash.
     Collision(u64, Vec<(Value, Value)>),
+}
+
+struct Node {
+    /// The collection cycle that last marked this node, or 0.
+    mark: AtomicU32,
+    /// The major cycle that last marked this node, or 0.
+    major: AtomicU32,
+    /// The birth cycle this node carries.
+    born: AtomicU32,
+    kind: NodeKind,
+}
+
+impl Clone for Node {
+    fn clone(&self) -> Self {
+        Node {
+            mark: AtomicU32::new(0),
+            major: AtomicU32::new(0),
+            born: AtomicU32::new(current_birth()),
+            kind: self.kind.clone(),
+        }
+    }
+}
+
+impl Node {
+    fn branch(bitmap: u32, children: Vec<Child>) -> Node {
+        Node {
+            mark: AtomicU32::new(0),
+            major: AtomicU32::new(0),
+            born: AtomicU32::new(current_birth()),
+            kind: NodeKind::Branch(bitmap, children),
+        }
+    }
+
+    fn collision(hash: u64, entries: Vec<(Value, Value)>) -> Node {
+        Node {
+            mark: AtomicU32::new(0),
+            major: AtomicU32::new(0),
+            born: AtomicU32::new(current_birth()),
+            kind: NodeKind::Collision(hash, entries),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -48,7 +95,7 @@ impl Default for Hamt {
     fn default() -> Self {
         Hamt {
             len: 0,
-            root: Arc::new(Node::Branch(0, Vec::new())),
+            root: Arc::new(Node::branch(0, Vec::new())),
         }
     }
 }
@@ -83,8 +130,8 @@ impl Hamt {
         let mut node = &self.root;
         let mut shift = 0;
         loop {
-            match &**node {
-                Node::Branch(bitmap, children) => {
+            match &node.kind {
+                NodeKind::Branch(bitmap, children) => {
                     let b = bit(hash, shift);
                     if bitmap & b == 0 {
                         return None;
@@ -99,7 +146,7 @@ impl Hamt {
                         }
                     }
                 }
-                Node::Collision(h, entries) => {
+                NodeKind::Collision(h, entries) => {
                     if *h != hash {
                         return None;
                     }
@@ -138,8 +185,8 @@ impl Hamt {
     /// were added).
     pub fn for_each<'a>(&'a self, mut f: impl FnMut(&'a Value, &'a Value)) {
         fn visit<'a>(node: &'a Node, f: &mut impl FnMut(&'a Value, &'a Value)) {
-            match node {
-                Node::Branch(_, children) => {
+            match &node.kind {
+                NodeKind::Branch(_, children) => {
                     for c in children {
                         match c {
                             Child::Entry(_, k, v) => f(k, v),
@@ -147,7 +194,7 @@ impl Hamt {
                         }
                     }
                 }
-                Node::Collision(_, entries) => entries.iter().for_each(|(k, v)| f(k, v)),
+                NodeKind::Collision(_, entries) => entries.iter().for_each(|(k, v)| f(k, v)),
             }
         }
         visit(&self.root, &mut f);
@@ -159,21 +206,21 @@ impl Hamt {
             if Arc::strong_count(n) > 1 {
                 return 0;
             }
-            own_bytes(n) + children(n).map(node).sum::<usize>()
+            own_bytes(&n.kind) + children(n).map(node).sum::<usize>()
         }
         node(&self.root)
     }
 
-    /// Call `f` with the keys and values in this map's nodes that aren't in
-    /// `seen`, adding them to it, and return the bytes those nodes use (see
-    /// `List::visit_unseen`).
-    pub fn visit_unseen(&self, seen: &mut HashSet<usize>, mut f: impl FnMut(&Value)) -> usize {
-        fn visit(n: &Arc<Node>, seen: &mut HashSet<usize>, f: &mut impl FnMut(&Value)) -> usize {
-            if !seen.insert(Arc::as_ptr(n) as usize) {
+    /// Call `f` with the keys and values in this map's nodes that weren't
+    /// already marked with `cycle`, adding the marks, and return the bytes
+    /// those nodes use (see `List::visit_unseen`).
+    pub fn visit_unseen(&self, cycle: u32, born_from: u32, mut f: impl FnMut(&Value)) -> usize {
+        fn visit(n: &Arc<Node>, cycle: u32, born_from: u32, f: &mut impl FnMut(&Value)) -> usize {
+            if n.born.load(Relaxed) < born_from || n.mark.swap(cycle, Relaxed) == cycle {
                 return 0;
             }
-            match &**n {
-                Node::Branch(_, cs) => {
+            match &n.kind {
+                NodeKind::Branch(_, cs) => {
                     for c in cs {
                         if let Child::Entry(_, k, v) = c {
                             f(k);
@@ -181,32 +228,63 @@ impl Hamt {
                         }
                     }
                 }
-                Node::Collision(_, entries) => {
+                NodeKind::Collision(_, entries) => {
                     for (k, v) in entries {
                         f(k);
                         f(v);
                     }
                 }
             }
-            own_bytes(n) + children(n).map(|c| visit(c, seen, f)).sum::<usize>()
+            own_bytes(&n.kind)
+                + children(n)
+                    .map(|c| visit(c, cycle, born_from, f))
+                    .sum::<usize>()
         }
-        visit(&self.root, seen, &mut f)
+        visit(&self.root, cycle, born_from, &mut f)
+    }
+
+    /// Call `f` with the values in nodes not yet marked with major cycle
+    /// `color`, and return the bytes of those nodes.
+    pub fn visit_major(&self, color: u32, mut f: impl FnMut(&Value)) -> usize {
+        fn visit(n: &Arc<Node>, color: u32, f: &mut impl FnMut(&Value)) -> usize {
+            if n.major.swap(color, Relaxed) == color {
+                return 0;
+            }
+            match &n.kind {
+                NodeKind::Branch(_, cs) => {
+                    for c in cs {
+                        if let Child::Entry(_, k, v) = c {
+                            f(k);
+                            f(v);
+                        }
+                    }
+                }
+                NodeKind::Collision(_, entries) => {
+                    for (k, v) in entries {
+                        f(k);
+                        f(v);
+                    }
+                }
+            }
+            own_bytes(&n.kind) + children(n).map(|c| visit(c, color, f)).sum::<usize>()
+        }
+        visit(&self.root, color, &mut f)
     }
 }
 
 /// The bytes a node itself uses, besides its child nodes.
-fn own_bytes(n: &Node) -> usize {
+fn own_bytes(n: &NodeKind) -> usize {
     match n {
-        Node::Branch(_, cs) => cs.len() * size_of::<Child>(),
-        Node::Collision(_, es) => es.len() * size_of::<(Value, Value)>(),
+        NodeKind::Branch(_, cs) => cs.len() * size_of::<Child>(),
+        NodeKind::Collision(_, es) => es.len() * size_of::<(Value, Value)>(),
     }
 }
 
 /// A node's child nodes.
 fn children(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
-    let cs: &[Child] = match n {
-        Node::Branch(_, cs) => cs,
-        Node::Collision(..) => &[],
+    let cs: &[Child] = match &n.kind {
+        NodeKind::Branch(_, cs) => cs,
+        NodeKind::Collision(..) => &[],
     };
     cs.iter().filter_map(|c| match c {
         Child::Node(n) => Some(n),
@@ -224,17 +302,17 @@ fn insert(
     value: Value,
     eq: &dyn Fn(&Value, &Value) -> bool,
 ) -> bool {
-    if let Node::Collision(h, _) = &**node {
+    if let NodeKind::Collision(h, _) = &node.kind {
         let h = *h;
         if h != hash {
             // A key with another hash shares this node's hash up to here:
             // put the collision node in a branch, which tells them apart.
             let collision = node.clone();
-            *node = Arc::new(Node::Branch(bit(h, shift), vec![Child::Node(collision)]));
+            *node = Arc::new(Node::branch(bit(h, shift), vec![Child::Node(collision)]));
         }
     }
-    match Arc::make_mut(node) {
-        Node::Branch(bitmap, children) => {
+    match &mut Arc::make_mut(node).kind {
+        NodeKind::Branch(bitmap, children) => {
             let b = bit(hash, shift);
             let i = index(*bitmap, b);
             if *bitmap & b == 0 {
@@ -260,7 +338,7 @@ fn insert(
                 Child::Node(n) => insert(n, shift + BITS, hash, key, value, eq),
             }
         }
-        Node::Collision(_, entries) => match entries.iter_mut().find(|(k, _)| eq(k, &key)) {
+        NodeKind::Collision(_, entries) => match entries.iter_mut().find(|(k, _)| eq(k, &key)) {
             Some((_, v)) => {
                 *v = value;
                 false
@@ -277,16 +355,16 @@ fn insert(
 /// the hash.
 fn two(shift: u32, a: (u64, Value, Value), b: (u64, Value, Value)) -> Arc<Node> {
     if a.0 == b.0 {
-        return Arc::new(Node::Collision(a.0, vec![(a.1, a.2), (b.1, b.2)]));
+        return Arc::new(Node::collision(a.0, vec![(a.1, a.2), (b.1, b.2)]));
     }
     let (ba, bb) = (bit(a.0, shift), bit(b.0, shift));
     if ba == bb {
         // The same child here: they part further down.
-        return Arc::new(Node::Branch(ba, vec![Child::Node(two(shift + BITS, a, b))]));
+        return Arc::new(Node::branch(ba, vec![Child::Node(two(shift + BITS, a, b))]));
     }
     let (ea, eb) = (Child::Entry(a.0, a.1, a.2), Child::Entry(b.0, b.1, b.2));
     let children = if ba < bb { vec![ea, eb] } else { vec![eb, ea] };
-    Arc::new(Node::Branch(ba | bb, children))
+    Arc::new(Node::branch(ba | bb, children))
 }
 
 /// Remove `key`, which is in `node`, at `shift` bits into the hash. A node
@@ -299,8 +377,8 @@ fn remove(
     key: &Value,
     eq: &dyn Fn(&Value, &Value) -> bool,
 ) {
-    match Arc::make_mut(node) {
-        Node::Branch(bitmap, children) => {
+    match &mut Arc::make_mut(node).kind {
+        NodeKind::Branch(bitmap, children) => {
             let b = bit(hash, shift);
             let i = index(*bitmap, b);
             match &mut children[i] {
@@ -310,13 +388,13 @@ fn remove(
                 }
                 Child::Node(n) => {
                     remove(n, shift + BITS, hash, key, eq);
-                    let lifted = match &**n {
-                        Node::Branch(_, cs)
+                    let lifted = match &n.kind {
+                        NodeKind::Branch(_, cs)
                             if cs.len() == 1 && matches!(cs[0], Child::Entry(..)) =>
                         {
                             Some(cs[0].clone())
                         }
-                        Node::Collision(h, es) if es.len() == 1 => {
+                        NodeKind::Collision(h, es) if es.len() == 1 => {
                             Some(Child::Entry(*h, es[0].0.clone(), es[0].1.clone()))
                         }
                         _ => None,
@@ -327,7 +405,7 @@ fn remove(
                 }
             }
         }
-        Node::Collision(_, entries) => {
+        NodeKind::Collision(_, entries) => {
             if let Some(i) = entries.iter().position(|(k, _)| eq(k, key)) {
                 entries.remove(i);
             }
@@ -423,10 +501,9 @@ mod tests {
         changed.insert(hash(1), Value::Int(1), Value::Int(0), &eq);
         let path = changed.unshared_bytes();
         assert!(path * 20 < all, "{path} of {all}");
-        let mut seen = HashSet::new();
         let (mut a, mut b) = (0, 0);
-        assert_eq!(m.visit_unseen(&mut seen, |_| a += 1), all);
-        assert!(changed.visit_unseen(&mut seen, |_| b += 1) <= path);
+        assert_eq!(m.visit_unseen(1, 0, |_| a += 1), all);
+        assert!(changed.visit_unseen(1, 0, |_| b += 1) <= path);
         assert_eq!(a, 10_000);
         assert!(b < 200, "{b}");
     }

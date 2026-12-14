@@ -11,46 +11,91 @@
 //! node only this list uses is changed in place, and a shared one is copied
 //! first. Building a list from scratch therefore copies nothing.
 
-use std::{collections::HashSet, mem::size_of, sync::Arc};
+use std::{
+    mem::size_of,
+    sync::{
+        atomic::{AtomicU32, Ordering::Relaxed},
+        Arc,
+    },
+};
 
-use super::value::Value;
+use super::{heap::current_birth, value::Value};
 
 const BITS: u32 = 5;
 const WIDTH: usize = 1 << BITS;
 const MASK: usize = WIDTH - 1;
 
 #[derive(Clone)]
-enum Node {
+enum NodeKind {
     Branch(Vec<Arc<Node>>),
     Leaf(Vec<Value>),
 }
 
+struct Node {
+    /// The collection cycle that last marked this node, or 0.
+    mark: AtomicU32,
+    /// The major cycle that last marked this node, or 0.
+    major: AtomicU32,
+    /// The birth cycle this node carries.
+    born: AtomicU32,
+    kind: NodeKind,
+}
+
+impl Clone for Node {
+    fn clone(&self) -> Self {
+        Node {
+            mark: AtomicU32::new(0),
+            major: AtomicU32::new(0),
+            born: AtomicU32::new(current_birth()),
+            kind: self.kind.clone(),
+        }
+    }
+}
+
 impl Node {
+    fn branch(children: Vec<Arc<Node>>) -> Node {
+        Node {
+            mark: AtomicU32::new(0),
+            major: AtomicU32::new(0),
+            born: AtomicU32::new(current_birth()),
+            kind: NodeKind::Branch(children),
+        }
+    }
+
+    fn leaf(values: Vec<Value>) -> Node {
+        Node {
+            mark: AtomicU32::new(0),
+            major: AtomicU32::new(0),
+            born: AtomicU32::new(current_birth()),
+            kind: NodeKind::Leaf(values),
+        }
+    }
+
     fn children(&self) -> &Vec<Arc<Node>> {
-        match self {
-            Node::Branch(c) => c,
-            Node::Leaf(_) => unreachable!("a branch was expected"),
+        match &self.kind {
+            NodeKind::Branch(c) => c,
+            NodeKind::Leaf(_) => unreachable!("a branch was expected"),
         }
     }
 
     fn children_mut(&mut self) -> &mut Vec<Arc<Node>> {
-        match self {
-            Node::Branch(c) => c,
-            Node::Leaf(_) => unreachable!("a branch was expected"),
+        match &mut self.kind {
+            NodeKind::Branch(c) => c,
+            NodeKind::Leaf(_) => unreachable!("a branch was expected"),
         }
     }
 
     fn values(&self) -> &Vec<Value> {
-        match self {
-            Node::Leaf(v) => v,
-            Node::Branch(_) => unreachable!("a leaf was expected"),
+        match &self.kind {
+            NodeKind::Leaf(v) => v,
+            NodeKind::Branch(_) => unreachable!("a leaf was expected"),
         }
     }
 
     fn values_mut(&mut self) -> &mut Vec<Value> {
-        match self {
-            Node::Leaf(v) => v,
-            Node::Branch(_) => unreachable!("a leaf was expected"),
+        match &mut self.kind {
+            NodeKind::Leaf(v) => v,
+            NodeKind::Branch(_) => unreachable!("a leaf was expected"),
         }
     }
 }
@@ -61,7 +106,7 @@ pub struct List {
     /// How far to shift an index to find its child of the root.
     shift: u32,
     root: Arc<Node>,
-    tail: Arc<Vec<Value>>,
+    tail: Arc<Node>,
 }
 
 impl Default for List {
@@ -69,8 +114,8 @@ impl Default for List {
         List {
             len: 0,
             shift: BITS,
-            root: Arc::new(Node::Branch(Vec::new())),
-            tail: Arc::new(Vec::new()),
+            root: Arc::new(Node::branch(Vec::new())),
+            tail: Arc::new(Node::leaf(Vec::new())),
         }
     }
 }
@@ -115,11 +160,19 @@ impl List {
         node.values()
     }
 
+    fn tail_values(&self) -> &Vec<Value> {
+        self.tail.values()
+    }
+
+    fn tail_values_mut(&mut self) -> &mut Vec<Value> {
+        Arc::make_mut(&mut self.tail).values_mut()
+    }
+
     pub fn get(&self, i: usize) -> Option<&Value> {
         if i >= self.len {
             None
         } else if i >= self.tail_offset() {
-            Some(&self.tail[i & MASK])
+            Some(&self.tail_values()[i & MASK])
         } else {
             Some(&self.leaf(i)[i & MASK])
         }
@@ -127,16 +180,20 @@ impl List {
 
     pub fn push(&mut self, value: Value) {
         if self.len - self.tail_offset() < WIDTH {
-            Arc::make_mut(&mut self.tail).push(value);
+            self.tail_values_mut().push(value);
             self.len += 1;
             return;
         }
         // The tail is full: move it into the tree.
-        let full = std::mem::replace(&mut self.tail, Arc::new(vec![value]));
-        let leaf = Arc::new(Node::Leaf(Arc::unwrap_or_clone(full)));
+        let full = std::mem::replace(&mut self.tail, Arc::new(Node::leaf(vec![value])));
+        let leaf = if Arc::strong_count(&full) == 1 {
+            full
+        } else {
+            Arc::new(Node::leaf(full.values().clone()))
+        };
         if (self.len >> BITS) > (1 << self.shift) {
             // The tree is full too: add a level.
-            let old = std::mem::replace(&mut self.root, Arc::new(Node::Branch(Vec::new())));
+            let old = std::mem::replace(&mut self.root, Arc::new(Node::branch(Vec::new())));
             let path = new_path(self.shift, leaf);
             *Arc::make_mut(&mut self.root).children_mut() = vec![old, path];
             self.shift += BITS;
@@ -150,7 +207,7 @@ impl List {
     pub fn set(&mut self, i: usize, value: Value) {
         assert!(i < self.len, "index in range");
         if i >= self.tail_offset() {
-            Arc::make_mut(&mut self.tail)[i & MASK] = value;
+            self.tail_values_mut()[i & MASK] = value;
             return;
         }
         let mut node = Arc::make_mut(&mut self.root);
@@ -174,20 +231,20 @@ impl List {
             _ => {}
         }
         if self.len - self.tail_offset() > 1 {
-            Arc::make_mut(&mut self.tail).pop();
+            self.tail_values_mut().pop();
             self.len -= 1;
             return;
         }
         // The tail empties: the last leaf of the tree becomes the tail.
         let new_tail = self.leaf(self.len - 2).clone();
         let root = pop_tail(self.len, self.shift, &self.root)
-            .unwrap_or_else(|| Arc::new(Node::Branch(Vec::new())));
+            .unwrap_or_else(|| Arc::new(Node::branch(Vec::new())));
         self.root = root;
         if self.shift > BITS && self.root.children().len() == 1 {
             self.root = self.root.children()[0].clone();
             self.shift -= BITS;
         }
-        self.tail = Arc::new(new_tail);
+        self.tail = Arc::new(Node::leaf(new_tail));
         self.len -= 1;
     }
 
@@ -205,46 +262,76 @@ impl List {
             if Arc::strong_count(n) > 1 {
                 return 0;
             }
-            match &**n {
-                Node::Branch(children) => {
+            match &n.kind {
+                NodeKind::Branch(children) => {
                     children.len() * size_of::<Arc<Node>>()
                         + children.iter().map(node).sum::<usize>()
                 }
-                Node::Leaf(values) => values.len() * size_of::<Value>(),
+                NodeKind::Leaf(values) => values.len() * size_of::<Value>(),
             }
         }
         let tail = if Arc::strong_count(&self.tail) > 1 {
             0
         } else {
-            self.tail.len() * size_of::<Value>()
+            self.tail_values().len() * size_of::<Value>()
         };
         node(&self.root) + tail
     }
 
-    /// Call `f` with the values in this list's nodes that aren't in `seen`
-    /// (by address), adding them to it, and return the bytes those nodes
-    /// use. The collector marks lists with this, so the nodes that versions
-    /// of a list share are visited, and counted, once.
-    pub fn visit_unseen(&self, seen: &mut HashSet<usize>, mut f: impl FnMut(&Value)) -> usize {
-        fn visit(n: &Arc<Node>, seen: &mut HashSet<usize>, f: &mut impl FnMut(&Value)) -> usize {
-            if !seen.insert(Arc::as_ptr(n) as usize) {
+    /// Call `f` with the values in this list's nodes that weren't already
+    /// marked with `cycle`, adding the marks, and return the bytes those
+    /// nodes use. The collector marks lists with this, so the nodes that
+    /// versions of a list share are visited, and counted, once.
+    pub fn visit_unseen(&self, cycle: u32, born_from: u32, mut f: impl FnMut(&Value)) -> usize {
+        fn visit(n: &Arc<Node>, cycle: u32, born_from: u32, f: &mut impl FnMut(&Value)) -> usize {
+            if n.born.load(Relaxed) < born_from || n.mark.swap(cycle, Relaxed) == cycle {
                 return 0;
             }
-            match &**n {
-                Node::Branch(children) => {
+            match &n.kind {
+                NodeKind::Branch(children) => {
                     children.len() * size_of::<Arc<Node>>()
-                        + children.iter().map(|c| visit(c, seen, f)).sum::<usize>()
+                        + children
+                            .iter()
+                            .map(|c| visit(c, cycle, born_from, f))
+                            .sum::<usize>()
                 }
-                Node::Leaf(values) => {
+                NodeKind::Leaf(values) => {
                     values.iter().for_each(&mut *f);
                     values.len() * size_of::<Value>()
                 }
             }
         }
-        let mut bytes = visit(&self.root, seen, &mut f);
-        if seen.insert(Arc::as_ptr(&self.tail) as usize) {
-            self.tail.iter().for_each(f);
-            bytes += self.tail.len() * size_of::<Value>();
+        let mut bytes = visit(&self.root, cycle, born_from, &mut f);
+        if self.tail.born.load(Relaxed) >= born_from && self.tail.mark.swap(cycle, Relaxed) != cycle
+        {
+            self.tail_values().iter().for_each(f);
+            bytes += self.tail_values().len() * size_of::<Value>();
+        }
+        bytes
+    }
+
+    /// Call `f` with the values in nodes not yet marked with major cycle
+    /// `color`, and return the bytes of those nodes.
+    pub fn visit_major(&self, color: u32, mut f: impl FnMut(&Value)) -> usize {
+        fn visit(n: &Arc<Node>, color: u32, f: &mut impl FnMut(&Value)) -> usize {
+            if n.major.swap(color, Relaxed) == color {
+                return 0;
+            }
+            match &n.kind {
+                NodeKind::Branch(children) => {
+                    children.len() * size_of::<Arc<Node>>()
+                        + children.iter().map(|c| visit(c, color, f)).sum::<usize>()
+                }
+                NodeKind::Leaf(values) => {
+                    values.iter().for_each(&mut *f);
+                    values.len() * size_of::<Value>()
+                }
+            }
+        }
+        let mut bytes = visit(&self.root, color, &mut f);
+        if self.tail.major.swap(color, Relaxed) != color {
+            self.tail_values().iter().for_each(f);
+            bytes += self.tail_values().len() * size_of::<Value>();
         }
         bytes
     }
@@ -252,13 +339,13 @@ impl List {
     /// Call `f` with every value, faster than [`List::iter`].
     pub fn for_each(&self, mut f: impl FnMut(&Value)) {
         fn visit(node: &Node, f: &mut impl FnMut(&Value)) {
-            match node {
-                Node::Branch(children) => children.iter().for_each(|c| visit(c, f)),
-                Node::Leaf(values) => values.iter().for_each(&mut *f),
+            match &node.kind {
+                NodeKind::Branch(children) => children.iter().for_each(|c| visit(c, f)),
+                NodeKind::Leaf(values) => values.iter().for_each(&mut *f),
             }
         }
         visit(&self.root, &mut f);
-        self.tail.iter().for_each(f);
+        self.tail_values().iter().for_each(f);
     }
 }
 
@@ -267,7 +354,7 @@ fn new_path(level: u32, leaf: Arc<Node>) -> Arc<Node> {
     if level == 0 {
         leaf
     } else {
-        Arc::new(Node::Branch(vec![new_path(level - BITS, leaf)]))
+        Arc::new(Node::branch(vec![new_path(level - BITS, leaf)]))
     }
 }
 
@@ -297,11 +384,11 @@ fn pop_tail(len: usize, level: u32, node: &Arc<Node>) -> Option<Arc<Node>> {
         }
         let mut kept = children[..index].to_vec();
         kept.extend(child);
-        Some(Arc::new(Node::Branch(kept)))
+        Some(Arc::new(Node::branch(kept)))
     } else if index == 0 {
         None
     } else {
-        Some(Arc::new(Node::Branch(children[..index].to_vec())))
+        Some(Arc::new(Node::branch(children[..index].to_vec())))
     }
 }
 
@@ -376,10 +463,9 @@ mod tests {
         let path = changed.unshared_bytes();
         assert!(path < 4 * 32 * size_of::<Value>(), "{path}");
         // Marking both visits each shared node once.
-        let mut seen = HashSet::new();
         let (mut a, mut b) = (0, 0);
-        let first = base.visit_unseen(&mut seen, |_| a += 1);
-        let second = changed.visit_unseen(&mut seen, |_| b += 1);
+        let first = base.visit_unseen(1, 0, |_| a += 1);
+        let second = changed.visit_unseen(1, 0, |_| b += 1);
         assert_eq!((a, first), (10_000, all));
         assert!(b <= 64 && second <= path, "{b} values, {second} bytes");
     }

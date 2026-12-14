@@ -538,6 +538,14 @@ struct Shared {
     over: bool,
 }
 
+/// The mark a stopped worker can help with while a collection runs.
+struct MarkSlot {
+    /// The collection's mark, once published.
+    job: Option<Arc<heap::MarkJob>>,
+    /// Whether a mark phase is under way, from the stop until it ends.
+    active: bool,
+}
+
 /// What one OS thread needs to run tasks: its view of the heap, the task
 /// it is running, the lock while it holds it, and the error that is
 /// stopping the program, if one is.
@@ -584,6 +592,9 @@ pub struct Runtime {
     /// Signalled when a worker stops for a collection, when a collection
     /// ends, and when the program does.
     changed: Condvar,
+    /// The mark stopped workers can help with, and its changes.
+    mark: Mutex<MarkSlot>,
+    mark_cv: Condvar,
     /// Notified once the program is over, for the thread that waits for
     /// its outcome: apart from `changed`, so that every collection and
     /// stop doesn't wake it.
@@ -748,6 +759,7 @@ impl Worker {
     ) -> MutexGuard<'static, Shared> {
         let rt = self.runtime;
         shared.collecting = true;
+        rt.begin_mark();
         rt.stop.store(true, SeqCst);
         while !rt.others_stopped(self.seat) {
             shared = rt
@@ -780,7 +792,7 @@ impl Worker {
             .filter_map(|s| s.0.as_ref())
             .flat_map(|f| f.live());
         self.garbage = Some(
-            self.heap.collect(
+            self.heap.collect_with(
                 running
                     .iter()
                     .chain(others)
@@ -789,8 +801,10 @@ impl Worker {
                     .chain(&rt.globals)
                     .chain(&rt.literals),
                 scheduler.held(),
+                |job| rt.publish_mark(job),
             ),
         );
+        rt.end_mark();
         shared.collecting = false;
         rt.stop.store(shared.over, SeqCst);
         rt.changed.notify_all();
@@ -965,7 +979,7 @@ impl Runtime {
         let state = &self.seats[seat].state;
         let was = state.swap(STOPPED, SeqCst);
         self.changed.notify_all();
-        while shared.collecting || shared.over {
+        loop {
             // Worker 0 is on the process's main thread when it has a
             // pinned task, and that thread reports how the program ended.
             if shared.over && seat == 0 && self.queues.has_pinned() {
@@ -980,13 +994,67 @@ impl Runtime {
                     .expect("a program with a pinned task reports itself");
                 std::process::exit(epilogue(self, outcome));
             }
-            shared = self
-                .changed
-                .wait(shared)
-                .unwrap_or_else(PoisonError::into_inner);
+            if !shared.collecting && !shared.over {
+                state.store(was, SeqCst);
+                return shared;
+            }
+            if shared.collecting {
+                drop(shared);
+                self.help_mark();
+                shared = self.lock();
+            } else {
+                shared = self
+                    .changed
+                    .wait(shared)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
         }
-        state.store(was, SeqCst);
-        shared
+    }
+
+    fn begin_mark(&self) {
+        let mut slot = self.mark.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.job = None;
+        slot.active = true;
+    }
+
+    fn publish_mark(&self, job: &Arc<heap::MarkJob>) {
+        let mut slot = self.mark.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.job = Some(job.clone());
+        self.mark_cv.notify_all();
+    }
+
+    fn end_mark(&self) {
+        let mut slot = self.mark.lock().unwrap_or_else(PoisonError::into_inner);
+        slot.job = None;
+        slot.active = false;
+        drop(slot);
+        self.mark_cv.notify_all();
+    }
+
+    /// Help with the collection's mark while this worker is stopped, until
+    /// the mark phase ends.
+    fn help_mark(&self) {
+        let mut slot = self.mark.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if let Some(job) = slot.job.clone() {
+                drop(slot);
+                job.help();
+                slot = self.mark.lock().unwrap_or_else(PoisonError::into_inner);
+                while slot.active && slot.job.as_ref().is_some_and(|j| Arc::ptr_eq(j, &job)) {
+                    slot = self
+                        .mark_cv
+                        .wait(slot)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            } else if slot.active {
+                slot = self
+                    .mark_cv
+                    .wait(slot)
+                    .unwrap_or_else(PoisonError::into_inner);
+            } else {
+                return;
+            }
+        }
     }
 
     fn span(&self, function: u32, ip: u32) -> Option<Span> {
@@ -1582,7 +1650,7 @@ unsafe fn call_intrinsic(
             seat: w.seat,
             task: w.task,
         };
-        intrinsics::channel_op(&rt.table, &mut tasks, f, args)
+        intrinsics::channel_op(&w.heap, &mut tasks, f, args)
     } else {
         let shared: *mut Shared = w.shared();
         // A cancelled task stops before an intrinsic, which may be one it
@@ -1622,6 +1690,7 @@ unsafe fn call_intrinsic(
             fiber.wait_note = note;
             fiber.wait_base = base;
             fiber.waits_in_deferred = in_deferred;
+            rt.tasks.slot(w.task).set_waits_in_deferred(in_deferred);
             w.seat().last_waiter.store(w.task + 1, Relaxed);
             // Its worker puts it down once it has switched away, and a
             // waker that comes first leaves it to be queued then.
@@ -2436,6 +2505,11 @@ fn load(meta: Meta, code: &[usize], enter: Enter, threads: usize) -> (Runtime, H
         }),
         work: Condvar::new(),
         changed: Condvar::new(),
+        mark: Mutex::new(MarkSlot {
+            job: None,
+            active: false,
+        }),
+        mark_cv: Condvar::new(),
         finished: Condvar::new(),
         stop: AtomicBool::new(false),
         seats: (0..threads)

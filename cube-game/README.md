@@ -26,8 +26,9 @@ also works.
 | Esc | Pause: frees the cursor and opens a menu to resume, change settings or quit |
 
 Aim at a block within eight units. The outline marks the target; placing adds
-a block against the face you're pointing at. The bottom layer is permanent.
-Edits survive unloading and revisiting a chunk, and last until you quit.
+a block against the face you're pointing at. The bottom layer at y −16 is
+permanent. Edits survive unloading and revisiting a chunk, and last until you
+quit.
 
 The top-right counter, set under **FPS counter**, measures completed frames over roughly 0.2 seconds.
 An average hides the slow frames that make motion stutter, so the line under it gives the slowest
@@ -54,12 +55,16 @@ until you quit; Esc or **Back** returns to the pause menu.
 | Fog | On / Off | On |
 | Flight speed | 4–32 blocks/second (Left Ctrl triples it) | 8 |
 | Wireframe | On / Off: draw chunk meshes as triangle edges, for debugging | Off |
+| Chunk boundaries | On / Off: outline drawn chunks with boxes, for debugging | Off |
 | FPS counter | Off, FPS, FPS + graph | FPS |
 
 Lowering the render distance unloads the outer chunks at once; raising it
 streams the new chunks in nearest first. With fog off, distant chunks keep
 their full color and the edge of the loaded area is visible. Wireframe shows
 the faces each chunk uploads and, with the FPS graph on, what culling skips.
+The Chunk boundaries option draws a box around each chunk drawn this frame,
+spanning its full 16 × 16 × 16 cube. It shows the seams between neighboring
+chunks and stacked layers, and follows the same culling.
 
 ## Day and night
 
@@ -91,15 +96,19 @@ audio device the game runs silently.
 
 ## Terrain streaming
 
-Walk or fly in any horizontal direction. `world.aja` generates 8 × 16 × 8
-chunks from world coordinates. A one-block border samples neighboring terrain
-and tree crowns so face culling and ambient occlusion agree across seams.
-Each column packs 16 block IDs into one integer to reduce garbage collection
-pauses. Only edited cells need to be remembered once a chunk leaves the active area.
+Walk or fly in any horizontal direction. `world.aja` generates 16 × 16 × 16
+chunks from world coordinates. Chunks stack vertically: the surface layer
+covers y 0..15, and a second layer underneath covers y −16..−1, extending the
+stone down a full chunk. The bottom layer at y −16 is permanent. A one-block
+border on every side samples neighboring terrain and tree crowns so face
+culling and ambient occlusion agree across seams, including between vertically
+stacked chunks. Each column, with its top and bottom apron, packs 18 block IDs
+into one integer to reduce garbage collection pauses. Only edited cells need
+to be remembered once a chunk leaves the active area.
 
-`stream.aja` keeps a window of chunks centered on the player's chunk: 29 × 29 at
-the default render distance of 14. Lower it to trade draw distance for memory
-and rendering cost.
+`stream.aja` keeps a window of chunks centered on the player's chunk: 29 × 29
+horizontally and two layers vertically at the default render distance of 14.
+Lower it to trade draw distance for memory and rendering cost.
 Missing chunks load in order of distance from the player: to the nearest point
 of each chunk, so the loaded area grows as a circle that matches the fog line
 rather than as a square. The queue is re-sorted whenever the player enters
@@ -117,7 +126,7 @@ meshes fade into the sky and their GPU resources are released on eviction.
 
 Each frame `Scene::draw` skips chunks that the fog hides completely and
 chunks whose bounding box lies wholly outside the view. A box spans
-only the heights its faces cover, not the full column. `frustum.aja` builds
+only the heights its faces cover, not the full chunk. `frustum.aja` builds
 the four side planes and the near plane through the eye, so the boxes are
 tested in the same player-relative coordinates the models are drawn in.
 

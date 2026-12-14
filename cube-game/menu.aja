@@ -5,10 +5,11 @@ import sky;
 
 // Options the settings page cycles through. Settings last until you quit.
 // `wire` is a debug view that draws chunk meshes as wireframes.
+// `boundaries` is a debug view that draws boxes around chunks.
 // `counter` is what the top-right FPS panel shows.
 pub struct Settings {
-    pub radius: int, pub fps: int, pub fog: bool, pub fly: int, pub wire: bool, pub counter: Counter,
-    pub volume: int,
+    pub radius: int, pub fps: int, pub fog: bool, pub fly: int, pub wire: bool, pub boundaries: bool,
+    pub counter: Counter, pub volume: int,
 }
 
 // The FPS panel: hidden, the number alone, or the number over a graph of
@@ -110,14 +111,15 @@ pub struct Page { pub settings: Settings, pub hours: float, pub back: bool }
 
 impl Settings {
     pub fn new() -> Settings {
-        Settings { radius: 14, fps: 240, fog: false, fly: 8, wire: false, counter: Counter::Fps, volume: 75 }
+        Settings { radius: 14, fps: 240, fog: false, fly: 8, wire: false, boundaries: false,
+            counter: Counter::Fps, volume: 75 }
     }
 
     // Draw the settings page for these settings and the time of day `hours`.
     pub fn page(self, hours: float) -> Page {
         let cx = raylib::GetScreenWidth() / 2;
-        let top = raylib::GetScreenHeight() / 2 - 262;
-        panel(cx, top, 400, 524, "Settings");
+        let top = raylib::GetScreenHeight() / 2 - 284;
+        panel(cx, top, 400, 568, "Settings");
         let mouse = raylib::GetMousePosition();
         let time = time_row(cx, top + 76, hours, mouse);
         let volume = row(cx, top + 120, "Sound volume", if self.volume == 0 { "Off" } else { "{self.volume}%" },
@@ -127,11 +129,12 @@ impl Settings {
         let fog = toggle(cx, top + 252, "Fog", self.fog, mouse);
         let fly = row(cx, top + 296, "Flight speed", "{self.fly} blocks/s", speeds(), self.fly, mouse);
         let wire = toggle(cx, top + 340, "Wireframe", self.wire, mouse);
-        DrawText("FPS counter", cx - 176, top + 392, 20, raylib::WHITE);
-        let counter = if pressed(cx - 4, top + 384, 180, 36, self.counter.label(), 20, mouse) { self.counter.next() }
+        let boundaries = toggle(cx, top + 384, "Chunk boundaries", self.boundaries, mouse);
+        DrawText("FPS counter", cx - 176, top + 436, 20, raylib::WHITE);
+        let counter = if pressed(cx - 4, top + 428, 180, 36, self.counter.label(), 20, mouse) { self.counter.next() }
             else { self.counter };
-        let back = button(cx, top + 436, "Back", mouse);
-        hint(cx, top + 494, "Esc to go back");
-        Page { settings: Settings { radius, fps, fog, fly, wire, counter, volume }, hours: time, back }
+        let back = button(cx, top + 480, "Back", mouse);
+        hint(cx, top + 538, "Esc to go back");
+        Page { settings: Settings { radius, fps, fog, fly, wire, boundaries, counter, volume }, hours: time, back }
     }
 }

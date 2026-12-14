@@ -1,5 +1,5 @@
 import std::raylib;
-import std::raylib::{Model, Color, Shader};
+import std::raylib::{Model, Color, Shader, rgb};
 import std::collections::{Map};
 import std::task::{Scope, Task};
 import frustum::{Frustum};
@@ -82,7 +82,9 @@ void main() \{
     shader
 }
 
-fn center(eye: Point) -> Key { world::origin(eye.x.floor().to_int(), eye.z.floor().to_int()) }
+fn center(eye: Point) -> Key {
+    world::origin(eye.x.floor().to_int(), 0, eye.z.floor().to_int())
+}
 
 impl Scene {
     pub fn new(scope: Scope, eye: Point, colors: List<Color>, radius: int, fog: bool) -> Scene {
@@ -132,11 +134,14 @@ impl Scene {
         let radius = self.radius;
         let dirty = self.dirty.filter(fn(key) { nearby(key, home, radius) });
         var missing: List<Key> = [];
-        for dz in -radius..(radius + 1) {
-            for dx in -radius..(radius + 1) {
-                let key = Key { x: home.x + dx * SIDE, z: home.z + dz * SIDE };
-                if !grid.loaded.contains_key(key) && !self.building(key) && !dirty.contains(key) {
-                    missing = missing.push(key);
+        for layer in 0..world::LAYERS {
+            let y = world::BOTTOM + layer * world::HEIGHT;
+            for dz in -radius..(radius + 1) {
+                for dx in -radius..(radius + 1) {
+                    let key = Key { x: home.x + dx * SIDE, y, z: home.z + dz * SIDE };
+                    if !grid.loaded.contains_key(key) && !self.building(key) && !dirty.contains(key) {
+                        missing = missing.push(key);
+                    }
                 }
             }
         }
@@ -244,23 +249,33 @@ impl Scene {
     // Skip chunks wholly outside the view, or past the horizon where the fog
     // hides them completely. Without fog every loaded chunk in view is drawn.
     // With `wire`, draw each triangle's edges only, to inspect the meshes and
-    // culling. Returns how many chunks were drawn.
-    pub fn draw(self, eye: Point, view: Frustum, wire: bool) -> int {
+    // culling. With `boundaries`, outline each drawn chunk's full 16³ cube
+    // with boxes, to inspect chunk seams and streaming. Returns how many
+    // chunks were drawn.
+    pub fn draw(self, eye: Point, view: Frustum, wire: bool, boundaries: bool) -> int {
         let side = SIDE.to_float();
         let limit = horizon(self.radius).to_float();
+        let height = world::HEIGHT.to_float();
         var drawn = 0;
         for tile in self.tiles {
             let x = tile.key.x.to_float() - eye.x;
+            let y = tile.key.y.to_float();
             let z = tile.key.z.to_float() - eye.z;
             // The chunk's nearest point to the eye in the horizontal plane.
             let nx = x.max(0.0).min(x + side);
             let nz = z.max(0.0).min(z + side);
             if self.fog && nx * nx + nz * nz >= limit * limit { continue; }
-            let bottom = tile.low.to_float() - eye.y;
+            let bottom = y + tile.low.to_float() - eye.y;
             if !view.sees(x, bottom, z, side, (tile.high - tile.low).to_float(), side) { continue; }
-            let at = Point::new(x, -eye.y, z).near();
+            let at = Point::new(x, y - eye.y, z).near();
             if wire { raylib::DrawModelWires(tile.model, at, 1.0, raylib::WHITE); }
             else { raylib::DrawModel(tile.model, at, 1.0, raylib::WHITE); }
+            if boundaries {
+                // Each chunk is a 16 × 16 × 16 cube; bright magenta stands
+                // apart from terrain, sky and wireframe.
+                let center = Point::new(x + side * 0.5, y + height * 0.5 - eye.y, z + side * 0.5).near();
+                raylib::DrawCubeWires(center, side.to_f32(), height.to_f32(), side.to_f32(), rgb(255, 92, 220));
+            }
             drawn = drawn + 1;
         }
         drawn

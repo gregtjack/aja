@@ -339,6 +339,46 @@ fn test_reports_errors_in_tests_before_running_any() {
 }
 
 #[test]
+fn gc_trace_reports_each_collection_and_drop() {
+    let dir = Dir::new("gc-trace");
+    let file = dir.program(
+        "fn main() {
+    var i = 0;
+    var total = 0;
+    while i < 20_000 {
+        let s = \"garbage {i}\";
+        total = total + s.len();
+        i = i + 1;
+    }
+    println(total);
+}",
+    );
+    let (out, err, code) = run(aja().env("AJA_GC", "trace").arg(&file), "");
+    assert_eq!(code, Some(0));
+    assert_eq!(out, "248890\n");
+    let line = err
+        .lines()
+        .find(|l| l.starts_with("gc #") && l.contains(" mark "))
+        .unwrap_or_else(|| panic!("no collection trace in {err}"));
+    for field in [
+        " sweep ",
+        " ms, live ",
+        " bytes in ",
+        " slots, ",
+        " slots used, ",
+        " garbage slots",
+    ] {
+        assert!(line.contains(field), "{line}");
+    }
+    assert!(
+        err.lines().any(|l| l.starts_with("gc #")
+            && l.contains(" drop ")
+            && l.contains(" garbage objects")),
+        "{err}"
+    );
+}
+
+#[test]
 fn the_testing_example_passes() {
     let (out, err, code) = run(aja().arg("test").arg("../../examples/testing.aja"), "");
     assert_eq!((err.as_str(), code), ("", Some(0)), "{out}");

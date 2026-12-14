@@ -8,7 +8,6 @@ use std::sync::Arc;
 use crate::ast::Span;
 
 use super::{
-    heap::Table,
     heap::{Gc, Heap},
     internal_error, native,
     scheduler::{Intrinsic, Outcome, Scheduler, TaskId, TaskStack, Wait},
@@ -248,7 +247,7 @@ fn wake_receiver(
 
 /// Run `f`, which sends on, receives from, or closes a channel, for the
 /// running task: under the channel's lock, and nothing else's.
-pub fn channel_op(table: &Table, tasks: &mut impl Tasks, f: Intrinsic, args: &[Value]) -> Outcome {
+pub fn channel_op(heap: &Heap, tasks: &mut impl Tasks, f: Intrinsic, args: &[Value]) -> Outcome {
     let arg = |i: usize| args[i].clone();
     match f {
         Intrinsic::Send => {
@@ -260,7 +259,7 @@ pub fn channel_op(table: &Table, tasks: &mut impl Tasks, f: Intrinsic, args: &[V
                 native::set_status(native::OK, String::new());
                 return Outcome::Value(Value::Void);
             }
-            if table.reaches_cell(&value) {
+            if heap.reaches_cell(&value) {
                 return Outcome::Error(
                     "cannot send this value: it can reach a `var` or a `Buffer` of the \
                      task sending it, and those belong to one task (send a copy, made \
@@ -269,7 +268,8 @@ pub fn channel_op(table: &Table, tasks: &mut impl Tasks, f: Intrinsic, args: &[V
                 );
             }
             let current = tasks.current();
-            let mut c = table.lock_channel(ch);
+            let new = value.handle();
+            let mut c = heap.lock_channel(ch);
             if c.closed {
                 native::set_status(native::END_OF_INPUT, "the channel is closed".to_string());
                 return Outcome::Value(Value::Void);
@@ -277,6 +277,7 @@ pub fn channel_op(table: &Table, tasks: &mut impl Tasks, f: Intrinsic, args: &[V
             native::set_status(native::OK, String::new());
             if c.buffer.len() < c.capacity {
                 c.buffer.push_back(value);
+                heap.remember_write(ch, None, new);
                 wake_receiver(tasks, &mut c.receivers);
                 Outcome::Value(Value::Void)
             } else {
@@ -284,6 +285,7 @@ pub fn channel_op(table: &Table, tasks: &mut impl Tasks, f: Intrinsic, args: &[V
                 // receiver already waiting on a channel that holds none.
                 let n = tasks.waiting_for(Wait::Send(ch));
                 c.senders.push_back((current, n, value));
+                heap.remember_write(ch, None, new);
                 wake_receiver(tasks, &mut c.receivers);
                 Outcome::Wait
             }
@@ -293,7 +295,7 @@ pub fn channel_op(table: &Table, tasks: &mut impl Tasks, f: Intrinsic, args: &[V
                 internal_error("Channel", &arg(0));
             };
             let current = tasks.current();
-            let c = &mut *table.lock_channel(ch);
+            let c = &mut *heap.lock_channel(ch);
             // The value of the first sender still waiting, whose wait this
             // ends, as its value is taken.
             let mut next_sent = || {
@@ -317,6 +319,7 @@ pub fn channel_op(table: &Table, tasks: &mut impl Tasks, f: Intrinsic, args: &[V
             match got {
                 Some(v) => {
                     native::set_status(native::OK, String::new());
+                    heap.remember_write(ch, v.handle(), v.handle());
                     Outcome::Value(v)
                 }
                 None if c.closed || matches!(args[1], Value::Bool(false)) => {
@@ -334,14 +337,15 @@ pub fn channel_op(table: &Table, tasks: &mut impl Tasks, f: Intrinsic, args: &[V
             let Value::Channel(ch) = arg(0) else {
                 internal_error("Channel", &arg(0));
             };
-            let mut c = table.lock_channel(ch);
+            let mut c = heap.lock_channel(ch);
             c.closed = true;
             // Receivers get what is left, then `None`; senders still
             // waiting find it closed and keep their values.
             for (id, n) in std::mem::take(&mut c.receivers) {
                 tasks.wake(id, n, false);
             }
-            for (id, n, _) in std::mem::take(&mut c.senders) {
+            for (id, n, v) in std::mem::take(&mut c.senders) {
+                heap.remember_write(ch, v.handle(), None);
                 tasks.wake(id, n, false);
             }
             Outcome::Value(Value::Void)

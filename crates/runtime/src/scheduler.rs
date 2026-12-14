@@ -655,7 +655,7 @@ impl<S: TaskStack> Scheduler<S> {
         self.slot(id).is_parked()
             && waiting.is_some()
             && !matches!(waiting, Some(Wait::Close(_)))
-            && !self.stack(id).waits_in_deferred()
+            && !self.slot(id).waits_in_deferred()
     }
 
     /// The task waiting longest to be told how its wait went, for a
@@ -829,7 +829,10 @@ impl<S: TaskStack> Scheduler<S> {
     /// task. In the VM, every frame's `ip` must be up to date.
     pub fn wait(&mut self, stack: &mut S) -> Next {
         self.step();
-        let parked = self.slot(self.current).parked();
+        let waits = stack.waits_in_deferred();
+        let slot = self.slot(self.current);
+        slot.set_waits_in_deferred(waits);
+        let parked = slot.parked();
         debug_assert!(
             parked,
             "nothing wakes a task while it switches away in the VM"
@@ -878,8 +881,12 @@ impl<S: TaskStack> Scheduler<S> {
                 let state = heap.task(handle);
                 state.cancelled = value.is_none();
                 state.result = value;
+                let result = state.result.as_ref().and_then(Value::handle);
                 for joiner in std::mem::take(&mut state.joiners) {
                     self.wake_for(joiner, Wait::Join(handle));
+                }
+                if result.is_some() {
+                    heap.remember_write(handle, None, result);
                 }
                 let state = heap.scope(scope);
                 state.live -= 1;

@@ -1843,20 +1843,27 @@ a pass over each function before compiling it. A closure that calls itself
 through its `let` captures itself, filled in as soon as it is made.
 
 Closures, cells, boxed structs, enums, and strings live on a garbage-collected heap (`crates/runtime/src/heap.rs`). The
-collector is a precise mark-and-sweep: it starts from the registers in use,
-the globals, and the call frames, marks every object reachable from them, and
-frees the rest, so cycles (such as a closure that calls itself through a
-variable it captures) are freed too. It runs when the VM allocates, once as
-many bytes have been allocated since the last collection as survived it, so
-a few large strings trigger it as surely as many small objects. A new version
-of a list counts only the nodes it doesn't share with the one it came from,
-and the collector visits (and counts) a node that versions share once, so
-building a list a value at a time stays linear. String literals are put
-on the heap once, when the code using them is loaded, and kept as roots;
-strings built with `+` are freed once unreachable. A string may be at most
-`i32::MAX` bytes; building a longer one is a runtime error. The VM tests run with the
-collector in stress mode, collecting before every allocation, so any value
-the VM forgets to keep reachable is caught.
+collector is generational and non-moving: a minor collection starts from the
+registers in use, the globals, the call frames, and the old objects that have
+changed since the last collection, marks the young objects reachable from
+them, promotes those that survive, and frees the rest lazily. Major marking
+starts when the old generation has doubled since the last major, with a
+short stop marking roots; write barriers darken overwritten values and new
+objects start marked, while slices of the mark run at minor collections
+until a final stop, so cycles (such as a closure that calls itself through
+a variable it captures) are freed too. A new version of a list counts only
+the nodes it doesn't share with the one it came from, a minor doesn't enter
+nodes made before the last collection, and the collector visits a node that
+versions share once, so building a list a value at a time stays linear.
+String literals are put on the heap once, when the code using them is
+loaded, and kept as roots; strings built with `+` are freed once
+unreachable. A string may be at most `i32::MAX` bytes; building a longer
+one is a runtime error. The VM tests run with the collector in stress mode,
+collecting before every allocation, so any value the VM forgets to keep
+reachable or remember is caught. With `AJA_GC=trace`, each collection
+prints its mark time, live bytes and slots, and `minor` or `major` to
+standard error, and each lazy sweep prints its sweep and drop times and how
+much garbage it freed.
 
 ## Status
 

@@ -30,16 +30,17 @@
 //! where it keeps no value outside the roots it is given.
 
 use std::{
-    cell::{Cell, UnsafeCell},
+    cell::UnsafeCell,
     cmp::Ordering,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     hash::{BuildHasher, DefaultHasher, Hash, Hasher, RandomState},
     ops::Deref,
     ptr::NonNull,
     sync::{
-        atomic::{AtomicBool, AtomicIsize, AtomicU64, AtomicUsize, Ordering::Relaxed},
-        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed},
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
     },
+    time::{Duration, Instant},
 };
 
 use super::{
@@ -54,7 +55,7 @@ use super::{
 };
 
 /// A handle to an object on the heap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(transparent)]
 pub struct Gc(u32);
 
@@ -191,11 +192,79 @@ impl Obj {
                 }
             }
     }
+
+    /// The bytes of the object itself, leaving a list/map/tree's nodes to
+    /// be counted as the major marker walks them.
+    fn size_without_nodes(&self) -> usize {
+        size_of::<Option<Obj>>()
+            + match self {
+                Obj::Closure(c) => c.upvalues.len() * size_of::<Value>(),
+                Obj::Cell(_) => 0,
+                Obj::Data(_, fields) => fields.len() * size_of::<Value>(),
+                Obj::Str(s) => s.terminated.len(),
+                Obj::List(_)
+                | Obj::Map(_)
+                | Obj::Set(_)
+                | Obj::SortedMap(_)
+                | Obj::SortedSet(_) => 0,
+                Obj::Buffer(e) | Obj::Array(e) => e.bytes(),
+                Obj::Scope(_) => size_of::<ScopeState>(),
+                Obj::Task(t) => size_of::<TaskState>() + t.joiners.len() * size_of::<TaskId>(),
+                // Don't lock a channel here: a barrier may hold its lock.
+                Obj::Channel(_) => size_of::<ChannelState>(),
+            }
+    }
 }
 
 /// Collect once the heap uses this many bytes, at the least: about a
 /// thousand small objects.
 const MIN_THRESHOLD: usize = 64 << 10;
+
+/// A slot reserved by a view, not yet holding an object. It is never a
+/// collection cycle, so sweeping skips it.
+const RESERVED: u32 = u32::MAX;
+
+/// Slot flag: the object is in the old generation.
+const OLD: u32 = 1;
+/// Slot flag: the old object has been written since its last scan.
+const REMEMBERED: u32 = 2;
+/// Slot flag: the object can reach no cell (see [`Table::reaches_cell`]).
+const CELL_FREE: u32 = 4;
+/// The low flag bits; the major cycle colour lives above them.
+const FLAGS_MASK: u32 = OLD | REMEMBERED | CELL_FREE;
+const MAJOR_SHIFT: u32 = 3;
+
+fn major_bits(flags: u32) -> u32 {
+    flags >> MAJOR_SHIFT
+}
+
+fn with_major(flags: u32, color: u32) -> u32 {
+    (flags & FLAGS_MASK) | (color << MAJOR_SHIFT)
+}
+
+/// How many values of a buffer share a remembered card.
+const CARD: usize = 64;
+
+/// Under stress, run a major collection every this many collections.
+const STRESS_MAJOR_EVERY: usize = 16;
+
+/// The next collection or scan cycle for marking slots and nodes.
+static NEXT_MARK: AtomicU32 = AtomicU32::new(1);
+/// The cycle nodes made now carry as their birth cycle.
+static CURRENT_BIRTH: AtomicU32 = AtomicU32::new(0);
+
+pub(crate) fn current_birth() -> u32 {
+    CURRENT_BIRTH.load(Relaxed)
+}
+
+fn next_mark() -> u32 {
+    loop {
+        let cycle = NEXT_MARK.fetch_add(1, Relaxed);
+        if cycle != 0 && cycle != RESERVED {
+            return cycle;
+        }
+    }
+}
 
 /// The longest string, in bytes. Lengths fit in an `int`.
 pub const MAX_STR_LEN: usize = i32::MAX as usize;
@@ -221,12 +290,12 @@ pub struct Table {
 struct Slot {
     /// The object; `None` for a free slot, or one never used.
     obj: UnsafeCell<Option<Obj>>,
-    /// Whether the collector has found the object reachable.
-    marked: Cell<bool>,
-    /// Whether the object has been found to reach no cell (see
-    /// [`Table::reaches_cell`]). Objects never change once made, so that
-    /// stays true until the slot is reused.
-    cell_free: AtomicBool,
+    /// The collection cycle that last marked the object, [`RESERVED`] for
+    /// a slot a view has taken but not yet filled, or 0.
+    marked: AtomicU32,
+    /// Generation and scan bits, and the major cycle colour this slot was
+    /// marked with.
+    flags: AtomicU32,
 }
 
 // SAFETY: an object is read by several threads only while nothing changes
@@ -246,9 +315,9 @@ impl Table {
     pub fn reaches_cell(&self, value: &Value) -> bool {
         let mut work: Vec<Gc> = value.handle().into_iter().collect();
         let mut visited = HashSet::new();
-        let mut seen_nodes = HashSet::new();
+        let cycle = next_mark();
         while let Some(gc) = work.pop() {
-            if self.slot(gc).cell_free.load(Relaxed) || !visited.insert(gc.0) {
+            if self.slot(gc).flags.load(Relaxed) & CELL_FREE != 0 || !visited.insert(gc.0) {
                 continue;
             }
             let mut add = |v: &Value| work.extend(v.handle());
@@ -260,13 +329,13 @@ impl Table {
                 Obj::Closure(c) => c.upvalues.iter().for_each(&mut add),
                 Obj::Data(_, fields) => fields.iter().for_each(&mut add),
                 Obj::List(l) => {
-                    l.visit_unseen(&mut seen_nodes, add);
+                    l.visit_unseen(cycle, 0, add);
                 }
                 Obj::Map(m) | Obj::Set(m) => {
-                    m.visit_unseen(&mut seen_nodes, add);
+                    m.visit_unseen(cycle, 0, add);
                 }
                 Obj::SortedMap(t) | Obj::SortedSet(t) => {
-                    t.visit_unseen(&mut seen_nodes, add);
+                    t.visit_unseen(cycle, 0, add);
                 }
                 // Handles to share. What is sent on a channel was checked
                 // when it was sent.
@@ -274,7 +343,7 @@ impl Table {
             }
         }
         for i in visited {
-            self.slot(Gc(i)).cell_free.store(true, Relaxed);
+            self.slot(Gc(i)).flags.fetch_or(CELL_FREE, Relaxed);
         }
         false
     }
@@ -858,6 +927,37 @@ impl Table {
     }
 }
 
+/// The young objects one view has made since the last collection.
+struct Young {
+    slots: UnsafeCell<Vec<Gc>>,
+}
+
+// SAFETY: only the view that owns a list pushes to it, and a collection
+// reads it only while every view is stopped.
+unsafe impl Send for Young {}
+unsafe impl Sync for Young {}
+
+impl Young {
+    fn new() -> Arc<Young> {
+        Arc::new(Young {
+            slots: UnsafeCell::new(Vec::new()),
+        })
+    }
+
+    fn push(&self, gc: Gc) {
+        // SAFETY: this view is the only one changing the vector.
+        unsafe { (&mut *self.slots.get()).push(gc) };
+    }
+}
+
+/// Old objects written since the last collection, whose children a minor
+/// collection must scan. Buffers keep a card per changed run of elements.
+#[derive(Default)]
+struct Remembered {
+    objects: Vec<Gc>,
+    buffers: HashMap<Gc, Vec<u64>>,
+}
+
 /// What the views of a heap share: the objects, and which slots are free.
 struct Store {
     table: Table,
@@ -872,8 +972,43 @@ struct Store {
     threshold: AtomicUsize,
     /// The least `threshold` is.
     min_threshold: AtomicUsize,
+    /// The bytes and slots of old-generation objects.
+    old_bytes: AtomicUsize,
+    old_slots: AtomicUsize,
+    /// Run a major collection once `old_bytes` passes this.
+    major_threshold: AtomicUsize,
     /// How many objects haven't been freed, as the views have counted them.
     live: AtomicIsize,
+    /// The current collection cycle, which new objects are marked with.
+    cycle: AtomicU32,
+    /// The cycle of the last collection on this heap; nodes younger than
+    /// this are entered by a minor collection.
+    last_cycle: AtomicU32,
+    /// Whether an incremental major marking cycle is under way.
+    major_active: AtomicBool,
+    /// The colour of the current or last major cycle.
+    major_color: AtomicU32,
+    /// Handles already marked for the current major cycle whose children
+    /// still need to be scanned.
+    major_queue: Mutex<Vec<Gc>>,
+    /// Live bytes and slots found by the current major cycle.
+    major_live_bytes: AtomicUsize,
+    major_live_slots: AtomicUsize,
+    /// How many slots have been used, for checking handles cheaply.
+    slot_count: AtomicUsize,
+    /// Bytes allocated since the last collection, for major mark slices.
+    allocated: AtomicUsize,
+    /// The young lists of every view of this heap.
+    young_lists: Mutex<Vec<Arc<Young>>>,
+    /// Old objects written since the last collection.
+    remembered: Mutex<Remembered>,
+    /// How many stress collections have run, to schedule major ones.
+    stress_collections: AtomicUsize,
+    /// Whether to print a line for each collection and garbage drop, from
+    /// `AJA_GC=trace`.
+    trace: bool,
+    /// The number of the last collection, for the lines `AJA_GC=trace` prints.
+    collections: AtomicU64,
 }
 
 /// The heap's slots.
@@ -883,6 +1018,8 @@ struct Slots {
     usable: usize,
     /// Free slots that no view has taken.
     free: Vec<u32>,
+    /// The next slot for the lazy sweep to check; it wraps around `len`.
+    sweep: usize,
 }
 
 /// A view of a heap, which one thread uses to make, read, and change its
@@ -892,6 +1029,8 @@ pub struct Heap {
     store: Arc<Store>,
     /// The store's, here to read objects with one step fewer.
     table: Table,
+    /// Handles this view has made since the last collection.
+    young: Arc<Young>,
     /// Free slots this view has taken, for its new objects.
     taken: Vec<u32>,
     /// The bytes and objects this view has made since it last added them
@@ -915,7 +1054,225 @@ pub struct Heap {
 /// They are out of the heap already, and nothing else can reach them, so
 /// a thread can drop them while the others use the heap.
 pub struct Garbage {
-    _objects: Vec<Obj>,
+    objects: Vec<Obj>,
+    /// The collection this came from, when `AJA_GC=trace` prints its drop.
+    trace: Option<u64>,
+}
+
+impl Drop for Garbage {
+    fn drop(&mut self) {
+        let Some(collection) = self.trace.take() else {
+            return;
+        };
+        let objects = self.objects.len();
+        let started = Instant::now();
+        let garbage = std::mem::take(&mut self.objects);
+        drop(garbage);
+        let elapsed = started.elapsed();
+        eprintln!(
+            "gc #{collection} drop {:.3} ms, {objects} garbage objects",
+            elapsed.as_secs_f64() * 1000.0,
+        );
+    }
+}
+
+/// Whether `AJA_GC` asks for a line for each collection and garbage drop.
+fn tracing() -> bool {
+    std::env::var("AJA_GC").is_ok_and(|v| v.split(',').any(|part| part.trim() == "trace"))
+}
+
+fn millis(d: Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+/// How many handles a marker takes from the shared work queue at a time.
+const MARK_BATCH: usize = 64;
+
+struct MarkWork {
+    /// Handles that idle markers can take, in batches, or steal.
+    queue: Vec<Gc>,
+    /// Markers waiting for work or for another marker to finish.
+    idle: usize,
+    /// Markers taking part, including the one that started the collection.
+    markers: usize,
+    /// Whether every marker has finished.
+    done: bool,
+}
+
+/// One collection's parallel mark. The collecting worker drives it, and
+/// other stopped workers join it to help while the views are stopped.
+pub(crate) struct MarkJob {
+    table: Table,
+    cycle: u32,
+    /// Whether this is a minor collection: old slots are skipped.
+    minor: bool,
+    /// For a minor collection, the cycle nodes made before it must be
+    /// older than; 0 enters every node for a major collection.
+    born_from: u32,
+    /// The number of slots in use when marking started.
+    len: usize,
+    work: Mutex<MarkWork>,
+    cv: Condvar,
+    /// How many markers are idle, for a busy marker to see without a lock.
+    waiting: AtomicUsize,
+    live_bytes: AtomicUsize,
+    live_slots: AtomicUsize,
+}
+
+impl MarkJob {
+    fn new(table: Table, cycle: u32, minor: bool, born_from: u32, len: usize) -> MarkJob {
+        MarkJob {
+            table,
+            cycle,
+            minor,
+            born_from,
+            len,
+            work: Mutex::new(MarkWork {
+                queue: Vec::new(),
+                idle: 0,
+                markers: 1,
+                done: false,
+            }),
+            cv: Condvar::new(),
+            waiting: AtomicUsize::new(0),
+            live_bytes: AtomicUsize::new(0),
+            live_slots: AtomicUsize::new(0),
+        }
+    }
+
+    /// Join the mark from another stopped worker, if it isn't done yet.
+    pub(crate) fn help(&self) {
+        let joined = {
+            let mut work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
+            if work.done {
+                false
+            } else {
+                work.markers += 1;
+                true
+            }
+        };
+        if joined {
+            self.run_marker(Vec::new());
+        }
+    }
+
+    fn mark_gc(&self, gc: Gc, local: &mut Vec<Gc>, bytes: &mut usize, slots: &mut usize) {
+        // A stale register may hold a handle that was never made or was
+        // freed. Keeping a reused slot a while longer does no harm.
+        if gc.0 as usize >= self.len {
+            return;
+        }
+        let slot = self.table.slot(gc);
+        // SAFETY: every view that changes objects is stopped for the mark.
+        let Some(obj) = (unsafe { &*slot.obj.get() }) else {
+            return;
+        };
+        if self.minor && slot.flags.load(Relaxed) & OLD != 0 {
+            return;
+        }
+        if slot.marked.swap(self.cycle, Relaxed) == self.cycle {
+            return;
+        }
+        *slots += 1;
+        *bytes += match obj {
+            Obj::List(l) => {
+                size_of::<Option<Obj>>()
+                    + l.visit_unseen(self.cycle, self.born_from, |v| local.extend(v.handle()))
+            }
+            Obj::Map(m) | Obj::Set(m) => {
+                size_of::<Option<Obj>>()
+                    + m.visit_unseen(self.cycle, self.born_from, |v| local.extend(v.handle()))
+            }
+            Obj::SortedMap(t) | Obj::SortedSet(t) => {
+                size_of::<Option<Obj>>()
+                    + t.visit_unseen(self.cycle, self.born_from, |v| local.extend(v.handle()))
+            }
+            other => other.size(),
+        };
+        match obj {
+            Obj::Closure(c) => local.extend(c.upvalues.iter().filter_map(Value::handle)),
+            Obj::Cell(v) => local.extend(v.handle()),
+            Obj::Data(_, fields) => local.extend(fields.iter().filter_map(Value::handle)),
+            Obj::Buffer(e) | Obj::Array(e) => {
+                local.extend(e.values().iter().filter_map(Value::handle))
+            }
+            Obj::Str(_)
+            | Obj::Scope(_)
+            | Obj::List(_)
+            | Obj::Map(_)
+            | Obj::Set(_)
+            | Obj::SortedMap(_)
+            | Obj::SortedSet(_) => {}
+            Obj::Task(t) => local.extend(t.result.as_ref().and_then(Value::handle)),
+            Obj::Channel(c) => {
+                let c = c.lock().unwrap_or_else(PoisonError::into_inner);
+                local.extend(
+                    c.buffer
+                        .iter()
+                        .chain(c.senders.iter().map(|(_, _, v)| v))
+                        .filter_map(Value::handle),
+                );
+            }
+        }
+    }
+
+    fn run_marker(&self, mut local: Vec<Gc>) {
+        let mut bytes = 0usize;
+        let mut slots = 0usize;
+        loop {
+            if let Some(gc) = local.pop() {
+                self.mark_gc(gc, &mut local, &mut bytes, &mut slots);
+                // Let an idle marker take half of a stack that has grown.
+                if local.len() > 1 && self.waiting.load(Relaxed) > 0 {
+                    let mut work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !work.done {
+                        let half = local.len() / 2;
+                        let start = local.len() - half;
+                        work.queue.extend(local.drain(start..));
+                        drop(work);
+                        self.cv.notify_all();
+                    }
+                }
+                continue;
+            }
+            let mut work = self.work.lock().unwrap_or_else(PoisonError::into_inner);
+            if work.done {
+                break;
+            }
+            if !work.queue.is_empty() {
+                let take = work.queue.len().min(MARK_BATCH);
+                let start = work.queue.len() - take;
+                local.extend(work.queue.drain(start..));
+                drop(work);
+                continue;
+            }
+            self.live_bytes.fetch_add(bytes, Relaxed);
+            bytes = 0;
+            self.live_slots.fetch_add(slots, Relaxed);
+            slots = 0;
+            work.idle += 1;
+            self.waiting.store(work.idle, Relaxed);
+            if work.idle >= work.markers {
+                work.done = true;
+                self.cv.notify_all();
+                break;
+            }
+            while !work.done && work.queue.is_empty() {
+                work = self.cv.wait(work).unwrap_or_else(PoisonError::into_inner);
+            }
+            work.idle -= 1;
+            self.waiting.store(work.idle, Relaxed);
+            if work.done && work.queue.is_empty() {
+                break;
+            }
+        }
+        if bytes != 0 {
+            self.live_bytes.fetch_add(bytes, Relaxed);
+        }
+        if slots != 0 {
+            self.live_slots.fetch_add(slots, Relaxed);
+        }
+    }
 }
 
 /// What a thread does around a call that may block for long, such as one
@@ -934,6 +1291,9 @@ const GROWTH: usize = 1 << 14;
 /// How many free slots a view takes at a time.
 const TAKE: usize = 256;
 
+/// How many slots a lazy sweep checks at most when a view takes slots.
+const SWEEP_RUN: usize = 4 * TAKE;
+
 /// How many bytes a view makes before adding them to the store's count,
 /// which decides when to collect.
 const COUNT_EVERY: usize = 16 << 10;
@@ -948,11 +1308,29 @@ impl Heap {
                 len: 0,
                 usable: 0,
                 free: Vec::new(),
+                sweep: 0,
             }),
             bytes: AtomicUsize::new(0),
             threshold: AtomicUsize::new(MIN_THRESHOLD),
             min_threshold: AtomicUsize::new(MIN_THRESHOLD),
+            old_bytes: AtomicUsize::new(0),
+            old_slots: AtomicUsize::new(0),
+            major_threshold: AtomicUsize::new(MIN_THRESHOLD),
             live: AtomicIsize::new(0),
+            cycle: AtomicU32::new(0),
+            last_cycle: AtomicU32::new(0),
+            major_active: AtomicBool::new(false),
+            major_color: AtomicU32::new(0),
+            major_queue: Mutex::new(Vec::new()),
+            major_live_bytes: AtomicUsize::new(0),
+            major_live_slots: AtomicUsize::new(0),
+            slot_count: AtomicUsize::new(0),
+            allocated: AtomicUsize::new(0),
+            young_lists: Mutex::new(Vec::new()),
+            remembered: Mutex::new(Remembered::default()),
+            stress_collections: AtomicUsize::new(0),
+            trace: tracing(),
+            collections: AtomicU64::new(0),
         });
         Heap::view(store, false)
     }
@@ -962,9 +1340,16 @@ impl Heap {
     }
 
     fn view(store: Arc<Store>, stress: bool) -> Heap {
+        let young = Young::new();
+        store
+            .young_lists
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(young.clone());
         Heap {
             table: store.table,
             store,
+            young,
             taken: Vec::new(),
             bytes: 0,
             live: 0,
@@ -998,6 +1383,259 @@ impl Heap {
         Heap::view(self.store.clone(), self.stress)
     }
 
+    /// Remember an old object whose field was just written, so a minor
+    /// collection scans it. Young objects need no barrier.
+    pub(crate) fn remember(&self, gc: Gc) {
+        let slot = self.table.slot(gc);
+        if slot.flags.load(Relaxed) & OLD == 0 {
+            return;
+        }
+        if slot.flags.fetch_or(REMEMBERED, Relaxed) & REMEMBERED == 0 {
+            self.store
+                .remembered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .objects
+                .push(gc);
+        }
+    }
+
+    /// Remember an old object written to, and darken the values it
+    /// overwrote and now holds for an incremental major cycle.
+    pub(crate) fn remember_write(&self, target: Gc, old: Option<Gc>, new: Option<Gc>) {
+        self.remember(target);
+        if self.store.major_active.load(Relaxed) {
+            if let Some(gc) = old {
+                self.major_enqueue(gc);
+            }
+            if let Some(gc) = new {
+                self.major_enqueue(gc);
+            }
+        }
+    }
+
+    /// Darken both values of a write into a root table, such as a global.
+    pub fn globals_write(&self, old: Option<Gc>, new: Option<Gc>) {
+        if self.store.major_active.load(Relaxed) {
+            if let Some(gc) = old {
+                self.major_enqueue(gc);
+            }
+            if let Some(gc) = new {
+                self.major_enqueue(gc);
+            }
+        }
+    }
+
+    /// Mark slot `gc` with the major cycle colour `color`, returning
+    /// whether it was newly marked. Its bytes and slot are counted now;
+    /// its children are counted when it is scanned.
+    fn major_mark_bits(&self, gc: Gc, color: u32) -> bool {
+        if gc.0 as usize >= self.store.slot_count.load(Relaxed) {
+            return false;
+        }
+        let slot = self.table.slot(gc);
+        // SAFETY: during a major cycle a marked object is never swept; a
+        // freed slot has no object and is skipped.
+        let Some(obj) = (unsafe { &*slot.obj.get() }) else {
+            return false;
+        };
+        let mut flags = slot.flags.load(Relaxed);
+        if major_bits(flags) == color {
+            return false;
+        }
+        loop {
+            let next = with_major(flags, color);
+            match slot
+                .flags
+                .compare_exchange_weak(flags, next, Relaxed, Relaxed)
+            {
+                Ok(_) => {
+                    self.store.major_live_slots.fetch_add(1, Relaxed);
+                    self.store
+                        .major_live_bytes
+                        .fetch_add(obj.size_without_nodes(), Relaxed);
+                    return true;
+                }
+                Err(now) => {
+                    flags = now;
+                    if major_bits(flags) == color {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Darken a handle from a write while a major cycle is marking.
+    fn major_enqueue(&self, gc: Gc) {
+        let color = self.store.major_color.load(Relaxed);
+        if self.major_mark_bits(gc, color) {
+            self.store
+                .major_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(gc);
+        }
+    }
+
+    /// Begin an incremental major cycle: mark the root handles now and
+    /// leave their children for the slices and the end-of-cycle drain.
+    fn major_start(&self, roots: &[Gc]) {
+        let store = &self.store;
+        let color = store.major_color.fetch_add(1, Relaxed).wrapping_add(1);
+        debug_assert!(color != 0 && color < (1 << 29));
+        store.major_color.store(color, Relaxed);
+        store.major_live_bytes.store(0, Relaxed);
+        store.major_live_slots.store(0, Relaxed);
+        store
+            .major_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        store.major_active.store(true, Relaxed);
+        let mut local = Vec::new();
+        for &gc in roots {
+            if self.major_mark_bits(gc, color) {
+                local.push(gc);
+            }
+        }
+        if !local.is_empty() {
+            self.store
+                .major_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(local);
+        }
+    }
+
+    /// Scan one gray major object and darken its children.
+    fn major_scan_gc(&self, gc: Gc, color: u32, local: &mut Vec<Gc>) {
+        let slot = self.table.slot(gc);
+        // SAFETY: a marked object stays alive until the major cycle ends.
+        let Some(obj) = (unsafe { &*slot.obj.get() }) else {
+            return;
+        };
+        let mut add = |v: &Value| {
+            if let Some(g) = v.handle() {
+                if self.major_mark_bits(g, color) {
+                    local.push(g);
+                }
+            }
+        };
+        match obj {
+            Obj::List(l) => {
+                let bytes = l.visit_major(color, &mut add);
+                self.store.major_live_bytes.fetch_add(bytes, Relaxed);
+            }
+            Obj::Map(m) | Obj::Set(m) => {
+                let bytes = m.visit_major(color, &mut add);
+                self.store.major_live_bytes.fetch_add(bytes, Relaxed);
+            }
+            Obj::SortedMap(t) | Obj::SortedSet(t) => {
+                let bytes = t.visit_major(color, &mut add);
+                self.store.major_live_bytes.fetch_add(bytes, Relaxed);
+            }
+            Obj::Closure(c) => c.upvalues.iter().for_each(&mut add),
+            Obj::Cell(v) => add(v),
+            Obj::Data(_, fields) => fields.iter().for_each(&mut add),
+            Obj::Buffer(e) | Obj::Array(e) => e.values().iter().for_each(&mut add),
+            Obj::Task(t) => {
+                if let Some(v) = &t.result {
+                    add(v);
+                }
+            }
+            Obj::Channel(c) => {
+                let c = c.lock().unwrap_or_else(PoisonError::into_inner);
+                c.buffer
+                    .iter()
+                    .chain(c.senders.iter().map(|(_, _, v)| v))
+                    .for_each(&mut add);
+            }
+            Obj::Str(_) | Obj::Scope(_) => {}
+        }
+    }
+
+    /// Scan up to `budget` major objects, returning whether the major
+    /// queue is empty afterwards.
+    fn major_slice(&self, budget: usize) -> bool {
+        let color = self.store.major_color.load(Relaxed);
+        let mut local = {
+            let mut queue = self
+                .store
+                .major_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *queue)
+        };
+        let mut scanned = 0usize;
+        while let Some(gc) = local.pop() {
+            if scanned >= budget {
+                local.push(gc);
+                break;
+            }
+            self.major_scan_gc(gc, color, &mut local);
+            scanned += 1;
+        }
+        if !local.is_empty() {
+            self.store
+                .major_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(local);
+            return false;
+        }
+        self.store
+            .major_queue
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    /// Finish an incremental major cycle, once all its work is scanned.
+    fn major_finish(&self, live_bytes: usize, live_slots: usize) {
+        let store = &self.store;
+        store.old_bytes.store(live_bytes, Relaxed);
+        store.old_slots.store(live_slots, Relaxed);
+        let threshold = live_bytes
+            .saturating_mul(2)
+            .max(store.min_threshold.load(Relaxed));
+        store.major_threshold.store(threshold, Relaxed);
+        store.major_active.store(false, Relaxed);
+    }
+
+    /// Remember the cards of an old buffer covering elements `start..end`.
+    fn remember_buffer_cards(&self, gc: Gc, start: usize, end: usize) {
+        if start >= end {
+            return;
+        }
+        let slot = self.table.slot(gc);
+        if slot.flags.load(Relaxed) & OLD == 0 {
+            return;
+        }
+        // Only values hold pointers; unboxed elements are not traced.
+        if !matches!(
+            unsafe { &*slot.obj.get() },
+            Some(Obj::Buffer(Elements::Values(_)))
+        ) {
+            return;
+        }
+        let first = start / CARD;
+        let last = (end - 1) / CARD;
+        let mut remembered = self
+            .store
+            .remembered
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let cards = remembered.buffers.entry(gc).or_default();
+        let words = last / 64 + 1;
+        if cards.len() < words {
+            cards.resize(words, 0);
+        }
+        for card in first..=last {
+            cards[card / 64] |= 1 << (card % 64);
+        }
+    }
+
     /// The slot with handle `i`, to change.
     fn slot_mut(&mut self, i: usize) -> &mut Option<Obj> {
         // SAFETY: the slot has been made usable, since a handle to it was
@@ -1010,6 +1648,7 @@ impl Heap {
     /// much more the heap can take before a collection.
     pub fn count(&mut self) {
         let made = std::mem::take(&mut self.bytes);
+        self.store.allocated.fetch_add(made, Relaxed);
         let total = self.store.bytes.fetch_add(made, Relaxed) + made;
         if self.live != 0 {
             self.store
@@ -1025,6 +1664,7 @@ impl Heap {
     pub fn set_min_threshold(&mut self, min: usize) {
         self.store.min_threshold.store(min, Relaxed);
         self.store.threshold.fetch_max(min, Relaxed);
+        self.store.major_threshold.fetch_max(min, Relaxed);
         self.count();
     }
 
@@ -1085,19 +1725,136 @@ impl Heap {
     }
 
     /// Change the elements of buffer `gc`, counting what they grow by
-    /// towards the next collection.
+    /// towards the next collection and remembering an old buffer's new
+    /// elements.
     pub fn change_buffer<T>(&mut self, gc: Gc, f: impl FnOnce(&mut Elements) -> T) -> T {
-        let Obj::Buffer(e) = self.get_mut(gc) else {
-            panic!("internal error: object {gc} is not a buffer");
+        let (out, grew, before_len, after_len) = {
+            let Obj::Buffer(e) = self.get_mut(gc) else {
+                panic!("internal error: object {gc} is not a buffer");
+            };
+            let before = e.bytes();
+            let before_len = e.len();
+            let out = f(e);
+            let after_len = e.len();
+            (out, e.bytes().saturating_sub(before), before_len, after_len)
         };
-        let before = e.bytes();
-        let out = f(e);
-        let grew = e.bytes().saturating_sub(before);
+        if after_len > before_len {
+            self.remember_buffer_cards(gc, before_len, after_len);
+        }
         if grew > 0 {
             self.bytes += grew;
+            if self.table.slot(gc).flags.load(Relaxed) & OLD != 0 {
+                self.store.old_bytes.fetch_add(grew, Relaxed);
+            }
             if self.bytes >= COUNT_EVERY {
                 self.count();
             }
+        }
+        out
+    }
+
+    /// Replace one element of buffer `gc`, remembering its card if the
+    /// buffer is old.
+    pub fn set_buffer_element(&mut self, gc: Gc, index: usize, value: Value) {
+        let old = match self.elements(gc) {
+            Elements::Values(v) => v.get(index).and_then(Value::handle),
+            _ => None,
+        };
+        let new = value.handle();
+        self.change_buffer(gc, |e| e.set(index, value));
+        self.remember_buffer_cards(gc, index, index + 1);
+        self.remember_write(gc, old, new);
+    }
+
+    /// Add one element to buffer `gc`.
+    pub fn buffer_push(&mut self, gc: Gc, value: Value) {
+        let new = value.handle();
+        self.change_buffer(gc, |e| e.push(value));
+        self.remember_write(gc, None, new);
+    }
+
+    /// Remove the last element of buffer `gc`.
+    pub fn buffer_pop(&mut self, gc: Gc) -> Option<Value> {
+        let old = {
+            let e = self.elements(gc);
+            (e.len() > 0)
+                .then(|| e.get(e.len() - 1))
+                .and_then(|v| v.handle())
+        };
+        let out = self.change_buffer(gc, |e| e.pop());
+        self.remember_write(gc, old, None);
+        out
+    }
+
+    /// Keep the first `len` elements of buffer `gc`.
+    pub fn buffer_truncate(&mut self, gc: Gc, len: usize) {
+        let before = self.elements(gc).len();
+        let from = len.min(before);
+        let mut old = Vec::new();
+        if self.store.major_active.load(Relaxed) && from < before {
+            let e = self.elements(gc);
+            for i in from..before {
+                if let Some(gc) = e.get(i).handle() {
+                    old.push(gc);
+                }
+            }
+        }
+        self.change_buffer(gc, |e| e.truncate(len));
+        if !old.is_empty() {
+            self.remember(gc);
+            for g in old {
+                self.major_enqueue(g);
+            }
+        }
+    }
+
+    /// Add `values` to the end of buffer `gc`.
+    pub fn buffer_extend(&mut self, gc: Gc, values: Vec<Value>) {
+        let new: Vec<Gc> = if self.store.major_active.load(Relaxed) {
+            values.iter().filter_map(Value::handle).collect()
+        } else {
+            Vec::new()
+        };
+        self.change_buffer(gc, |e| values.into_iter().for_each(|v| e.push(v)));
+        if !new.is_empty() {
+            self.remember(gc);
+            for g in new {
+                self.major_enqueue(g);
+            }
+        }
+    }
+
+    /// Add the elements of `other` to buffer `gc`.
+    pub fn buffer_append(&mut self, gc: Gc, other: &Elements) {
+        let new: Vec<Gc> = if self.store.major_active.load(Relaxed) {
+            other.values().iter().filter_map(Value::handle).collect()
+        } else {
+            Vec::new()
+        };
+        self.change_buffer(gc, |e| e.append(other));
+        if !new.is_empty() {
+            self.remember(gc);
+            for g in new {
+                self.major_enqueue(g);
+            }
+        }
+    }
+
+    /// Take all elements out of buffer `gc`, leaving it empty.
+    pub fn buffer_freeze(&mut self, gc: Gc) -> Elements {
+        let old: Vec<Gc> = if self.store.major_active.load(Relaxed) {
+            self.elements(gc)
+                .values()
+                .iter()
+                .filter_map(Value::handle)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let out = self.change_buffer(gc, |e| std::mem::replace(e, Elements::Empty(0)));
+        self.remember(gc);
+        for g in old {
+            self.major_enqueue(g);
         }
         out
     }
@@ -1155,28 +1912,126 @@ impl Heap {
         };
         // Only this view has the slot, which is free.
         *self.slot_mut(i as usize) = Some(obj);
-        self.table.slot(Gc(i)).cell_free.store(false, Relaxed);
-        Gc(i)
+        let gc = Gc(i);
+        let slot = self.table.slot(gc);
+        slot.flags.store(0, Relaxed);
+        // Objects made after a collection, while its lazy sweep is going on,
+        // are live for that sweep.
+        slot.marked.store(self.store.cycle.load(Relaxed), Relaxed);
+        self.young.push(gc);
+        if self.store.major_active.load(Relaxed) {
+            let color = self.store.major_color.load(Relaxed);
+            if self.major_mark_bits(gc, color) {
+                self.store
+                    .major_queue
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(gc);
+            }
+        }
+        gc
     }
 
     /// Take free slots for this view's new objects, and return one of them.
+    /// This sweeps a run of slots for the last collection and drops the
+    /// garbage it finds there, on this view's thread.
     #[cold]
     fn take(&mut self) -> u32 {
         self.count();
         let store = self.store.clone();
-        let mut slots = store.slots();
-        let from = slots.free.len().saturating_sub(TAKE);
-        self.taken.extend(slots.free.drain(from..));
-        while self.taken.len() < TAKE {
-            if slots.len == slots.usable {
-                store.grow(&mut slots);
+        let table = self.table;
+        let trace = store.trace;
+        let cycle = store.cycle.load(Relaxed);
+        let major_active = store.major_active.load(Relaxed);
+        let major_color = store.major_color.load(Relaxed);
+        let collection = if trace {
+            store.collections.load(Relaxed)
+        } else {
+            0
+        };
+        let sweep_started = trace.then(Instant::now);
+        let mut swept = 0usize;
+        let mut garbage = Vec::new();
+        let i = {
+            let mut slots = store.slots();
+            let from = slots.free.len().saturating_sub(TAKE);
+            self.taken.extend(slots.free.drain(from..));
+            if slots.sweep >= slots.len {
+                slots.sweep = 0;
             }
-            self.taken.push(slots.len as u32);
-            slots.len += 1;
+            if self.taken.len() < TAKE && slots.sweep < slots.len {
+                let run_end = (slots.sweep + SWEEP_RUN).min(slots.len);
+                while self.taken.len() < TAKE && slots.sweep < run_end {
+                    let index = slots.sweep;
+                    slots.sweep += 1;
+                    swept += 1;
+                    let slot = table.slot(Gc(index as u32));
+                    let marked = slot.marked.load(Relaxed);
+                    if marked == RESERVED {
+                        continue;
+                    }
+                    let flags = slot.flags.load(Relaxed);
+                    if flags & OLD != 0 {
+                        if major_active || major_bits(flags) == major_color {
+                            continue;
+                        }
+                    } else if marked == cycle {
+                        continue;
+                    }
+                    // SAFETY: the slot is below `len`, and `slots` keeps any
+                    // view from taking or filling it while it is swept.
+                    let obj = unsafe { (&mut *slot.obj.get()).take() };
+                    if let Some(obj) = obj {
+                        garbage.push(obj);
+                        slot.marked.store(RESERVED, Relaxed);
+                        slot.flags.store(0, Relaxed);
+                        self.taken.push(index as u32);
+                    }
+                }
+            }
+            if slots.sweep >= slots.len {
+                slots.sweep = 0;
+            }
+            if self.taken.is_empty() {
+                let mut grew = false;
+                while self.taken.len() < TAKE {
+                    if slots.len == slots.usable {
+                        store.grow(&mut slots);
+                    }
+                    let index = slots.len;
+                    slots.len += 1;
+                    grew = true;
+                    let slot = table.slot(Gc(index as u32));
+                    slot.marked.store(RESERVED, Relaxed);
+                    slot.flags.store(0, Relaxed);
+                    self.taken.push(index as u32);
+                }
+                if grew {
+                    store.slot_count.store(slots.len, Relaxed);
+                }
+            }
+            // Lowest first, as they were used before views took them.
+            self.taken.sort_unstable_by(|a, b| b.cmp(a));
+            self.taken.pop().expect("just taken")
+        };
+        let sweep_elapsed = sweep_started.map(|started| started.elapsed());
+        let garbage_count = garbage.len();
+        if trace && (swept > 0 || garbage_count > 0) {
+            let drop_started = Instant::now();
+            drop(garbage);
+            let drop_elapsed = drop_started.elapsed();
+            eprintln!(
+                "gc #{collection} lazy sweep {:.3} ms, drop {:.3} ms, {garbage_count} garbage objects, {swept} slots swept",
+                millis(sweep_elapsed.unwrap_or_default()),
+                millis(drop_elapsed),
+            );
+        } else {
+            drop(garbage);
         }
-        // Lowest first, as they were used before views took them.
-        self.taken.sort_unstable_by(|a, b| b.cmp(a));
-        self.taken.pop().expect("just taken")
+        if garbage_count > 0 {
+            store.live.fetch_sub(garbage_count as isize, Relaxed);
+        }
+        i
     }
 
     fn get_mut(&mut self, gc: Gc) -> &mut Obj {
@@ -1208,10 +2063,12 @@ impl Heap {
     }
 
     pub fn set_cell(&mut self, gc: Gc, value: Value) {
-        match self.get_mut(gc) {
-            Obj::Cell(v) => *v = value,
+        let new = value.handle();
+        let old = match self.get_mut(gc) {
+            Obj::Cell(v) => std::mem::replace(v, value).handle(),
             _ => panic!("internal error: object {gc} is not a cell"),
-        }
+        };
+        self.remember_write(gc, old, new);
     }
 
     /// Fill in a captured value of a closure that was just made, for a
@@ -1219,111 +2076,400 @@ impl Heap {
     ///
     /// [`Capture::Itself`]: super::bytecode::Capture::Itself
     pub fn set_upvalue(&mut self, gc: Gc, index: usize, value: Value) {
-        match self.get_mut(gc) {
-            Obj::Closure(c) => c.upvalues[index] = value,
+        let new = value.handle();
+        let old = match self.get_mut(gc) {
+            Obj::Closure(c) => std::mem::replace(&mut c.upvalues[index], value).handle(),
             _ => panic!("internal error: object {gc} is not a closure"),
+        };
+        self.remember_write(gc, old, new);
+    }
+
+    /// Sweep every slot in use now, dropping what is unreachable. Used to
+    /// finish a collection's lazy sweep before checking the heap's state.
+    pub fn sweep_all(&mut self) {
+        let store = self.store.clone();
+        let table = self.table;
+        let cycle = store.cycle.load(Relaxed);
+        let major_active = store.major_active.load(Relaxed);
+        let major_color = store.major_color.load(Relaxed);
+        let mut garbage = Vec::new();
+        {
+            let mut slots = store.slots();
+            let end = slots.len;
+            slots.sweep = 0;
+            for index in 0..end {
+                let slot = table.slot(Gc(index as u32));
+                let marked = slot.marked.load(Relaxed);
+                if marked == RESERVED {
+                    continue;
+                }
+                let flags = slot.flags.load(Relaxed);
+                if flags & OLD != 0 {
+                    if major_active || major_bits(flags) == major_color {
+                        continue;
+                    }
+                } else if marked == cycle {
+                    continue;
+                }
+                // SAFETY: `slots` keeps views from taking or filling it.
+                if let Some(obj) = unsafe { (&mut *slot.obj.get()).take() } {
+                    garbage.push(obj);
+                    slot.marked.store(RESERVED, Relaxed);
+                    slot.flags.store(0, Relaxed);
+                    slots.free.push(index as u32);
+                }
+            }
+        }
+        let count = garbage.len();
+        if count > 0 {
+            store.live.fetch_sub(count as isize, Relaxed);
+        }
+        drop(garbage);
+    }
+
+    /// Scan the children of the old objects written since the last minor
+    /// collection, and clear their remembered bits.
+    fn scan_remembered(&self, work: &mut Vec<Gc>) {
+        let (objects, buffers) = {
+            let mut remembered = self
+                .store
+                .remembered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                std::mem::take(&mut remembered.objects),
+                std::mem::take(&mut remembered.buffers),
+            )
+        };
+        for gc in objects {
+            let slot = self.table.slot(gc);
+            slot.flags.fetch_and(!REMEMBERED, Relaxed);
+            // SAFETY: every view is stopped while one collects.
+            let Some(obj) = (unsafe { &*slot.obj.get() }) else {
+                continue;
+            };
+            self.scan_children(obj, None, work);
+        }
+        for (gc, cards) in buffers {
+            let slot = self.table.slot(gc);
+            // SAFETY: every view is stopped while one collects.
+            let Some(obj) = (unsafe { &*slot.obj.get() }) else {
+                continue;
+            };
+            self.scan_children(obj, Some(&cards), work);
         }
     }
 
-    /// Free every object not reachable from `roots` or `extra`: their
-    /// slots at once, and what they hold once the [`Garbage`] returned is
-    /// dropped, which another view may do while the others go on.
+    fn clear_remembered(&self) {
+        let (objects, buffers) = {
+            let mut remembered = self
+                .store
+                .remembered
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            (
+                std::mem::take(&mut remembered.objects),
+                std::mem::take(&mut remembered.buffers),
+            )
+        };
+        for gc in objects {
+            self.table.slot(gc).flags.fetch_and(!REMEMBERED, Relaxed);
+        }
+        drop(buffers);
+    }
+
+    fn scan_children(&self, obj: &Obj, cards: Option<&[u64]>, work: &mut Vec<Gc>) {
+        let mut add = |v: &Value| work.extend(v.handle());
+        match obj {
+            Obj::Cell(v) => add(v),
+            Obj::Closure(c) => c.upvalues.iter().for_each(&mut add),
+            Obj::Data(_, fields) => fields.iter().for_each(&mut add),
+            Obj::Buffer(Elements::Values(values)) => match cards {
+                Some(words) => {
+                    for (word_index, &word) in words.iter().enumerate() {
+                        let mut bits = word;
+                        while bits != 0 {
+                            let card = word_index * 64 + bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let start = card * CARD;
+                            if start < values.len() {
+                                let end = (start + CARD).min(values.len());
+                                values[start..end].iter().for_each(&mut add);
+                            }
+                        }
+                    }
+                }
+                None => values.iter().for_each(&mut add),
+            },
+            Obj::Array(e) => e.values().iter().for_each(&mut add),
+            Obj::Task(t) => {
+                if let Some(v) = &t.result {
+                    add(v);
+                }
+            }
+            Obj::Channel(c) => {
+                let c = c.lock().unwrap_or_else(PoisonError::into_inner);
+                c.buffer
+                    .iter()
+                    .chain(c.senders.iter().map(|(_, _, v)| v))
+                    .for_each(&mut add);
+            }
+            Obj::Str(_)
+            | Obj::Scope(_)
+            | Obj::List(_)
+            | Obj::Map(_)
+            | Obj::Set(_)
+            | Obj::SortedMap(_)
+            | Obj::SortedSet(_)
+            | Obj::Buffer(_) => {}
+        }
+    }
+
+    /// Clear every view's young list, making the survivors old.
+    fn promote_young(&self, cycle: u32) {
+        let active = self.store.major_active.load(Relaxed);
+        let color = self.store.major_color.load(Relaxed);
+        let lists: Vec<Arc<Young>> = self
+            .store
+            .young_lists
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let mut queued = Vec::new();
+        for young in lists {
+            // SAFETY: every view is stopped while one collects.
+            let entries = unsafe { &mut *young.slots.get() };
+            for &gc in entries.iter() {
+                let slot = self.table.slot(gc);
+                let flags = slot.flags.load(Relaxed);
+                if slot.marked.load(Relaxed) == cycle || (active && major_bits(flags) == color) {
+                    if active {
+                        slot.flags.fetch_or(OLD, Relaxed);
+                        if major_bits(flags) != color && self.major_mark_bits(gc, color) {
+                            queued.push(gc);
+                        }
+                    } else {
+                        let mut flags = flags;
+                        let mut next = with_major(flags, color) | OLD;
+                        if next != flags {
+                            loop {
+                                match slot
+                                    .flags
+                                    .compare_exchange_weak(flags, next, Relaxed, Relaxed)
+                                {
+                                    Ok(_) => break,
+                                    Err(now) => {
+                                        flags = now;
+                                        next = with_major(flags, color) | OLD;
+                                        if next == flags {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            entries.clear();
+        }
+        if !queued.is_empty() {
+            self.store
+                .major_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .extend(queued);
+        }
+    }
+
+    /// Add the young slots already marked by the running major cycle to a
+    /// minor collection's roots, so their young children are promoted too.
+    fn seed_major_young(&self, work: &mut Vec<Gc>) {
+        if !self.store.major_active.load(Relaxed) {
+            return;
+        }
+        let color = self.store.major_color.load(Relaxed);
+        let lists: Vec<Arc<Young>> = self
+            .store
+            .young_lists
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for young in lists {
+            // SAFETY: every view is stopped while one collects.
+            let entries = unsafe { &mut *young.slots.get() };
+            for &gc in entries.iter() {
+                let flags = self.table.slot(gc).flags.load(Relaxed);
+                if flags & OLD == 0 && major_bits(flags) == color {
+                    work.push(gc);
+                }
+            }
+        }
+    }
+
+    /// Free every object not reachable from `roots` or `extra`: mark them,
+    /// leaving the slots of the unreachable to be swept lazily as views take
+    /// free slots and drop what they find there.
     pub fn collect<'a>(
         &mut self,
         roots: impl IntoIterator<Item = &'a Value>,
         extra: impl IntoIterator<Item = Gc>,
     ) -> Garbage {
+        self.collect_inner(roots, extra, |_| {}, false)
+    }
+
+    /// Collect both young and old objects, whether or not old bytes have
+    /// doubled. Used by tests and by the VM's explicit collection.
+    pub fn collect_major<'a>(
+        &mut self,
+        roots: impl IntoIterator<Item = &'a Value>,
+        extra: impl IntoIterator<Item = Gc>,
+    ) -> Garbage {
+        self.collect_inner(roots, extra, |_| {}, true)
+    }
+
+    pub(crate) fn collect_with<'a, P>(
+        &mut self,
+        roots: impl IntoIterator<Item = &'a Value>,
+        extra: impl IntoIterator<Item = Gc>,
+        publish: P,
+    ) -> Garbage
+    where
+        P: FnOnce(&Arc<MarkJob>),
+    {
+        self.collect_inner(roots, extra, publish, false)
+    }
+
+    fn collect_inner<'a, P>(
+        &mut self,
+        roots: impl IntoIterator<Item = &'a Value>,
+        extra: impl IntoIterator<Item = Gc>,
+        publish: P,
+        force_major: bool,
+    ) -> Garbage
+    where
+        P: FnOnce(&Arc<MarkJob>),
+    {
         self.count();
         let store = self.store.clone();
-        let mut slots = store.slots();
+        let trace = store.trace;
+        let collection = if trace {
+            store.collections.fetch_add(1, Relaxed) + 1
+        } else {
+            0
+        };
+        let cycle = next_mark();
+        store.cycle.store(cycle, Relaxed);
+        let slots = store.slots();
         let len = slots.len;
-        // Mark, with an explicit worklist so long chains can't overflow the stack.
         let mut work: Vec<Gc> = roots.into_iter().filter_map(Value::handle).collect();
         work.extend(extra);
-        // What the reachable objects use, counting each list node once
-        // however many versions of a list share it.
-        let mut live_bytes = 0;
-        let mut seen_nodes = HashSet::new();
-        while let Some(gc) = work.pop() {
-            // A register in a frame's window that the frame hasn't written
-            // yet may still hold a handle an earlier call left there, to an
-            // object freed since, or never made. The frame never reads it,
-            // so it is no reason to keep anything; if its slot has been
-            // reused, keeping that object a while longer does no harm.
-            if gc.0 as usize >= len {
-                continue;
+        let mark_started = trace.then(Instant::now);
+        if force_major {
+            self.clear_remembered();
+            self.major_start(&work);
+            while !self.major_slice(usize::MAX) {}
+            let mark_elapsed = mark_started.map(|started| started.elapsed());
+            self.promote_young(cycle);
+            let live_bytes = store.major_live_bytes.load(Relaxed);
+            let live_slots = store.major_live_slots.load(Relaxed);
+            self.major_finish(live_bytes, live_slots);
+            let young_budget = store.min_threshold.load(Relaxed);
+            store.allocated.store(0, Relaxed);
+            store.bytes.store(live_bytes, Relaxed);
+            store
+                .threshold
+                .store(live_bytes.saturating_add(young_budget), Relaxed);
+            store.last_cycle.store(cycle, Relaxed);
+            CURRENT_BIRTH.fetch_max(cycle, Relaxed);
+            drop(slots);
+            if trace {
+                eprintln!(
+                    "gc #{collection} mark {:.3} ms, sweep 0.000 ms, live {live_bytes} bytes in {live_slots} slots, {len} slots used, 0 garbage slots, major",
+                    millis(mark_elapsed.expect("timed")),
+                );
             }
-            let slot = self.table.slot(gc);
-            // SAFETY: every other view is stopped while one collects.
-            let Some(obj) = (unsafe { &*slot.obj.get() }) else {
-                continue;
+            self.count();
+            return Garbage {
+                objects: Vec::new(),
+                trace: None,
             };
-            if slot.marked.replace(true) {
-                continue;
-            }
-            live_bytes += match obj {
-                Obj::List(l) => {
-                    size_of::<Option<Obj>>()
-                        + l.visit_unseen(&mut seen_nodes, |v| work.extend(v.handle()))
-                }
-                Obj::Map(m) | Obj::Set(m) => {
-                    size_of::<Option<Obj>>()
-                        + m.visit_unseen(&mut seen_nodes, |v| work.extend(v.handle()))
-                }
-                Obj::SortedMap(t) | Obj::SortedSet(t) => {
-                    size_of::<Option<Obj>>()
-                        + t.visit_unseen(&mut seen_nodes, |v| work.extend(v.handle()))
-                }
-                other => other.size(),
-            };
-            match obj {
-                Obj::Closure(c) => work.extend(c.upvalues.iter().filter_map(Value::handle)),
-                Obj::Cell(v) => work.extend(v.handle()),
-                Obj::Data(_, fields) => work.extend(fields.iter().filter_map(Value::handle)),
-                Obj::Buffer(e) | Obj::Array(e) => {
-                    work.extend(e.values().iter().filter_map(Value::handle))
-                }
-                Obj::Str(_)
-                | Obj::Scope(_)
-                | Obj::List(_)
-                | Obj::Map(_)
-                | Obj::Set(_)
-                | Obj::SortedMap(_)
-                | Obj::SortedSet(_) => {}
-                Obj::Task(t) => work.extend(t.result.as_ref().and_then(Value::handle)),
-                Obj::Channel(c) => {
-                    let c = c.lock().unwrap_or_else(PoisonError::into_inner);
-                    work.extend(
-                        c.buffer
-                            .iter()
-                            .chain(c.senders.iter().map(|(_, _, v)| v))
-                            .filter_map(Value::handle),
-                    );
-                }
-            }
         }
 
-        // Sweep. The slots views have taken are free, so stay as they are.
-        let mut garbage = Vec::new();
-        for i in 0..len {
-            let marked = self.table.slot(Gc(i as u32)).marked.replace(false);
-            if marked {
-                continue;
-            }
-            if let Some(obj) = self.slot_mut(i).take() {
-                garbage.push(obj);
-                slots.free.push(i as u32);
-            }
+        let major_active = store.major_active.load(Relaxed);
+        let start_major = if major_active {
+            false
+        } else if self.stress {
+            let n = store.stress_collections.fetch_add(1, Relaxed);
+            n % STRESS_MAJOR_EVERY == STRESS_MAJOR_EVERY - 1
+        } else {
+            store.old_bytes.load(Relaxed) >= store.major_threshold.load(Relaxed)
+        };
+        if start_major {
+            self.major_start(&work);
         }
-        store.live.fetch_sub(garbage.len() as isize, Relaxed);
-        // Collect again once as much has been allocated as survived, so the
-        // time spent collecting stays proportional to the time allocating.
+        let allocated = store.allocated.swap(0, Relaxed);
+        let budget = if self.stress {
+            8
+        } else {
+            ((allocated / 64).clamp(64, 65536)) as usize
+        };
+        let mut sliced = false;
+        if store.major_active.load(Relaxed) {
+            sliced = !self.major_slice(budget);
+        }
+        if store.major_active.load(Relaxed) {
+            self.seed_major_young(&mut work);
+        }
+        self.scan_remembered(&mut work);
+        let born_from = store.last_cycle.load(Relaxed);
+        let job = Arc::new(MarkJob::new(self.table, cycle, true, born_from, len));
+        publish(&job);
+        job.run_marker(work);
+        let mark_elapsed = if trace {
+            Some(mark_started.expect("timed").elapsed())
+        } else {
+            None
+        };
+        let marked_bytes = job.live_bytes.load(Relaxed);
+        let marked_slots = job.live_slots.load(Relaxed);
+        let mut live_bytes = store.old_bytes.fetch_add(marked_bytes, Relaxed) + marked_bytes;
+        let mut live_slots = store.old_slots.fetch_add(marked_slots, Relaxed) + marked_slots;
+        self.promote_young(cycle);
+        let finished_major = store.major_active.load(Relaxed)
+            && !sliced
+            && self
+                .store
+                .major_queue
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty();
+        if finished_major {
+            live_bytes = store.major_live_bytes.load(Relaxed);
+            live_slots = store.major_live_slots.load(Relaxed);
+            self.major_finish(live_bytes, live_slots);
+        }
+        let young_budget = store.min_threshold.load(Relaxed);
         store.bytes.store(live_bytes, Relaxed);
-        let min = store.min_threshold.load(Relaxed);
-        store.threshold.store((live_bytes * 2).max(min), Relaxed);
+        store
+            .threshold
+            .store(live_bytes.saturating_add(young_budget), Relaxed);
+        store.last_cycle.store(cycle, Relaxed);
+        CURRENT_BIRTH.fetch_max(cycle, Relaxed);
         drop(slots);
+        if trace {
+            let kind = if finished_major { "major" } else { "minor" };
+            let major_started = if start_major { ", major started" } else { "" };
+            eprintln!(
+                "gc #{collection} mark {:.3} ms, sweep 0.000 ms, live {live_bytes} bytes in {live_slots} slots, {len} slots used, 0 garbage slots, {kind}{major_started}",
+                millis(mark_elapsed.expect("timed")),
+            );
+        }
         self.count();
-        Garbage { _objects: garbage }
+        Garbage {
+            objects: Vec::new(),
+            trace: None,
+        }
     }
 }
 
@@ -1332,7 +2478,16 @@ impl Drop for Heap {
     fn drop(&mut self) {
         self.count();
         let taken = std::mem::take(&mut self.taken);
-        self.store.slots().free.extend(taken);
+        if taken.is_empty() {
+            return;
+        }
+        let mut slots = self.store.slots();
+        for &index in &taken {
+            let slot = self.table.slot(Gc(index));
+            slot.marked.store(RESERVED, Relaxed);
+            slot.flags.store(0, Relaxed);
+        }
+        slots.free.extend(taken);
     }
 }
 
@@ -1359,8 +2514,8 @@ impl Store {
             unsafe {
                 self.table.slots.as_ptr().add(i).write(Slot {
                     obj: UnsafeCell::new(None),
-                    marked: Cell::new(false),
-                    cell_free: AtomicBool::new(false),
+                    marked: AtomicU32::new(0),
+                    flags: AtomicU32::new(0),
                 })
             };
         }
@@ -1453,9 +2608,120 @@ mod tests {
         // What b made and a doesn't keep is freed, and a can reuse it.
         let kept: Vec<Value> = made[..2].iter().map(|(gc, _)| Value::Str(*gc)).collect();
         a.collect(&kept, []);
+        a.sweep_all();
         assert_eq!(a.live(), 2);
         drop(b);
         assert_eq!(a.str(made[1].0), "b0");
+    }
+
+    #[test]
+    fn lazy_sweeping_frees_garbage_when_a_view_takes_slots() {
+        let mut heap = Heap::new();
+        let kept_gc = heap.alloc_str("kept".into());
+        let kept = Value::Str(kept_gc);
+        for i in 0..1000 {
+            heap.alloc_str(format!("garbage {i}"));
+        }
+        let roots = [kept];
+        heap.collect(&roots, []);
+        let before = heap.live();
+        assert!(before > 1000, "garbage stays until swept: {before}");
+        let mut made = Vec::new();
+        for i in 0..(TAKE * 4) {
+            made.push(Value::Str(heap.alloc_str(format!("new {i}"))));
+        }
+        // Sweeping the old garbage as the view took slots leaves the kept
+        // object and what it has made since.
+        assert_eq!(heap.live(), 1 + made.len());
+        assert_eq!(heap.str(kept_gc), "kept");
+    }
+
+    #[test]
+    fn other_views_can_help_mark() {
+        let mut heap = Heap::new();
+        let mut list = List::default();
+        let mut strings = Vec::new();
+        for i in 0..4000 {
+            let gc = heap.alloc_str(format!("item {i}"));
+            strings.push(gc);
+            list.push(Value::Str(gc));
+        }
+        let root = Value::List(heap.alloc_list(list));
+        let mut helpers = Vec::new();
+        heap.collect_with(std::iter::once(&root), [], |job| {
+            for _ in 0..3 {
+                let job = job.clone();
+                helpers.push(std::thread::spawn(move || job.help()));
+            }
+        });
+        for helper in helpers {
+            helper.join().unwrap();
+        }
+        for (i, gc) in strings.iter().enumerate() {
+            assert_eq!(heap.str(*gc), format!("item {i}"));
+        }
+        heap.sweep_all();
+        assert_eq!(heap.live(), 4001);
+    }
+
+    #[test]
+    fn an_old_cell_remembers_a_young_value() {
+        let mut heap = Heap::new();
+        let cell_gc = heap.alloc_cell(Value::Void);
+        let roots = [Value::Cell(cell_gc)];
+        heap.collect(&roots, []);
+        let young = heap.alloc_str("young".into());
+        heap.set_cell(cell_gc, Value::Str(young));
+        heap.collect(&roots, []);
+        heap.sweep_all();
+        assert_eq!(heap.str(young), "young");
+    }
+
+    #[test]
+    fn an_old_buffer_remembers_changed_cards() {
+        let mut heap = Heap::new();
+        let old = heap.alloc_str("old".into());
+        let mut elements = Elements::with_capacity(0);
+        elements.push(Value::Str(old));
+        let buffer = heap.alloc_buffer(elements);
+        let roots = [Value::Buffer(buffer)];
+        heap.collect(&roots, []);
+        let young = heap.alloc_str("young".into());
+        heap.set_buffer_element(buffer, 0, Value::Str(young));
+        heap.collect(&roots, []);
+        heap.sweep_all();
+        assert_eq!(heap.str(young), "young");
+        assert_eq!(heap.str(old), "old");
+    }
+
+    #[test]
+    fn an_incremental_major_keeps_overwritten_and_new_values() {
+        let mut heap = Heap::new();
+        let old = heap.alloc_str("old".into());
+        let cell = heap.alloc_cell(Value::Str(old));
+        let mut list = List::default();
+        for i in 0..200 {
+            let s = heap.alloc_str(format!("item {i}"));
+            list.push(Value::Str(s));
+        }
+        let list = heap.alloc_list(list);
+        let roots = [Value::Cell(cell), Value::List(list)];
+        // Promote the roots to old first.
+        heap.collect(&roots, []);
+        heap.store.major_threshold.store(0, Relaxed);
+        // Start an incremental major cycle; the slice leaves work over.
+        heap.collect(&roots, []);
+        assert!(heap.store.major_active.load(Relaxed));
+        // Neither value is a root when the cell is overwritten; the barrier
+        // must keep the old value, and allocation keeps the new one.
+        let new = heap.alloc_str("new".into());
+        heap.set_cell(cell, Value::Str(new));
+        while heap.store.major_active.load(Relaxed) {
+            heap.collect(&roots, []);
+        }
+        heap.sweep_all();
+        assert_eq!(heap.str(old), "old");
+        assert_eq!(heap.str(new), "new");
     }
 
     #[test]

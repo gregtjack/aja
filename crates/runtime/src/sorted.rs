@@ -12,9 +12,16 @@
 //! depends on the heap they live in; callers pass the comparison. A sorted
 //! set is a sorted map whose values are all `void`.
 
-use std::{cmp::Ordering, collections::HashSet, mem::size_of, sync::Arc};
+use std::{
+    cmp::Ordering,
+    mem::size_of,
+    sync::{
+        atomic::{AtomicU32, Ordering::Relaxed},
+        Arc,
+    },
+};
 
-use super::value::Value;
+use super::{heap::current_birth, value::Value};
 
 /// How much bigger one side may be than the other (Adams' ∆).
 const DELTA: usize = 3;
@@ -24,6 +31,12 @@ const RATIO: usize = 2;
 type Link = Option<Arc<Node>>;
 
 struct Node {
+    /// The collection cycle that last marked this node, or 0.
+    mark: AtomicU32,
+    /// The major cycle that last marked this node, or 0.
+    major: AtomicU32,
+    /// The birth cycle this node carries.
+    born: AtomicU32,
     size: usize,
     key: Value,
     value: Value,
@@ -46,6 +59,9 @@ fn size(t: &Link) -> usize {
 
 fn node(key: Value, value: Value, left: Link, right: Link) -> Link {
     Some(Arc::new(Node {
+        mark: AtomicU32::new(0),
+        major: AtomicU32::new(0),
+        born: AtomicU32::new(current_birth()),
         size: size(&left) + size(&right) + 1,
         key,
         value,
@@ -305,14 +321,31 @@ impl Tree {
         bytes(&self.root)
     }
 
-    /// Call `f` with the keys and values in this tree's nodes that aren't in
-    /// `seen`, adding them to it, and return the bytes those nodes use (see
-    /// `List::visit_unseen`).
-    pub fn visit_unseen(&self, seen: &mut HashSet<usize>, mut f: impl FnMut(&Value)) -> usize {
+    /// Call `f` with the keys and values in this tree's nodes that weren't
+    /// already marked with `cycle`, adding the marks, and return the bytes
+    /// those nodes use (see `List::visit_unseen`).
+    pub fn visit_unseen(&self, cycle: u32, born_from: u32, mut f: impl FnMut(&Value)) -> usize {
         let mut bytes = 0;
         let mut work: Vec<&Arc<Node>> = self.root.iter().collect();
         while let Some(n) = work.pop() {
-            if !seen.insert(Arc::as_ptr(n) as usize) {
+            if n.born.load(Relaxed) < born_from || n.mark.swap(cycle, Relaxed) == cycle {
+                continue;
+            }
+            bytes += size_of::<Node>();
+            f(&n.key);
+            f(&n.value);
+            work.extend(n.left.iter().chain(n.right.iter()));
+        }
+        bytes
+    }
+
+    /// Call `f` with the keys and values in nodes not yet marked with
+    /// major cycle `color`, and return the bytes of those nodes.
+    pub fn visit_major(&self, color: u32, mut f: impl FnMut(&Value)) -> usize {
+        let mut bytes = 0;
+        let mut work: Vec<&Arc<Node>> = self.root.iter().collect();
+        while let Some(n) = work.pop() {
+            if n.major.swap(color, Relaxed) == color {
                 continue;
             }
             bytes += size_of::<Node>();
@@ -450,8 +483,7 @@ mod tests {
         changed.insert(Value::Int(5), Value::Int(-5), &cmp);
         let path = changed.unshared_bytes();
         assert!(path <= 30 * size_of::<Node>(), "{path}");
-        let mut seen = HashSet::new();
-        assert_eq!(t.visit_unseen(&mut seen, |_| ()), all);
-        assert_eq!(changed.visit_unseen(&mut seen, |_| ()), path);
+        assert_eq!(t.visit_unseen(1, 0, |_| ()), all);
+        assert_eq!(changed.visit_unseen(1, 0, |_| ()), path);
     }
 }

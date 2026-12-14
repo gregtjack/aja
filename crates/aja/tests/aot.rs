@@ -1153,6 +1153,48 @@ fn examples_run_the_same_compiled() {
 }
 
 #[test]
+fn compiled_gc_trace_reports_mark_sweep_and_drop() {
+    let dir = Dir::new("gc-trace");
+    let file = dir.program(
+        "fn main() {
+    var i = 0;
+    var total = 0;
+    while i < 20_000 {
+        let s = \"garbage {i}\";
+        total = total + s.len();
+        i = i + 1;
+    }
+    println(total);
+}",
+    );
+    let exe = build(&file, &dir);
+    let out = run(one_worker(&exe).env("AJA_GC", "trace"), "");
+    let (stdout, stderr, status) = outcome(&out);
+    assert_eq!(status, Some(0));
+    assert_eq!(stdout, "248890\n");
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("gc #") && l.contains(" mark "))
+        .unwrap_or_else(|| panic!("no collection trace in {stderr}"));
+    for field in [
+        " sweep ",
+        " ms, live ",
+        " bytes in ",
+        " slots, ",
+        " slots used, ",
+        " garbage slots",
+    ] {
+        assert!(line.contains(field), "{line}");
+    }
+    assert!(
+        stderr.lines().any(|l| l.starts_with("gc #")
+            && l.contains(" drop ")
+            && l.contains(" garbage objects")),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_compiled_program_gets_its_arguments_and_input() {
     let dir = Dir::new("io");
     let file = dir.program(

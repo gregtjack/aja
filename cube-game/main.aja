@@ -224,7 +224,7 @@ fn play(scope: task::Scope) {
                 let dig = raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_LEFT);
                 let place = raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_RIGHT);
                 let at = if dig { h.target } else { h.adjacent };
-                if (dig || place) && at.y > 0 && at.y < world::HEIGHT && !eye.overlaps(at) {
+                if (dig || place) && at.y > world::BOTTOM && at.y < world::TOP && !eye.overlaps(at) {
                     if dig { sfx.dig(scene.grid.block(at)); } else { sfx.place(selected); }
                     scene = scene.edit(at, if dig { world::AIR } else { selected });
                 }
@@ -239,7 +239,7 @@ fn play(scope: task::Scope) {
         lit.draw();
         clouds(eye, lit.light);
         let aspect = raylib::GetScreenWidth().to_float() / raylib::GetScreenHeight().to_float();
-        let drawn = scene.draw(eye, Frustum::new(d.x, d.y, d.z, FOVY, aspect), settings.wire);
+        let drawn = scene.draw(eye, Frustum::new(d.x, d.y, d.z, FOVY, aspect), settings.wire, settings.boundaries);
         let chunks = "{drawn} / {scene.count()}";
         match hit {
             Some(h) => {

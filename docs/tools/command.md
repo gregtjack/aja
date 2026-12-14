@@ -50,6 +50,12 @@ In a program that declares C functions, `main` always runs on the
 process's main thread, where window systems want their calls, and the
 tasks it spawns run on the other threads too.
 
+Set `AJA_GC=trace` to print a line to standard error for each garbage
+collection, with its mark time, live bytes and slots, and whether it is
+`minor` or `major` (and `major started` when a cycle begins), and a line
+for each lazy sweep with its sweep and drop times and how much garbage it
+freed.
+
 `aja run` and `aja build` need a C compiler, `cc`, for linking (see
 [Getting started](../getting-started.md#install-aja)).
 
