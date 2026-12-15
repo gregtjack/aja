@@ -28,6 +28,7 @@ use std::{
 use polling::{Event, Events, Poller};
 
 use super::{
+    buffer::Elements,
     heap::Heap,
     native::{record_as, set_status, str_value, END_OF_INPUT, NOT_CONNECTED, OK, TIMED_OUT},
     scheduler::{Outcome, TaskId},
@@ -46,7 +47,9 @@ pub enum Op {
     ReadAll,
     Read,
     ReadBytes,
+    ReadAllBytes,
     Write,
+    WriteBytes,
     CloseWrite,
     Close,
     LocalAddr,
@@ -58,7 +61,7 @@ pub enum Op {
 }
 
 impl Op {
-    pub const ALL: [(Op, &'static str); 16] = [
+    pub const ALL: [(Op, &'static str); 18] = [
         (Op::Listen, "std::native::tcp_listen"),
         (Op::Accept, "std::native::tcp_accept"),
         (Op::Connect, "std::native::tcp_connect"),
@@ -66,7 +69,9 @@ impl Op {
         (Op::ReadAll, "std::native::tcp_read_all"),
         (Op::Read, "std::native::tcp_read"),
         (Op::ReadBytes, "std::native::tcp_read_bytes"),
+        (Op::ReadAllBytes, "std::native::tcp_read_all_bytes"),
         (Op::Write, "std::native::tcp_write"),
+        (Op::WriteBytes, "std::native::tcp_write_bytes"),
         (Op::CloseWrite, "std::native::tcp_close_write"),
         (Op::Close, "std::native::tcp_close"),
         (Op::LocalAddr, "std::native::tcp_local_addr"),
@@ -80,7 +85,7 @@ impl Op {
     /// How many arguments it takes.
     pub fn arity(self) -> usize {
         match self {
-            Op::Write | Op::Read | Op::ReadBytes | Op::SetTimeout => 2,
+            Op::Write | Op::WriteBytes | Op::Read | Op::ReadBytes | Op::SetTimeout => 2,
             _ => 1,
         }
     }
@@ -129,6 +134,15 @@ enum Until {
     Bytes(usize),
     /// The next `n` bytes, as bytes rather than text.
     Raw(usize),
+    /// Everything up to the end, as bytes rather than text.
+    RawEnd,
+}
+
+impl Until {
+    /// Whether it reads bytes rather than text.
+    fn raw(self) -> bool {
+        matches!(self, Until::Raw(_) | Until::RawEnd)
+    }
 }
 
 /// A connect's task and ticket, and how it went.
@@ -400,25 +414,33 @@ impl Net {
                     None => Done::Int(0),
                 },
             },
-            Op::ReadLine | Op::ReadAll | Op::Read | Op::ReadBytes => {
+            Op::ReadLine | Op::ReadAll | Op::Read | Op::ReadBytes | Op::ReadAllBytes => {
                 let until = match op {
                     Op::ReadLine => Until::Line,
                     Op::ReadAll => Until::End,
                     Op::Read => Until::Bytes(int(1).max(0) as usize),
+                    Op::ReadAllBytes => Until::RawEnd,
                     _ => Until::Raw(int(1).max(0) as usize),
                 };
                 match self.read(int(0), until) {
                     Step::Done(done) => done,
                     Step::Wait => match self.wait_on(task, int(0), true) {
                         Some(wait) => return wait,
-                        None if matches!(until, Until::Raw(_)) => Done::Bytes(Vec::new()),
+                        None if until.raw() => Done::Bytes(Vec::new()),
                         None => Done::Str(String::new()),
                     },
                 }
             }
-            Op::Write => {
+            Op::Write | Op::WriteBytes => {
                 let id = int(0);
-                let data = || text(heap, 1).into_bytes();
+                let data = || match (op, &args[1]) {
+                    (Op::Write, _) => text(heap, 1).into_bytes(),
+                    (_, Value::Array(array)) => heap
+                        .elements(*array)
+                        .to_bytes()
+                        .unwrap_or_else(|| panic!("argument 1 of {op:?} should be an Array<u8>")),
+                    _ => panic!("argument 1 of {op:?} should be an Array<u8>"),
+                };
                 match self.write(task, id, data) {
                     Step::Done(()) => Done::Void,
                     Step::Wait => match self.wait_on(task, id, false) {
@@ -498,9 +520,7 @@ impl Net {
                 Err(msg) => return Outcome::Error(msg),
             },
             Done::Bytes(bytes) => {
-                let list: super::list::List =
-                    bytes.into_iter().map(|b| Value::Int(b as i64)).collect();
-                Value::List(heap.alloc_list(list))
+                Value::Array(heap.alloc_array(Elements::from_bytes(&bytes)))
             }
             Done::Strs(strs) => {
                 let mut values = Vec::with_capacity(strs.len());
@@ -725,11 +745,15 @@ impl Net {
         }) = self.sockets.get_mut(&id)
         else {
             return Step::Done(match until {
-                Until::Raw(_) => Done::Bytes(not_connected("read from")),
+                Until::Raw(_) | Until::RawEnd => Done::Bytes(not_connected("read from")),
                 _ => Done::Str(not_connected("read from")),
             });
         };
         loop {
+            if until == Until::RawEnd && *eof {
+                set_status(OK, String::new());
+                return Step::Done(Done::Bytes(std::mem::take(input)));
+            }
             if let Until::Bytes(n) | Until::Raw(n) = until {
                 if input.len() >= n || *eof {
                     let rest = input.split_off(n.min(input.len()));
@@ -790,7 +814,7 @@ impl Net {
                 Err(e) => {
                     let message = |e| format!("could not read from '{name}': {e}");
                     return Step::Done(match until {
-                        Until::Raw(_) => Done::Bytes(record_as(Err(e), message)),
+                        Until::Raw(_) | Until::RawEnd => Done::Bytes(record_as(Err(e), message)),
                         _ => Done::Str(record_as(Err(e), message)),
                     });
                 }

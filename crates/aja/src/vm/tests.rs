@@ -1290,13 +1290,13 @@ fn error_examples_fail_as_described() {
 #[test]
 fn strings_go_to_and_from_bytes() {
     assert_eq!(
-        main_value("bool", "\"h\u{e9}!\".bytes() == [104, 195, 169, 33]"),
+        main_value("bool", "\"h\u{e9}!\".bytes().to_list() == [104, 195, 169, 33]"),
         "Bool(true)"
     );
     assert_eq!(
         std_value(
             "fn main() -> List<Option<str>> {
-                 [str::from_utf8([104, 195, 169]), str::from_utf8([]), str::from_utf8([195]),
+                 [str::from_utf8(Array::from([104, 195, 169])), str::from_utf8(Array::from([])), str::from_utf8(Array::from([195])),
                   233.to_char(), 128512.to_char(), 55296.to_char(), (-1).to_char()]
              }"
         ),
@@ -3249,7 +3249,7 @@ fn tcp_reads_bytes_that_cut_a_character_in_two() {
             "import std::io;
              import std::net;
              import std::task;
-             fn serve(conn: net::TcpStream) -> Result<(List<u8>, List<u8>, str, List<u8>), io::Error> {
+             fn serve(conn: net::TcpStream) -> Result<(Array<u8>, Array<u8>, str, Array<u8>), io::Error> {
                  let a = conn.read_bytes(2)?;
                  let b = conn.read_bytes(1)?;
                  let line = conn.read_line()?.unwrap_or(\"?\");
@@ -3273,14 +3273,77 @@ fn tcp_reads_bytes_that_cut_a_character_in_two() {
                          Err(e) => println(e.message),
                      }
                      match server.join() {
-                         Ok((a, b, line, rest)) =>
-                             (str::from_utf8(a.concat(b)).unwrap_or(\"bad\"), line, rest),
+                         Ok((a, b, line, rest)) => {
+                             let joined = a.to_buffer();
+                             joined.append(b);
+                             (str::from_utf8(joined.freeze()).unwrap_or(\"bad\"), line, rest.to_list())
+                         }
                          Err(e) => (e.message, \"\", []),
                      }
                  })
              }"
         ),
         "(\"x\u{e9}\", \"ok\", [])"
+    );
+}
+
+#[test]
+fn tcp_sends_and_receives_any_bytes() {
+    // Every byte value, most of them not UTF-8, as a length-prefixed
+    // message built in a buffer; text between messages; and the rest read
+    // to the end. Both ends go through the same buffers, so text and bytes
+    // keep their order.
+    assert_eq!(
+        std_value(
+            "import std::io;
+             import std::net;
+             import std::task;
+             fn message(conn: net::TcpStream) -> Result<Array<u8>, io::Error> {
+                 let size = conn.read_bytes(2)?;
+                 conn.read_bytes(size[0].to_int() * 256 + size[1].to_int())
+             }
+             fn serve(conn: net::TcpStream) -> Result<(Array<u8>, str, Array<u8>, Array<u8>, Array<u8>), io::Error> {
+                 let all = message(conn)?;
+                 let line = conn.read_line()?.unwrap_or(\"?\");
+                 let empty = message(conn)?;
+                 let rest = conn.read_to_end()?;
+                 let after = conn.read_to_end()?;
+                 Ok((all, line, empty, rest, after))
+             }
+             fn send(c: net::TcpStream) -> Result<void, io::Error> {
+                 let message: Buffer<u8> = Buffer::from([1, 0]);
+                 for b in 0..256 { message.push(b.to_u8()); }
+                 c.write_bytes(message.freeze())?;
+                 c.write(\"between\\n\")?;
+                 c.write_bytes(Array::from([0, 0]))?;
+                 c.write_bytes(Array::from([255, 0, 254]))?;
+                 c.close_write()
+             }
+             fn main() -> (int, bool, str, List<u8>, List<u8>, List<u8>) {
+                 let listener = match net::listen(\"127.0.0.1:0\") { Ok(l) => l, Err(e) => { return (-1, false, e.message, [], [], []); } };
+                 task::scope(fn(s) {
+                     let server = s.spawn(fn() {
+                         match listener.accept() {
+                             Ok(conn) => serve(conn),
+                             Err(e) => Err(e),
+                         }
+                     });
+                     match net::connect(listener.local_addr()) {
+                         Ok(c) => match send(c) { Ok(_) => {} Err(e) => println(e.message) },
+                         Err(e) => println(e.message),
+                     }
+                     match server.join() {
+                         Ok((all, line, empty, rest, after)) => {
+                             var ordered = true;
+                             for i in 0..all.len() { if all[i].to_int() != i { ordered = false; } }
+                             (all.len(), ordered, line, empty.to_list(), rest.to_list(), after.to_list())
+                         }
+                         Err(e) => (-1, false, e.message, [], [], []),
+                     }
+                 })
+             }"
+        ),
+        "(256, true, \"between\", [], [255, 0, 254], [])"
     );
 }
 
@@ -4795,6 +4858,81 @@ fn buffers_of_numbers_and_packed_structs_hold_no_heap_objects() {
     };
     assert!(matches!(vm.heap.elements(gc), aja_runtime::buffer::Elements::Ints(v) if v == &[1, 2]));
     assert_eq!(vm.heap.repr(&Value::Array(gc)), "Array[1, 2]");
+}
+
+#[test]
+fn u8_buffers_keep_one_byte_each() {
+    use aja_runtime::buffer::Elements;
+    // Every way to make one where its element type is known, including by
+    // inference from what is pushed later, and a buffer pushed to after it
+    // was frozen. Each comes out in byte storage.
+    let (vm, result) = run_vm(
+        "fn made() -> List<Array<u8>> {
+             let pushed = Buffer::new();
+             pushed.push(200.to_u8());
+             pushed.push(7);
+             let sized: Buffer<u8> = Buffer::with_capacity(4);
+             sized.push(1);
+             let filled = Buffer::filled(255.to_u8(), 3);
+             filled.set(1, 0);
+             let listed: Buffer<u8> = Buffer::from([4, 5]);
+             listed.append(Array::from([6]));
+             let first = pushed.freeze();
+             pushed.push(9);
+             [first, pushed.freeze(), sized.freeze(), filled.freeze(), listed.freeze(),
+              Array::from([1, 2, 3]), \"hé\".bytes(), first.to_buffer().freeze()]
+         }
+         fn main() -> List<Array<u8>> { made() }",
+    );
+    let Ok(Value::List(list)) = result else {
+        panic!("{result:?}")
+    };
+    let shown: Vec<String> = vm
+        .heap
+        .list(list)
+        .iter()
+        .map(|array| {
+            let Value::Array(gc) = array else { panic!("{array:?}") };
+            assert!(
+                matches!(vm.heap.elements(*gc), Elements::Bytes(_)),
+                "{} isn't kept as bytes",
+                vm.heap.repr(array)
+            );
+            vm.heap.repr(array)
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            "Array[200, 7]",
+            "Array[9]",
+            "Array[1]",
+            "Array[255, 0, 255]",
+            "Array[4, 5, 6]",
+            "Array[1, 2, 3]",
+            "Array[104, 195, 169]",
+            "Array[200, 7]",
+        ]
+    );
+
+    // Generic code doesn't know its element type is `u8`, so what it makes
+    // keeps eight bytes each, and mixes with byte storage all the same.
+    assert_eq!(
+        std_value(
+            "fn empty<T>() -> Buffer<T> { Buffer::new() }
+             fn main() -> (List<u8>, List<u8>, Option<str>) {
+                 let generic: Buffer<u8> = empty();
+                 generic.push(104);
+                 generic.append(\"i!\".bytes());
+                 let bytes: Buffer<u8> = Buffer::new();
+                 bytes.append(Array::from([1]));
+                 let more = generic.freeze();
+                 bytes.append(more);
+                 (more.to_list(), bytes.to_list(), str::from_utf8(more))
+             }"
+        ),
+        "([104, 105, 33], [1, 104, 105, 33], Some(\"hi!\"))"
+    );
 }
 
 #[test]

@@ -75,7 +75,8 @@ iterators](../language/lists.md).
 
 `Buffer<T>`: values side by side in memory that change in place. A buffer
 belongs to the task that made it. `Array<T>`: a frozen buffer, which never
-changes and can go to any task. See [Buffers and
+changes and can go to any task. A `Buffer<u8>` or `Array<u8>` keeps one
+byte per value. See [Buffers and
 arrays](../language/lists.md#buffers-and-arrays).
 
 | Method | Gives |
@@ -150,8 +151,8 @@ work until values are asked for. A range, `a..b`, is an `Iter<int>`.
 | `repeat(n)` | It, `n` times over |
 | `sep.join(parts)` | The strings in `parts` with `sep` between them |
 | `parse_int()`, `parse_float()` | The number it holds, as an `Option` |
-| `bytes()` | Its UTF-8 bytes, as a `List<u8>` |
-| `str::from_utf8(bytes)` | The text a list of bytes encodes, as an `Option` |
+| `bytes()` | Its UTF-8 bytes, as an `Array<u8>` |
+| `str::from_utf8(bytes)` | The text an `Array<u8>` encodes, as an `Option`. `freeze()` a `Buffer<u8>` to decode it |
 | `to_str()` | Itself |
 
 ## Numbers

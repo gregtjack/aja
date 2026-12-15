@@ -31,7 +31,8 @@
 // code that reads, then writes, then reads again.
 //
 // Addresses are strings: "127.0.0.1:8080", "localhost:80", "[::1]:0". Port
-// 0 picks a free port, which `local_addr` tells. Streams carry text, which
+// 0 picks a free port, which `local_addr` tells. Streams carry bytes:
+// any bytes, with `write_bytes` and `read_bytes`, or text, which
 // must be UTF-8; a line or a character that arrives in pieces comes out
 // whole. Errors are `io::Error`s whose message names the address:
 // "could not connect to '127.0.0.1:1': connection refused".
@@ -48,7 +49,7 @@ pub struct TcpListener {
     id: int,
 }
 
-// A connection, to read text from and write text to.
+// A connection, to read text and bytes from and write them to.
 pub struct TcpStream {
     id: int,
 }
@@ -139,18 +140,37 @@ impl TcpStream {
         io::checked(native::tcp_read(self.id, n))
     }
 
-    // The next `n` bytes, as bytes, waiting until they have all come. Gives
-    // fewer only if the other end finishes sending first, and none once
-    // everything is read. For data that may not be text, or text cut into
-    // pieces that may split a character, as HTTP's chunked bodies are:
-    // join the pieces, then `str::from_utf8` them.
-    pub fn read_bytes(self, n: int) -> Result<List<u8>, io::Error> {
+    // The next `n` bytes, waiting until they have all come, as an array:
+    // side by side in memory, and free to hand to another task. Gives fewer
+    // only if the other end finishes sending first, and none once
+    // everything is read. For binary data, or text cut into pieces that may
+    // split a character, as HTTP's chunked bodies are: `append` the pieces
+    // to a `Buffer<u8>`, then decode the whole.
+    pub fn read_bytes(self, n: int) -> Result<Array<u8>, io::Error> {
         io::checked(native::tcp_read_bytes(self.id, n))
+    }
+
+    // Everything the other end sends until it finishes, as bytes: none if
+    // it has already finished and everything is read.
+    pub fn read_to_end(self) -> Result<Array<u8>, io::Error> {
+        io::checked(native::tcp_read_all_bytes(self.id))
     }
 
     // Send `text`, returning once all of it is sent.
     pub fn write(self, text: str) -> Result<void, io::Error> {
         io::checked(native::tcp_write(self.id, text))
+    }
+
+    // Send `bytes`, any bytes at all, returning once all of them are sent.
+    // A message built in a `Buffer<u8>` is sent with `buffer.freeze()`,
+    // which hands over its bytes without copying them.
+    // Text and bytes go out in the order they are written, and the other
+    // end may read them either way: as bytes with `read_bytes`, or as text.
+    // TCP keeps no boundaries between writes, so a protocol that sends
+    // messages of different lengths says how long each is, as by sending
+    // its length first, and the reader reads that many with `read_bytes`.
+    pub fn write_bytes(self, bytes: Array<u8>) -> Result<void, io::Error> {
+        io::checked(native::tcp_write_bytes(self.id, bytes))
     }
 
     // `text`, then a newline.

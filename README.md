@@ -226,7 +226,7 @@ Strings have methods (defined in the prelude):
 | `replace(from, to)`, `repeat(n)` | A new string |
 | `sep.join(parts)` | The strings in `parts`, with `sep` between each two |
 | `parse_int()`, `parse_float()` | `Option<int>`, `Option<float>` |
-| `bytes()`, `str::from_utf8(bytes)` | `List<u8>`, its UTF-8 encoding; `Option<str>` from one |
+| `bytes()`, `str::from_utf8(bytes)` | `Array<u8>`, its UTF-8 encoding; `Option<str>` from one |
 | `to_str()` | Itself |
 
 **Building a long string a piece at a time:** push the pieces onto a list
@@ -240,9 +240,12 @@ for line in lines { parts = parts.push(line.trim()); }
 let text = "\n".join(parts);
 ```
 
-**Bytes:** `s.bytes()` is a string's UTF-8 encoding as a `List<u8>`, and
+**Bytes:** `s.bytes()` is a string's UTF-8 encoding as an `Array<u8>`, and
 `str::from_utf8(bytes)` turns one back, giving `None` if the bytes aren't
-UTF-8. `n.to_char()` is the character with code point `n` as a string
+UTF-8; bytes gathered in a `Buffer<u8>` are decoded with
+`str::from_utf8(buffer.freeze())`. Library bytes are arrays, side by side
+in memory, as `TcpStream`'s are too. `n.to_char()` is the character with
+code point `n` as a string
 (`233.to_char()` is `Some("é")`), or `None`.
 
 **Positions count characters** (Unicode code points), not bytes:
@@ -1410,8 +1413,10 @@ fn main() -> Result<void, io::Error> {
 | `listener.accept()` | `Result<TcpStream, io::Error>`, waiting for the next connection |
 | `stream.read_line()`, `stream.lines()`, `stream.read_to_string()` | As on `io::Reader`; the end is when the other end finishes sending |
 | `stream.read(n)` | `Result<str, io::Error>`: the next `n` bytes, waiting for all of them (fewer only if the other end finishes, `""` at the end), for a length known in advance such as an HTTP `Content-Length` |
-| `stream.read_bytes(n)` | `Result<List<u8>, io::Error>`: the same, as bytes, for data that may cut a character in two (HTTP's chunked bodies); `str::from_utf8` the pieces once joined |
+| `stream.read_bytes(n)` | `Result<Array<u8>, io::Error>`: the same, as bytes, for binary data or data that may cut a character in two (HTTP's chunked bodies: `append` the pieces to a `Buffer<u8>`, then decode the whole) |
+| `stream.read_to_end()` | `Result<Array<u8>, io::Error>`: everything until the other end finishes, as bytes (none once everything is read) |
 | `stream.write(text)`, `stream.write_line(text)` | `Result<void, io::Error>`, returning once all of it is sent |
+| `stream.write_bytes(bytes)` | `Result<void, io::Error>`: sends an `Array<u8>`, any bytes at all, returning once all of them are sent; `freeze()` a `Buffer<u8>` to send what was built in it, without copying |
 | `stream.close_write()` | Tell the other end nothing more is coming, while still reading |
 | `set_timeout(Option<Duration>)` | On both: the longest each accept, read, or write may wait; past it, it fails with `TimedOut` |
 | `local_addr()`, `stream.peer_addr()`, `close()` | On both; addresses are `str`s like `"127.0.0.1:7000"` |
@@ -1426,7 +1431,11 @@ fn main() -> Result<void, io::Error> {
   line or character that arrives in pieces comes out whole. Text that
   isn't UTF-8 fails with `InvalidData`, but is taken off the stream all
   the same, so the connection can still be used (to answer with an
-  error, say). `read_bytes` reads bytes, as a `List<u8>`.
+  error, say). `read_bytes` and `read_to_end` read bytes, and
+  `write_bytes` sends them, as an `Array<u8>`, for binary data. Text and
+  bytes share the stream's buffers, so they can be mixed and keep their
+  order. TCP keeps no boundaries between writes: a protocol of binary
+  messages sends each one's length first, and the reader reads that many.
 - Errors are `io::Error`s naming the address, with the kinds
   `ConnectionRefused`, `ConnectionReset`, `AddrInUse`, `AddrNotAvailable`,
   `NotConnected` (a closed socket), and `TimedOut`. Closing a socket wakes

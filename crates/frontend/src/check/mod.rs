@@ -521,6 +521,10 @@ pub struct Checker {
     tries: HashMap<SpanKey, TryOn>,
     /// The function each method call or associated function refers to.
     functions: HashMap<SpanKey, Id>,
+    /// Each call of a `Buffer` or `Array` constructor that has a version
+    /// keeping `u8`s one byte each, with the type it was given there and
+    /// that version's name; `finish` calls it if the type made a `u8` one.
+    byte_constructors: Vec<(Span, Ty, Id)>,
     /// The functions defined in impls, by type and then by name.
     methods: HashMap<Id, HashMap<Id, MethodInfo>>,
     structs: HashMap<Id, StructInfo>,
@@ -604,6 +608,7 @@ impl Checker {
             fields: HashMap::new(),
             tries: HashMap::new(),
             functions: HashMap::new(),
+            byte_constructors: Vec::new(),
             methods: HashMap::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
@@ -707,7 +712,16 @@ impl Checker {
                 .collect();
             let fields = std::mem::take(&mut self.fields);
             let tries = std::mem::take(&mut self.tries);
-            let functions = std::mem::take(&mut self.functions);
+            let mut functions = std::mem::take(&mut self.functions);
+            for (span, t, bytes) in std::mem::take(&mut self.byte_constructors) {
+                if let Ty::Fn(_, ret) = self.zonk(&t) {
+                    if let Ty::Named(_, args) = *ret {
+                        if args == [Ty::Int(IntKind::U8)] {
+                            functions.insert(key(span), bytes);
+                        }
+                    }
+                }
+            }
             let for_iters = std::mem::take(&mut self.for_iters);
             let templates = std::mem::take(&mut self.templates);
             return Ok(Types {

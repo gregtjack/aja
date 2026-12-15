@@ -587,6 +587,14 @@ impl<T> Buffer<T> {
     // A buffer of the values of `values`.
     pub native fn from(values: List<T>) -> Buffer<T>;
 
+    // `new`, `with_capacity`, `filled`, and `from` for a `Buffer<u8>`, which
+    // keep its bytes one byte each rather than eight. Where it knows the
+    // element type is `u8`, the checker calls these in their place.
+    native fn bytes_new() -> Buffer<T>;
+    native fn bytes_with_capacity(capacity: int) -> Buffer<T>;
+    native fn bytes_filled(value: T, count: int) -> Buffer<T>;
+    native fn bytes_from(values: List<T>) -> Buffer<T>;
+
     // How many values it holds.
     pub native fn len(self) -> int;
 
@@ -669,6 +677,9 @@ native struct Array<T>;
 impl<T> Array<T> {
     // An array of the values of `values`.
     pub native fn from(values: List<T>) -> Array<T>;
+
+    // `from` for an `Array<u8>`, kept one byte each (see `Buffer::bytes_new`).
+    native fn bytes_from(values: List<T>) -> Array<T>;
 
     // How many values it holds.
     pub native fn len(self) -> int;
@@ -828,12 +839,13 @@ impl str {
     // How many bytes its UTF-8 encoding takes.
     pub native fn byte_len(self) -> int;
 
-    // Its UTF-8 encoding: `"é".bytes()` is `[195, 169]`.
-    pub native fn bytes(self) -> List<u8>;
+    // Its UTF-8 encoding, as an array: `"é".bytes()` holds 195 and 169.
+    pub native fn bytes(self) -> Array<u8>;
 
     // The string whose UTF-8 encoding is `bytes`, or `None` if they aren't
-    // UTF-8: `str::from_utf8([104, 105])` is `Some("hi")`.
-    pub fn from_utf8(bytes: List<u8>) -> Option<str> {
+    // UTF-8: `str::from_utf8(Array::from([104, 105]))` is `Some("hi")`. For
+    // bytes still being gathered in a `Buffer<u8>`, `freeze()` it first.
+    pub fn from_utf8(bytes: Array<u8>) -> Option<str> {
         if str::is_utf8(bytes) {
             Some(str::from_utf8_unchecked(bytes))
         } else {
@@ -841,8 +853,8 @@ impl str {
         }
     }
 
-    native fn is_utf8(bytes: List<u8>) -> bool;
-    native fn from_utf8_unchecked(bytes: List<u8>) -> str;
+    native fn is_utf8(bytes: Array<u8>) -> bool;
+    native fn from_utf8_unchecked(bytes: Array<u8>) -> str;
 
     pub fn is_empty(self) -> bool {
         self == ""

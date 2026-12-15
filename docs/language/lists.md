@@ -124,6 +124,14 @@ the buffer itself. Ints, floats, and structs of numbers and bools are
 stored without heap objects of their own, and `append` copies a whole
 array onto the end as one block.
 
+A `Buffer<u8>` or `Array<u8>` keeps each value in one byte, so binary
+data, such as a save file or a message for the network, takes as much
+memory as it has bytes. Other integers take eight bytes each. A byte
+buffer has to be made where its element type is known to be `u8`, as it
+is in `let b: Buffer<u8> = Buffer::new()` or wherever inference shows it.
+One made inside generic code, as `Buffer::new()` in a `fn f<T>()`, is
+stored eight bytes to a value, though it works the same.
+
 A buffer belongs to the task that made it, like a `var`: giving one to a
 spawned task, or sending one on a channel, stops the program. To hand the
 values on, `freeze` the buffer into an `Array`, which never changes. The

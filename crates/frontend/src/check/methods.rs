@@ -735,7 +735,17 @@ impl Checker {
         }
         self.method_used(type_name, name, &info, span);
         self.functions.insert(key(span), info.global.clone());
-        Some(self.instantiate(&info.generics, &info.ty))
+        let ty = self.instantiate(&info.generics, &info.ty);
+        let bytes = match (type_name.as_str(), name.as_str()) {
+            ("Buffer", "new" | "with_capacity" | "filled" | "from") | ("Array", "from") => {
+                Some(format!("{type_name}::bytes_{name}"))
+            }
+            _ => None,
+        };
+        if let Some(bytes) = bytes {
+            self.byte_constructors.push((span, ty.clone(), Id::from(bytes.as_str())));
+        }
+        Some(ty)
     }
 
     fn private_method(&mut self, type_name: &Id, name: &Id, info: &MethodInfo, span: Span) {

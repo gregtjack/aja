@@ -1735,7 +1735,14 @@ impl Heap {
         } else {
             Vec::new()
         };
-        let out = self.change_buffer(gc, |e| std::mem::replace(e, Elements::Empty(0)));
+        // A byte buffer stays one, for what is pushed to it next.
+        let out = self.change_buffer(gc, |e| {
+            let empty = match e {
+                Elements::Bytes(_) => Elements::byte_room(0),
+                _ => Elements::Empty(0),
+            };
+            std::mem::replace(e, empty)
+        });
         self.remember(gc);
         for g in old {
             self.major_enqueue(g);

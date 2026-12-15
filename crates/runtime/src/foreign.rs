@@ -131,6 +131,12 @@ pub(crate) fn array_words<'a>(
         // An i64 or an f64 is a word, with the same layout.
         Elements::Ints(v) => (v.as_ptr().cast(), n),
         Elements::Floats(v) => (v.as_ptr().cast(), n),
+        // C reads a byte leaf from a word's int, so each is widened.
+        Elements::Bytes(v) => {
+            scratch.clear();
+            scratch.extend(v.iter().map(|&b| Word { i: i64::from(b) }));
+            (scratch.as_ptr(), n)
+        }
         // C reads an f32 leaf from a word's double, so each is widened.
         Elements::F32s(v) => {
             scratch.clear();

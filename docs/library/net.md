@@ -54,8 +54,10 @@ Test it with `nc 127.0.0.1 7000`.
 | `stream.lines()` | Each line, for a `for` loop |
 | `stream.read_to_string()` | Everything until the other end finishes |
 | `stream.read(n)` | The next `n` bytes, as text |
-| `stream.read_bytes(n)` | The next `n` bytes, as a `List<u8>` |
+| `stream.read_bytes(n)` | The next `n` bytes, as an `Array<u8>`, waiting for all of them |
+| `stream.read_to_end()` | Everything until the other end finishes, as an `Array<u8>` |
 | `stream.write(text)`, `stream.write_line(text)` | Sends `text` |
+| `stream.write_bytes(bytes)` | Sends an `Array<u8>`: any bytes, text or not. A message built in a `Buffer<u8>` goes with `buffer.freeze()`, which doesn't copy |
 | `stream.close_write()` | Tells the other end nothing more is coming, while still reading |
 
 ## On both
@@ -70,8 +72,13 @@ Test it with `nc 127.0.0.1 7000`.
 ## Behavior
 
 - Socket operations block only the calling task.
-- Streams carry UTF-8 text; invalid UTF-8 fails with `InvalidData`. Use
-  `read_bytes` for binary data.
+- Streams carry bytes. Text reads need UTF-8; invalid UTF-8 fails with
+  `InvalidData`. Use `write_bytes`, `read_bytes` and `read_to_end` for
+  binary data. Text and bytes can be mixed on one stream and keep their
+  order.
+- TCP keeps no boundaries between writes. To send messages of varying
+  length, send each one's length first and read that many with
+  `read_bytes`.
 - Errors name the address, with kinds like `ConnectionRefused`,
   `ConnectionReset`, `AddrInUse`, and `TimedOut` (see
   [`std::io`](io.md#errors)).

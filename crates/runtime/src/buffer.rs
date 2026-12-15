@@ -4,7 +4,10 @@
 //! so the storage is picked from the first element: ints (of any type but
 //! `u64`) and floats are kept unboxed, eight bytes each, `f32`s four bytes
 //! each, packed structs (a `Color`, a `Vector3`) as their packed words, and
-//! anything else as values. Every element of a buffer has its type, so they
+//! anything else as values. A `Buffer<u8>` or `Array<u8>` made where its
+//! element type is known to be `u8` starts as bytes, one byte each (see
+//! `byte_room`): values alone can't say so, since a `u8` is an `Int` like any
+//! other integer. Every element of a buffer has its type, so they
 //! are all of the kind the first was. Only values are traced by the GC.
 
 use std::mem::size_of;
@@ -16,6 +19,8 @@ pub enum Elements {
     /// No element yet, with room reserved for this many.
     Empty(usize),
     Ints(Vec<i64>),
+    /// `u8`s, one byte each.
+    Bytes(Vec<u8>),
     Floats(Vec<f64>),
     F32s(Vec<f32>),
     /// Packed structs of one `shape`, each as the first `stride` of its
@@ -63,6 +68,7 @@ impl Elements {
         match self {
             Elements::Empty(_) => 0,
             Elements::Ints(v) => v.len(),
+            Elements::Bytes(v) => v.len(),
             Elements::Floats(v) => v.len(),
             Elements::F32s(v) => v.len(),
             Elements::Packed(p) => p.len(),
@@ -79,6 +85,7 @@ impl Elements {
         match self {
             Elements::Empty(_) => 0,
             Elements::Ints(v) => v.capacity() * size_of::<i64>(),
+            Elements::Bytes(v) => v.capacity(),
             Elements::Floats(v) => v.capacity() * size_of::<f64>(),
             Elements::F32s(v) => v.capacity() * size_of::<f32>(),
             Elements::Packed(p) => p.words.capacity() * size_of::<u64>(),
@@ -91,6 +98,7 @@ impl Elements {
         match self {
             Elements::Empty(_) => unreachable!("an empty buffer has no element {i}"),
             Elements::Ints(v) => Value::Int(v[i]),
+            Elements::Bytes(v) => Value::Int(i64::from(v[i])),
             Elements::Floats(v) => Value::Float(v[i]),
             Elements::F32s(v) => Value::F32(v[i]),
             Elements::Packed(p) => p.get(i),
@@ -141,6 +149,7 @@ impl Elements {
         }
         match (&mut *self, value) {
             (Elements::Ints(v), Value::Int(x)) => v.push(x),
+            (Elements::Bytes(v), Value::Int(x)) if (0..=255).contains(&x) => v.push(x as u8),
             (Elements::Floats(v), Value::Float(x)) => v.push(x),
             (Elements::F32s(v), Value::F32(x)) => v.push(x),
             (Elements::Packed(p), value) if p.words_of(&value).is_some() => {
@@ -156,6 +165,7 @@ impl Elements {
     pub fn set(&mut self, i: usize, value: Value) {
         match (&mut *self, value) {
             (Elements::Ints(v), Value::Int(x)) => v[i] = x,
+            (Elements::Bytes(v), Value::Int(x)) if (0..=255).contains(&x) => v[i] = x as u8,
             (Elements::Floats(v), Value::Float(x)) => v[i] = x,
             (Elements::F32s(v), Value::F32(x)) => v[i] = x,
             (Elements::Packed(p), value) if p.words_of(&value).is_some() => {
@@ -181,6 +191,7 @@ impl Elements {
         }
         match (&mut *self, other) {
             (Elements::Ints(v), Elements::Ints(w)) => v.extend_from_slice(w),
+            (Elements::Bytes(v), Elements::Bytes(w)) => v.extend_from_slice(w),
             (Elements::Floats(v), Elements::Floats(w)) => v.extend_from_slice(w),
             (Elements::F32s(v), Elements::F32s(w)) => v.extend_from_slice(w),
             (Elements::Packed(p), Elements::Packed(q)) if p.shape == q.shape => {
@@ -195,6 +206,7 @@ impl Elements {
         match self {
             Elements::Empty(m) => *m = (*m).max(n),
             Elements::Ints(v) => v.reserve(n),
+            Elements::Bytes(v) => v.reserve(n),
             Elements::Floats(v) => v.reserve(n),
             Elements::F32s(v) => v.reserve(n),
             Elements::Packed(p) => p.words.reserve(n.saturating_mul(p.stride as usize)),
@@ -213,6 +225,7 @@ impl Elements {
         match self {
             Elements::Empty(_) => {}
             Elements::Ints(v) => v.truncate(len),
+            Elements::Bytes(v) => v.truncate(len),
             Elements::Floats(v) => v.truncate(len),
             Elements::F32s(v) => v.truncate(len),
             Elements::Packed(p) => p.words.truncate(len.saturating_mul(p.stride as usize)),
@@ -252,6 +265,41 @@ impl Elements {
         })
     }
 
+    /// Room for `n` bytes, for a `Buffer<u8>` or `Array<u8>`, if there is
+    /// that much memory: the room asked for is only a hint.
+    pub fn byte_room(n: usize) -> Elements {
+        let mut v = Vec::new();
+        let _ = v.try_reserve_exact(n);
+        Elements::Bytes(v)
+    }
+
+    /// `count` copies of the byte `value`, or `None` if there isn't the
+    /// memory.
+    pub fn filled_bytes(value: u8, count: usize) -> Option<Elements> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(count).ok()?;
+        v.resize(count, value);
+        Some(Elements::Bytes(v))
+    }
+
+    /// The elements of an `Array<u8>` or `Buffer<u8>` holding `bytes`.
+    pub fn from_bytes(bytes: &[u8]) -> Elements {
+        Elements::Bytes(bytes.to_vec())
+    }
+
+    /// The bytes of an `Array<u8>` or `Buffer<u8>`, whether it keeps them as
+    /// bytes or, made where its type wasn't known, as ints; `None` if it
+    /// holds anything but ints from 0 to 255, which the checker doesn't
+    /// allow.
+    pub fn to_bytes(&self) -> Option<Vec<u8>> {
+        match self {
+            Elements::Empty(_) => Some(Vec::new()),
+            Elements::Bytes(v) => Some(v.clone()),
+            Elements::Ints(v) => v.iter().map(|&n| u8::try_from(n).ok()).collect(),
+            _ => None,
+        }
+    }
+
     /// The elements in order.
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = Value> + ExactSizeIterator + '_ {
         (0..self.len()).map(|i| self.get(i))
@@ -271,6 +319,7 @@ impl Elements {
         match self {
             Elements::Empty(n) => *n = 0,
             Elements::Ints(v) => v.shrink_to_fit(),
+            Elements::Bytes(v) => v.shrink_to_fit(),
             Elements::Floats(v) => v.shrink_to_fit(),
             Elements::F32s(v) => v.shrink_to_fit(),
             Elements::Packed(p) => p.words.shrink_to_fit(),

@@ -296,21 +296,13 @@ fn code_point(n: i64) -> Option<char> {
 
 /// A `List<u8>` argument as bytes. (A `u8` is an `Int` that is from 0 to 255;
 /// `None` if one isn't, which the type checker rules out.)
-fn byte_list(heap: &Heap, name: &str, args: &[Value]) -> Result<Option<Vec<u8>>, String> {
-    let [Value::List(list)] = args else {
+/// The bytes of an `Array<u8>` argument, or `None` if it holds anything
+/// but bytes.
+fn byte_array(heap: &Heap, name: &str, args: &[Value]) -> Result<Option<Vec<u8>>, String> {
+    let [Value::Array(array)] = args else {
         return Err(bad_args(name, args));
     };
-    let mut bytes = Vec::new();
-    for v in heap.list(*list).iter() {
-        match v {
-            Value::Int(n) => match u8::try_from(*n) {
-                Ok(b) => bytes.push(b),
-                Err(_) => return Ok(None),
-            },
-            _ => return Err(bad_args(name, args)),
-        }
-    }
-    Ok(Some(bytes))
+    Ok(heap.elements(*array).to_bytes())
 }
 
 fn str_list(heap: &mut Heap, items: Vec<String>) -> Result<Value, String> {
@@ -731,18 +723,17 @@ static NATIVES: &[(&str, NativeFn)] = &[
         Ok(Value::Int(s.len() as i64))
     }),
     ("str::bytes", |heap, args| {
-        let s = str_arg(heap, "bytes", args)?;
-        let list: super::list::List = s.bytes().map(|b| Value::Int(b as i64)).collect();
-        Ok(Value::List(heap.alloc_list(list)))
+        let elements = Elements::from_bytes(str_arg(heap, "bytes", args)?.as_bytes());
+        Ok(Value::Array(heap.alloc_array(elements)))
     }),
     ("str::is_utf8", |heap, args| {
         Ok(Value::Bool(
-            byte_list(heap, "str::is_utf8", args)?
+            byte_array(heap, "str::is_utf8", args)?
                 .is_some_and(|bytes| std::str::from_utf8(&bytes).is_ok()),
         ))
     }),
     ("str::from_utf8_unchecked", |heap, args| {
-        let bytes = byte_list(heap, "str::from_utf8_unchecked", args)?;
+        let bytes = byte_array(heap, "str::from_utf8_unchecked", args)?;
         match bytes.map(String::from_utf8) {
             Some(Ok(s)) => str_value(heap, s),
             _ => Err("str::from_utf8_unchecked: the bytes aren't UTF-8".to_string()),
@@ -997,6 +988,43 @@ static NATIVES: &[(&str, NativeFn)] = &[
         };
         let elements = from_list(heap, *l);
         Ok(Value::Buffer(heap.alloc_buffer(elements)))
+    }),
+    // The same, for a `Buffer<u8>` or `Array<u8>`, whose bytes are kept one
+    // byte each. The checker calls these in place of the ones above where
+    // it knows the element type is `u8`.
+    ("Buffer::bytes_new", |heap, _| {
+        Ok(Value::Buffer(heap.alloc_buffer(Elements::byte_room(0))))
+    }),
+    ("Buffer::bytes_with_capacity", |heap, args| {
+        let [Value::Int(n)] = args else {
+            return Err(bad_args("Buffer::with_capacity", args));
+        };
+        let n = count("Buffer::with_capacity", *n)?;
+        Ok(Value::Buffer(heap.alloc_buffer(Elements::byte_room(n))))
+    }),
+    ("Buffer::bytes_filled", |heap, args| {
+        let [Value::Int(b), Value::Int(n)] = args else {
+            return Err(bad_args("Buffer::filled", args));
+        };
+        let n = count("Buffer::filled", *n)?;
+        let byte = u8::try_from(*b).map_err(|_| bad_args("Buffer::filled", args))?;
+        let elements = Elements::filled_bytes(byte, n)
+            .ok_or_else(|| format!("not enough memory for a buffer of {n} values"))?;
+        Ok(Value::Buffer(heap.alloc_buffer(elements)))
+    }),
+    ("Buffer::bytes_from", |heap, args| {
+        let [Value::List(l)] = args else {
+            return Err(bad_args("Buffer::from", args));
+        };
+        let elements = bytes_from_list(heap, *l, "Buffer::from", args)?;
+        Ok(Value::Buffer(heap.alloc_buffer(elements)))
+    }),
+    ("Array::bytes_from", |heap, args| {
+        let [Value::List(l)] = args else {
+            return Err(bad_args("Array::from", args));
+        };
+        let elements = bytes_from_list(heap, *l, "Array::from", args)?;
+        Ok(Value::Array(heap.alloc_array(elements)))
     }),
     ("Buffer::len", |heap, args| {
         let [Value::Buffer(b)] = args else {
@@ -1425,6 +1453,19 @@ fn count(name: &str, n: i64) -> Result<usize, String> {
 }
 
 /// The values of list `l`, as a buffer's or array's elements.
+/// A list of `u8`s as byte storage.
+fn bytes_from_list(heap: &Heap, l: Gc, name: &str, args: &[Value]) -> Result<Elements, String> {
+    let list = heap.list(l);
+    let mut bytes = Vec::with_capacity(list.len());
+    for v in list.iter() {
+        match v {
+            Value::Int(n) if (0..=255).contains(n) => bytes.push(*n as u8),
+            _ => return Err(bad_args(name, args)),
+        }
+    }
+    Ok(Elements::Bytes(bytes))
+}
+
 fn from_list(heap: &Heap, l: Gc) -> Elements {
     let list = heap.list(l);
     let mut elements = Elements::with_capacity(list.len());

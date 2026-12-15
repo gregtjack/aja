@@ -414,9 +414,14 @@ by a number with a fractional part.
     the type. A `u64` is a value of its own kind, with its own
     instructions. The methods are written once for each type by
     `prelude::integers`.
-  - *In the library*, bytes are `u8`s: `str::bytes`, `str::from_utf8`,
-    and `TcpStream::read_bytes` give and take a `List<u8>`. Lengths,
-    sizes, and positions stay `int`.
+  - *In the library*, bytes are `u8`s, kept in an `Array<u8>`:
+    `str::bytes` gives one, and `str::from_utf8`, `TcpStream::write_bytes`
+    take one, as `read_bytes` and `read_to_end` give one. Binary data is
+    often large, and an array keeps it side by side in memory and can go
+    to another task, as a message built by one task and sent by a
+    connection's task must. Bytes are built in a `Buffer<u8>` and frozen
+    into an array, which doesn't copy them. Lengths, sizes, and positions
+    stay `int`.
 - **Indexing** (decided). `xs[i]` exists for lists and stops the program
   when `i` is out of range, as division by zero does: an index that might be
   out of range is a job for `xs.get(i)`, which returns an `Option`. Lists
