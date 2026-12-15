@@ -1,0 +1,19 @@
+// A small name tag that follows the mouse, kept on screen.
+import std::raylib;
+import std::raylib::{rgb, rgba};
+
+pub fn show(text: str) {
+    if text == "" { return; }
+    let w = raylib::MeasureText(text, 16) + 16;
+    let h: i32 = 28;
+    let mouse = raylib::GetMousePosition();
+    var x = mouse.x.to_int().to_i32() + 14;
+    var y = mouse.y.to_int().to_i32() + 18;
+    let sw = raylib::GetScreenWidth();
+    let sh = raylib::GetScreenHeight();
+    x = x.max(6).min(sw - w - 6);
+    y = y.max(6).min(sh - h - 6);
+    let r = raylib::rect(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32());
+    raylib::DrawRectangleRounded(r, 0.35, 6, rgba(16, 22, 38, 235));
+    raylib::DrawText(text, x + 8, y + 6, 16, rgb(255, 228, 157));
+}

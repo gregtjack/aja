@@ -1,12 +1,15 @@
 // The heads-up display drawn over the world: crosshair, hotbar, controls
 // and the FPS panel, with the state the hotbar and FPS panel keep.
 import std::raylib;
-import std::raylib::{Color, Vector2, vec2, rgb, rgba, DrawRectangle, DrawText};
-import blocks;
-import blocks::{Block};
+import std::raylib::{Color, rgb, rgba, DrawRectangle, DrawText};
 import frametime;
 import frametime::{Frames};
+import icons;
+import inventory;
+import inventory::{Inventory};
+import items;
 import menu::{Counter};
+import tooltip;
 
 const SAMPLES: int = 50;
 
@@ -76,64 +79,53 @@ impl Stats {
     }
 }
 
-// The blocks the player can place, `blocks::hotbar()`, and which is in hand.
-pub struct Hotbar { pub slots: List<int>, index: int }
+// Which of the nine hotbar slots is in hand: the first nine inventory slots.
+pub struct Hotbar { index: int }
 
 impl Hotbar {
-    pub fn new() -> Hotbar { Hotbar { slots: blocks::hotbar(), index: 0 } }
+    pub fn new() -> Hotbar { Hotbar { index: 0 } }
 
-    pub fn selected(self) -> int { self.slots[self.index] }
+    pub fn selected(self) -> int { self.index }
 
-    // Choose with the scroll wheel, wrapping at either end, or keys 1 to 9
-    // and 0 for the first ten.
+    // Choose with the scroll wheel, wrapping at either end, or keys 1 to 9.
     pub fn update(self) -> Hotbar {
-        let n = self.slots.len();
+        let n = inventory::HOTBAR;
         let wheel = raylib::GetMouseWheelMove();
         var index = self.index;
         if wheel > 0.0 { index = (index + n - 1) % n; }
         if wheel < 0.0 { index = (index + 1) % n; }
-        for i in 0..n.min(9) {
+        for i in 0..n {
             if raylib::IsKeyPressed(raylib::KEY_ONE + i.to_i32()) { index = i; }
         }
-        if n >= 10 && raylib::IsKeyPressed(raylib::KEY_ZERO) { index = 9; }
-        Hotbar { index, ..self }
+        Hotbar { index }
     }
 
-    // A row of slots along the bottom; glowing blocks have a halo in their
-    // light's color.
-    pub fn draw(self, kinds: List<Block>) {
-        let n = self.slots.len();
+    // The nine hotbar slots from the player's inventory, with item icons and
+    // stack counts; glowing blocks have a halo in their light's color.
+    pub fn draw(self, inv: Inventory) {
+        let n = inventory::HOTBAR;
         let cx = raylib::GetScreenWidth() / 2;
         let y = raylib::GetScreenHeight() - 51;
+        let mouse = raylib::GetMousePosition();
+        var hovered = -1;
         for i in 0..n {
             let x = cx + (i * 2 - (n - 1)).to_i32() * 27;
+            let r = raylib::rect((x - 23).to_f32(), (y - 23).to_f32(), 46.0, 46.0);
+            if raylib::CheckCollisionPointRec(mouse, r) { hovered = i; }
             if i == self.index { DrawRectangle(x - 26, y - 26, 52, 52, rgb(255, 242, 182)); }
             DrawRectangle(x - 23, y - 23, 46, 46, ink());
-            let block = kinds[self.slots[i]];
-            let g = block.glow;
-            if g.any() {
-                let halo = rgba((g.r * 17).to_u8(), (g.g * 17).to_u8(), (g.b * 17).to_u8(), 80);
-                raylib::DrawCircle(x, y, 21.0, halo);
-            }
-            icon(x.to_f32(), y.to_f32(), block.color);
+            let stack = inv.slot(i);
+            if stack.is_empty() { continue; }
+            icons::draw(stack.item, x.to_f32(), y.to_f32());
+            let label = "{stack.count}";
+            let tx = x + 21 - raylib::MeasureText(label, 14);
+            DrawText(label, tx + 1, y + 8, 14, ink());
+            DrawText(label, tx, y + 7, 14, raylib::WHITE);
+        }
+        if hovered >= 0 && !inv.slot(hovered).is_empty() {
+            tooltip::show(items::get(inv.slot(hovered).item).name);
         }
     }
-}
-
-fn quad(a: Vector2, b: Vector2, c: Vector2, d: Vector2, color: Color) {
-    raylib::DrawTriangle(a, b, c, color);
-    raylib::DrawTriangle(a, c, d, color);
-}
-
-// A small cube in three shades, as a hotbar slot shows a block.
-fn icon(x: f32, y: f32, color: Color) {
-    let l = vec2(x - 13.0, y - 7.0);
-    let r = vec2(x + 13.0, y - 7.0);
-    let mid = vec2(x, y);
-    let bottom = vec2(x, y + 15.0);
-    quad(l, mid, r, vec2(x, y - 14.0), raylib::ColorBrightness(color, 0.16));
-    quad(l, vec2(x - 13.0, y + 8.0), bottom, mid, color);
-    quad(mid, bottom, vec2(x + 13.0, y + 8.0), r, raylib::ColorBrightness(color, -0.28));
 }
 
 pub fn crosshair() {
@@ -143,6 +135,20 @@ pub fn crosshair() {
     DrawRectangle(cx - 2, cy - 9, 4, 18, ink());
     DrawRectangle(cx - 8, cy - 1, 16, 2, raylib::WHITE);
     DrawRectangle(cx - 1, cy - 8, 2, 16, raylib::WHITE);
+}
+
+// The progress bar under the crosshair while a block is being mined.
+pub fn mining_bar(progress: int, total: int) {
+    if total <= 0 { return; }
+    let w = 96;
+    let h = 6;
+    let cx = raylib::GetScreenWidth().to_int() / 2 - w / 2;
+    let cy = raylib::GetScreenHeight().to_int() / 2 + 24;
+    DrawRectangle((cx - 1).to_i32(), (cy - 1).to_i32(), (w + 2).to_i32(),
+        (h + 2).to_i32(), ink());
+    let fill = (w * progress / total).clamp(0, w);
+    DrawRectangle(cx.to_i32(), cy.to_i32(), fill.to_i32(), h.to_i32(),
+        rgb(255, 228, 157));
 }
 
 // The controls for walking or flying, top left.

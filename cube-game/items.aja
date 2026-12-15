@@ -1,0 +1,85 @@
+// Every thing a player can hold: every block, using its block kind as the
+// item ID; items that aren't blocks such as ingots, plates and gears; and
+// tools. Like `blocks.aja`, this table is the one place an item's name and
+// color are described. `tool` and `tier` say what a tool can dig; ordinary
+// items have tool HAND and tier TIER_HAND.
+import std::raylib::{Color, rgb};
+import blocks;
+import blocks::{Block};
+import item_ids;
+import tool_types;
+
+pub const NO_ITEM: int = -1;
+
+pub const COAL: int = item_ids::COAL;
+pub const COPPER_INGOT: int = item_ids::COPPER_INGOT;
+pub const IRON_INGOT: int = item_ids::IRON_INGOT;
+pub const COPPER_PLATE: int = item_ids::COPPER_PLATE;
+pub const IRON_PLATE: int = item_ids::IRON_PLATE;
+pub const GEAR: int = item_ids::GEAR;
+
+pub const WOOD_AXE: int = item_ids::WOOD_AXE;
+pub const WOOD_PICKAXE: int = item_ids::WOOD_PICKAXE;
+pub const WOOD_SHOVEL: int = item_ids::WOOD_SHOVEL;
+pub const ROCK_AXE: int = item_ids::ROCK_AXE;
+pub const ROCK_PICKAXE: int = item_ids::ROCK_PICKAXE;
+pub const ROCK_SHOVEL: int = item_ids::ROCK_SHOVEL;
+pub const COPPER_AXE: int = item_ids::COPPER_AXE;
+pub const COPPER_PICKAXE: int = item_ids::COPPER_PICKAXE;
+pub const COPPER_SHOVEL: int = item_ids::COPPER_SHOVEL;
+pub const IRON_AXE: int = item_ids::IRON_AXE;
+pub const IRON_PICKAXE: int = item_ids::IRON_PICKAXE;
+pub const IRON_SHOVEL: int = item_ids::IRON_SHOVEL;
+
+// `block` is the block kind this item places, or NO_ITEM for one that isn't
+// a block. Tools have a non-HAND `tool` and a material `tier`.
+pub struct Item {
+    pub name: str, pub color: Color, pub block: int, pub tool: int, pub tier: int,
+}
+
+impl Item {
+    pub fn is_block(self) -> bool { self.block != NO_ITEM }
+    pub fn is_tool(self) -> bool { self.tool != tool_types::HAND }
+}
+
+fn plain(name: str, color: Color, block: int) -> Item {
+    Item { name, color, block, tool: tool_types::HAND, tier: tool_types::TIER_HAND }
+}
+
+fn tool(name: str, color: Color, kind: int, tier: int) -> Item {
+    Item { name, color, block: NO_ITEM, tool: kind, tier }
+}
+
+pub fn all() -> List<Item> {
+    let blocks_all = blocks::all();
+    var out: List<Item> = [];
+    for kind in 0..blocks_all.len() {
+        let b = blocks_all[kind];
+        out = out.push(plain(b.name, b.color, kind));
+    }
+    out = out.push(plain("Coal", rgb(58, 60, 68), NO_ITEM));
+    out = out.push(plain("Copper ingot", rgb(206, 118, 72), NO_ITEM));
+    out = out.push(plain("Iron ingot", rgb(166, 176, 194), NO_ITEM));
+    out = out.push(plain("Copper plate", rgb(224, 138, 88), NO_ITEM));
+    out = out.push(plain("Iron plate", rgb(184, 196, 214), NO_ITEM));
+    out = out.push(plain("Gear", rgb(152, 158, 168), NO_ITEM));
+    out = out.push(tool("Wood axe", rgb(190, 148, 88), tool_types::AXE, tool_types::TIER_WOOD));
+    out = out.push(tool("Wood pickaxe", rgb(190, 148, 88), tool_types::PICKAXE, tool_types::TIER_WOOD));
+    out = out.push(tool("Wood shovel", rgb(190, 148, 88), tool_types::SHOVEL, tool_types::TIER_WOOD));
+    out = out.push(tool("Rock axe", rgb(137, 149, 173), tool_types::AXE, tool_types::TIER_ROCK));
+    out = out.push(tool("Rock pickaxe", rgb(137, 149, 173), tool_types::PICKAXE, tool_types::TIER_ROCK));
+    out = out.push(tool("Rock shovel", rgb(137, 149, 173), tool_types::SHOVEL, tool_types::TIER_ROCK));
+    out = out.push(tool("Copper axe", rgb(206, 118, 72), tool_types::AXE, tool_types::TIER_COPPER));
+    out = out.push(tool("Copper pickaxe", rgb(206, 118, 72), tool_types::PICKAXE, tool_types::TIER_COPPER));
+    out = out.push(tool("Copper shovel", rgb(206, 118, 72), tool_types::SHOVEL, tool_types::TIER_COPPER));
+    out = out.push(tool("Iron axe", rgb(166, 176, 194), tool_types::AXE, tool_types::TIER_IRON));
+    out = out.push(tool("Iron pickaxe", rgb(166, 176, 194), tool_types::PICKAXE, tool_types::TIER_IRON));
+    out = out.push(tool("Iron shovel", rgb(166, 176, 194), tool_types::SHOVEL, tool_types::TIER_IRON));
+    out
+}
+
+pub fn get(item: int) -> Item {
+    if item < 0 || item >= all().len() {
+        plain("Nothing", rgb(0, 0, 0), NO_ITEM)
+    } else { all()[item] }
+}

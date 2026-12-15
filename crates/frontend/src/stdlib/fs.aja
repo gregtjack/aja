@@ -29,6 +29,11 @@ pub fn read_to_string(path: str) -> Result<str, io::Error> {
     io::checked(native::read_file(path))
 }
 
+// The whole file at `path`, as raw bytes.
+pub fn read_bytes(path: str) -> Result<Array<u8>, io::Error> {
+    io::checked(native::read_file_bytes(path))
+}
+
 // The lines of the file at `path`, without their line endings (`\n` or
 // `\r\n`). A newline at the very end doesn't start another, empty line.
 pub fn read_lines(path: str) -> Result<List<str>, io::Error> {
@@ -47,6 +52,12 @@ pub fn write(path: str, text: str) -> Result<void, io::Error> {
 // exist.
 pub fn append(path: str, text: str) -> Result<void, io::Error> {
     io::checked(native::write_file(path, text, true))
+}
+
+// Make the file at `path` hold `bytes`, creating it if it doesn't exist and
+// replacing what it had if it does.
+pub fn write_bytes(path: str, bytes: Array<u8>) -> Result<void, io::Error> {
+    io::checked(native::write_file_bytes(path, bytes))
 }
 
 // Copy the file at `from` to `to`, replacing any file already there.

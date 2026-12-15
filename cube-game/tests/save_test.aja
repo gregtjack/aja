@@ -1,0 +1,215 @@
+import std::collections::{Map};
+import std::fs;
+import std::testing::{fail};
+import blocks;
+import codec;
+import inventory;
+import inventory::{Inventory};
+import items;
+import player::{Point};
+import save;
+import sim;
+import sim::{Action, GameMode, State, command, LOCAL};
+import sky;
+import world;
+import world::{cell, Cell};
+
+fn underground(seed: int) -> State {
+    let (s, _) = sim::step(State::with_seed(seed), [
+        command(LOCAL, Action::Move(Point::new(0.5, -10.0, 4.5))),
+        command(3, Action::Move(Point::new(-20.25, 12.5, 7.75))),
+    ], false);
+    s
+}
+
+// A creative world so the sample can place blocks and still test the full
+// inventory and mode in the save format.
+fn sample() -> State {
+    let (start, _) = sim::step(State::with_mode(987654321, GameMode::Creative), [
+        command(LOCAL, Action::Move(Point::new(0.5, -10.0, 4.5))),
+        command(3, Action::Move(Point::new(-20.25, 12.5, 7.75))),
+    ], false);
+    let (s, _) = sim::step(start, [
+        command(LOCAL, Action::Dig(cell(0, -10, 0), 0)),
+        command(LOCAL, Action::Place(cell(0, -10, 0), blocks::LAMP)),
+        command(LOCAL, Action::Dig(cell(1, -10, 0), 0)),
+        command(LOCAL, Action::Place(cell(1, -10, 0), blocks::GOLD)),
+        command(LOCAL, Action::Dig(cell(0, -10, 1), 0)),
+        command(LOCAL, Action::MoveItem(0, 35)),
+    ], false);
+    let (clocked, _) = sim::step(s, [command(LOCAL, Action::SetTime(22.5))], true);
+    clocked
+}
+
+fn block(s: State, at: Cell) -> int {
+    let (_, kind) = s.block(at);
+    kind
+}
+
+fn bytes(n: int) -> Array<u8> {
+    let out: Buffer<u8> = Buffer::with_capacity(n);
+    for _ in 0..n { out.push(0); }
+    out.freeze()
+}
+
+fn cut(input: Array<u8>, n: int) -> Array<u8> {
+    let out: Buffer<u8> = Buffer::with_capacity(n);
+    for i in 0..n { out.push(input[i]); }
+    out.freeze()
+}
+
+test "a state round-trips through the save format" {
+    let original = sample();
+    let encoded = save::encode(original);
+    let loaded = save::decode(encoded).unwrap_or(original);
+    assert(loaded.world().seed_value() == 987654321);
+    assert(loaded.mode() == GameMode::Creative);
+    assert(loaded.hours == original.hours);
+    assert(loaded.tick == original.tick);
+    assert(block(loaded, cell(0, -10, 0)) == blocks::LAMP);
+    assert(block(loaded, cell(1, -10, 0)) == blocks::GOLD);
+    assert(block(loaded, cell(0, -10, 1)) == blocks::AIR);
+    let eye = loaded.eye(LOCAL).unwrap_or(Point::new(0.0, 0.0, 0.0));
+    assert(eye.x == 0.5 && eye.y == -10.0 && eye.z == 4.5);
+    let other = loaded.eye(3).unwrap_or(Point::new(0.0, 0.0, 0.0));
+    assert(other.x == -20.25 && other.y == 12.5 && other.z == 7.75);
+    let inv = loaded.inventory(LOCAL);
+    assert(inv.slot(0).is_empty());
+    assert(inv.slot(35).item == blocks::GRASS && inv.slot(35).count == inventory::STACK_MAX);
+    // Saving the loaded state gives the same bytes: ordering is stable.
+    assert(save::encode(loaded) == encoded);
+}
+
+test "normal mode and a small inventory round-trip through a save" {
+    let players = Map::new().insert(LOCAL, Point::new(0.5, -10.0, 4.5));
+    let inv = Inventory::empty().add(items::WOOD_PICKAXE, 1).moved(0, 35);
+    let inv = inv.add(blocks::ROCK, 2).moved(0, 4);
+    let invs = Map::new().insert(LOCAL, inv);
+    let s = State::from_save(world::Grid::with_seed(55), players, invs,
+        GameMode::Normal, sky::START, 0);
+    let bytes = save::encode(s);
+    let loaded = save::decode(bytes).unwrap_or(s);
+    assert(loaded.mode() == GameMode::Normal);
+    assert(loaded.inventory(LOCAL).count(blocks::ROCK) == 2);
+    assert(loaded.inventory(LOCAL).slot(0).is_empty());
+    assert(loaded.inventory(LOCAL).slot(4).count == 2);
+    assert(loaded.inventory(LOCAL).count(items::COAL) == 0);
+    assert(save::encode(loaded) == bytes);
+}
+
+test "version 1 saves still load as normal worlds with empty inventories" {
+    let body = codec::Writer::new();
+    body.signed(77);
+    body.float(12.5);
+    body.varint(9);
+    body.varint(0); // no chunks
+    body.varint(0); // no players
+    let packed = codec::rle_encode(body.finish());
+    let file = codec::Writer::new();
+    file.u32(save::MAGIC);
+    file.u32(1);
+    file.varint(packed.len());
+    file.bytes(packed);
+    let state = save::decode(file.finish()).unwrap_or(sample());
+    assert(state.world().seed_value() == 77);
+    assert(state.hours == 12.5 && state.tick == 9);
+    assert(state.mode() == GameMode::Normal);
+    assert(state.inventories().is_empty());
+    assert(state.inventory(LOCAL).slots.len() == inventory::SLOTS);
+}
+
+test "bad, short, and trailing save data fails cleanly" {
+    let encoded = save::encode(sample());
+    for n in 0..encoded.len() {
+        assert(save::decode(cut(encoded, n)).is_err());
+    }
+    let extra: Buffer<u8> = Buffer::with_capacity(encoded.len() + 1);
+    for i in 0..encoded.len() { extra.push(encoded[i]); }
+    extra.push(0);
+    assert(save::decode(extra.freeze()).is_err());
+    // Wrong magic.
+    let wrong = encoded.to_buffer();
+    wrong.set(0, 0);
+    assert(save::decode(wrong.freeze()).is_err());
+    // Right header, but a truncated RLE repeat with no byte after it.
+    let bad = codec_header();
+    assert(save::decode(bad).is_err());
+}
+
+fn codec_header() -> Array<u8> {
+    let w = codec::Writer::new();
+    w.u32(save::MAGIC);
+    w.u32(save::VERSION);
+    w.varint(1);
+    w.u8(128);
+    w.finish()
+}
+
+test "the save directory gives a fresh path and lists saved worlds" {
+    let had_dir = fs::exists(save::DIR);
+    let path = save::next_path().unwrap_or("");
+    if path == "" { fail("next_path failed"); }
+    assert(path.starts_with("saves/world-") && path.ends_with(".sun"));
+    match save::write(sample(), path) {
+        Ok(_) => {},
+        Err(e) => fail("save failed: {e}"),
+    };
+    match save::list() {
+        Ok(paths) => assert(paths.contains(path)),
+        Err(e) => fail("list failed: {e}"),
+    };
+    // The next path is different while this one exists.
+    match save::next_path() {
+        Ok(other) => assert(other != path),
+        Err(e) => fail("next_path failed: {e}"),
+    };
+    if !save::delete(path).is_ok() { fail("could not remove test save"); }
+    if !had_dir {
+        if !fs::remove_dir(save::DIR).is_ok() { fail("could not remove test saves directory"); }
+    }
+}
+
+test "saving writes through a temporary file that fails without losing the old save" {
+    let dir = "save_test_tmp";
+    let path = "{dir}/world.sun";
+    let temp = "{path}.tmp";
+    fs::remove_dir_all(dir);
+    match fs::create_dir_all(dir) {
+        Ok(_) => {},
+        Err(e) => fail("could not make test directory: {e.message}"),
+    };
+    let first = sample();
+    match save::write(first, path) {
+        Ok(_) => {},
+        Err(e) => fail("save failed: {e}"),
+    };
+    assert(fs::is_file(path) && !fs::exists(temp));
+    match save::read(path) {
+        Ok(restored) => {
+            assert(block(restored, cell(0, -10, 0)) == blocks::LAMP);
+            assert(restored.world().seed_value() == 987654321);
+        }
+        Err(e) => fail("load failed: {e}"),
+    }
+
+    // Make the temp path a directory: the write fails before rename, and the
+    // old save is still intact.
+    match fs::create_dir(temp) {
+        Ok(_) => {},
+        Err(e) => fail("could not make temp directory: {e.message}"),
+    };
+    let second = underground(1234);
+    assert(save::write(second, path).is_err());
+    match save::read(path) {
+        Ok(restored) => assert(restored.world().seed_value() == 987654321),
+        Err(e) => fail("old save was lost: {e}"),
+    }
+    match fs::remove_dir(temp) {
+        Ok(_) => {},
+        Err(e) => fail("could not clean temp directory: {e.message}"),
+    };
+    match fs::remove_dir_all(dir) {
+        Ok(_) => {},
+        Err(e) => fail("could not clean test directory: {e.message}"),
+    };
+}

@@ -1,0 +1,41 @@
+// Hand-crafting recipes, shown in the inventory screen. Each lists input
+// item and count pairs and output item and count pairs.
+import blocks;
+import items;
+
+pub struct Recipe {
+    pub name: str,
+    pub inputs: List<(int, int)>,
+    pub outputs: List<(int, int)>,
+}
+
+fn tool(name: str, material: int, result: int) -> Recipe {
+    Recipe { name, inputs: [(material, 2)], outputs: [(result, 1)] }
+}
+
+pub fn all() -> List<Recipe> {
+    [tool("Wood axe", blocks::WOOD, items::WOOD_AXE),
+     tool("Wood pickaxe", blocks::WOOD, items::WOOD_PICKAXE),
+     tool("Wood shovel", blocks::WOOD, items::WOOD_SHOVEL),
+     tool("Rock axe", blocks::ROCK, items::ROCK_AXE),
+     tool("Rock pickaxe", blocks::ROCK, items::ROCK_PICKAXE),
+     tool("Rock shovel", blocks::ROCK, items::ROCK_SHOVEL),
+     tool("Copper axe", items::COPPER_INGOT, items::COPPER_AXE),
+     tool("Copper pickaxe", items::COPPER_INGOT, items::COPPER_PICKAXE),
+     tool("Copper shovel", items::COPPER_INGOT, items::COPPER_SHOVEL),
+     tool("Iron axe", items::IRON_INGOT, items::IRON_AXE),
+     tool("Iron pickaxe", items::IRON_INGOT, items::IRON_PICKAXE),
+     tool("Iron shovel", items::IRON_INGOT, items::IRON_SHOVEL),
+     Recipe { name: "Copper ingot", inputs: [(blocks::COPPER_ORE, 1), (items::COAL, 1)],
+        outputs: [(items::COPPER_INGOT, 1)] },
+     Recipe { name: "Iron ingot", inputs: [(blocks::IRON_ORE, 1), (items::COAL, 1)],
+        outputs: [(items::IRON_INGOT, 1)] },
+     Recipe { name: "Copper plate", inputs: [(items::COPPER_INGOT, 2)],
+        outputs: [(items::COPPER_PLATE, 1)] },
+     Recipe { name: "Iron plate", inputs: [(items::IRON_INGOT, 2)],
+        outputs: [(items::IRON_PLATE, 1)] },
+     Recipe { name: "Gear", inputs: [(items::IRON_PLATE, 1), (items::COPPER_PLATE, 1)],
+        outputs: [(items::GEAR, 1)] },
+     Recipe { name: "Lamp", inputs: [(blocks::WOOD, 1), (items::COAL, 1)],
+        outputs: [(blocks::LAMP, 1)] }]
+}

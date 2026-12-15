@@ -1,7 +1,13 @@
-// The pause menu and its settings page, drawn over the paused game.
+// The title, pause, world list, inventory and settings screens.
 import std::raylib;
 import std::raylib::{Vector2, rgb, rgba, DrawRectangle, DrawText};
+import icons;
+import inventory::{Inventory};
+import inventory;
+import items;
+import recipes;
 import sky;
+import tooltip;
 
 // Options the settings page cycles through. Settings last until you quit.
 // `wire` is a debug view that draws chunk meshes as wireframes.
@@ -38,8 +44,20 @@ fn step(options: List<int>, value: int, by: int) -> int {
     options[i.max(0).min(options.len() - 1)]
 }
 
+// What the title screen was asked to do this frame.
+pub enum MainChoice { Stay, Singleplayer, QuitGame }
+
 // What the pause menu was asked to do this frame.
-pub enum Choice { Stay, Resume, Configure, Quit }
+pub enum Choice { Stay, Resume, Save, Load, Configure, SaveQuit }
+
+// What the in-game load screen was asked to do this frame.
+pub enum WorldPick { Stay, Back, Load(str) }
+
+// What the singleplayer world list was asked to do this frame.
+pub enum SinglePick { Stay, Back, Load(str), Delete(str), CreateNew(bool) }
+
+// What the inventory screen was asked to do this frame.
+pub enum InventoryPick { Stay, Close, Grab(int), Release(int), Craft(int) }
 
 fn panel(cx: i32, top: i32, w: i32, h: i32, title: str) {
     DrawRectangle(0, 0, raylib::GetScreenWidth(), raylib::GetScreenHeight(), rgba(16, 22, 38, 150));
@@ -66,17 +84,271 @@ fn hint(cx: i32, y: i32, text: str) {
     DrawText(text, cx - raylib::MeasureText(text, 18) / 2, y, 18, rgb(255, 228, 157));
 }
 
-pub fn pause_menu() -> Choice {
+// The title screen: Singleplayer opens the world list, Quit Game exits.
+pub fn title_menu() -> MainChoice {
     let cx = raylib::GetScreenWidth() / 2;
-    let top = raylib::GetScreenHeight() / 2 - 150;
-    panel(cx, top, 320, 300, "Paused");
+    let top = raylib::GetScreenHeight() / 2 - 140;
+    panel(cx, top, 380, 280, "Sunvale");
+    let tagline = "A voxel sandbox";
+    DrawText(tagline, cx - raylib::MeasureText(tagline, 18) / 2, top + 74, 18, rgb(200, 210, 230));
     let mouse = raylib::GetMousePosition();
-    let resume = button(cx, top + 84, "Resume", mouse);
-    let configure = button(cx, top + 144, "Settings", mouse);
-    let quit = button(cx, top + 204, "Quit", mouse);
-    hint(cx, top + 266, "Esc to resume");
-    if resume { Choice::Resume } else if configure { Choice::Configure }
-    else if quit { Choice::Quit } else { Choice::Stay }
+    let single = button(cx, top + 116, "Singleplayer", mouse);
+    let quit = button(cx, top + 176, "Quit Game", mouse);
+    if single { MainChoice::Singleplayer } else if quit { MainChoice::QuitGame }
+    else { MainChoice::Stay }
+}
+
+pub fn pause_menu(notice: str) -> Choice {
+    let cx = raylib::GetScreenWidth() / 2;
+    let top = raylib::GetScreenHeight() / 2 - 200;
+    panel(cx, top, 340, 400, "Paused");
+    if notice != "" {
+        DrawText(notice, cx - raylib::MeasureText(notice, 16) / 2, top + 66, 16, rgb(255, 228, 157));
+    }
+    let mouse = raylib::GetMousePosition();
+    let resume = button(cx, top + 88, "Resume", mouse);
+    let save = button(cx, top + 142, "Save", mouse);
+    let load = button(cx, top + 196, "Load", mouse);
+    let configure = button(cx, top + 250, "Settings", mouse);
+    let quit = button(cx, top + 304, "Save & Quit", mouse);
+    hint(cx, top + 366, "Esc to resume");
+    if resume { Choice::Resume } else if save { Choice::Save } else if load { Choice::Load }
+    else if configure { Choice::Configure } else if quit { Choice::SaveQuit } else { Choice::Stay }
+}
+
+const WORLD_ROWS: int = 5;
+
+fn world_name(path: str) -> str {
+    let parts = path.split("/");
+    let file = parts[parts.len() - 1];
+    if file.ends_with(".sun") { file.slice(0, file.len() - 4) } else { file }
+}
+
+// A pale red button for removing a saved world.
+fn delete_button(x: i32, y: i32, w: i32, h: i32, mouse: Vector2) -> bool {
+    let r = raylib::rect(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32());
+    let over = raylib::CheckCollisionPointRec(mouse, r);
+    raylib::DrawRectangleRounded(r, 0.3, 8,
+        if over { rgb(255, 120, 120) } else { rgba(255, 178, 166, 235) });
+    DrawText("Delete", x + (w - raylib::MeasureText("Delete", 18)) / 2, y + (h - 18) / 2,
+        18, rgb(26, 34, 54));
+    over && raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_LEFT)
+}
+
+// The singleplayer menu: saved worlds to load or delete, and a button to
+// create a fresh one.
+pub fn singleplayer_menu(paths: List<str>, scroll: int, notice: str) -> (SinglePick, int) {
+    let cx = raylib::GetScreenWidth() / 2;
+    let top = raylib::GetScreenHeight() / 2 - 260;
+    panel(cx, top, 500, 520, "Singleplayer");
+    if notice != "" {
+        DrawText(notice, cx - raylib::MeasureText(notice, 16) / 2, top + 64, 16, rgb(255, 228, 157));
+    }
+    let mouse = raylib::GetMousePosition();
+    let most = (paths.len() - WORLD_ROWS).max(0);
+    let wheel = raylib::GetMouseWheelMove();
+    var shown = scroll;
+    if wheel > 0.0 { shown = shown - 1; }
+    if wheel < 0.0 { shown = shown + 1; }
+    shown = shown.clamp(0, most);
+    var picked: SinglePick = SinglePick::Stay;
+    if paths.is_empty() {
+        let empty = "No saved worlds yet";
+        DrawText(empty, cx - raylib::MeasureText(empty, 20) / 2, top + 164, 20, rgb(200, 210, 230));
+    } else {
+        for row in 0..WORLD_ROWS {
+            let i = shown + row;
+            if i >= paths.len() { break; }
+            let path = paths[i];
+            let y = top + 90 + (row * 48).to_i32();
+            if pressed(cx - 225, y, 300, 40, world_name(path), 20, mouse) {
+                picked = SinglePick::Load(path);
+            } else if delete_button(cx + 85, y, 130, 40, mouse) {
+                picked = SinglePick::Delete(path);
+            }
+        }
+        if paths.len() > WORLD_ROWS {
+            let count = "{shown + 1}-{(shown + WORLD_ROWS).min(paths.len())} of {paths.len()}";
+            DrawText(count, cx - raylib::MeasureText(count, 16) / 2, top + 332, 16, rgb(200, 210, 230));
+        }
+    }
+    let normal = pressed(cx - 235, top + 356, 225, 44, "New normal", 20, mouse);
+    let creative = pressed(cx + 10, top + 356, 225, 44, "New creative", 20, mouse);
+    let back = button(cx, top + 414, "Back", mouse);
+    hint(cx, top + 482, "Wheel scrolls  ·  Esc to go back");
+    if picked != SinglePick::Stay { (picked, shown) }
+    else if normal { (SinglePick::CreateNew(false), shown) }
+    else if creative { (SinglePick::CreateNew(true), shown) }
+    else if back { (SinglePick::Back, shown) }
+    else { (SinglePick::Stay, shown) }
+}
+
+// The load screen: `paths` are save files and `scroll` the first shown row.
+// Gives what was picked and the scroll position to keep next frame.
+pub fn world_list(paths: List<str>, scroll: int, notice: str) -> (WorldPick, int) {
+    let cx = raylib::GetScreenWidth() / 2;
+    let top = raylib::GetScreenHeight() / 2 - 225;
+    panel(cx, top, 420, 450, "Load world");
+    if notice != "" {
+        DrawText(notice, cx - raylib::MeasureText(notice, 16) / 2, top + 62, 16, rgb(255, 228, 157));
+    }
+    let mouse = raylib::GetMousePosition();
+    let most = (paths.len() - WORLD_ROWS).max(0);
+    let wheel = raylib::GetMouseWheelMove();
+    var shown = scroll;
+    if wheel > 0.0 { shown = shown - 1; }
+    if wheel < 0.0 { shown = shown + 1; }
+    shown = shown.clamp(0, most);
+    var picked: WorldPick = WorldPick::Stay;
+    if paths.is_empty() {
+        let empty = "No saved worlds yet";
+        DrawText(empty, cx - raylib::MeasureText(empty, 20) / 2, top + 160, 20, rgb(200, 210, 230));
+    } else {
+        for row in 0..WORLD_ROWS {
+            let i = shown + row;
+            if i >= paths.len() { break; }
+            let path = paths[i];
+            if pressed(cx - 160, top + 88 + (row * 48).to_i32(), 320, 40, world_name(path), 20, mouse) {
+                picked = WorldPick::Load(path);
+            }
+        }
+        if paths.len() > WORLD_ROWS {
+            let count = "{shown + 1}-{(shown + WORLD_ROWS).min(paths.len())} of {paths.len()}";
+            DrawText(count, cx - raylib::MeasureText(count, 16) / 2, top + 338, 16, rgb(200, 210, 230));
+        }
+    }
+    let back = button(cx, top + 354, "Back", mouse);
+    hint(cx, top + 410, "Esc to go back");
+    if picked != WorldPick::Stay { (picked, shown) }
+    else if back { (WorldPick::Back, shown) } else { (WorldPick::Stay, shown) }
+}
+
+fn can_craft(inv: Inventory, r: recipes::Recipe) -> bool {
+    for (item, count) in r.inputs {
+        if !inv.has(item, count) { return false; }
+    }
+    true
+}
+
+fn recipe_label(r: recipes::Recipe) -> str {
+    var inputs: List<str> = [];
+    for (item, count) in r.inputs {
+        inputs = inputs.push("{count} {items::get(item).name}");
+    }
+    var outputs: List<str> = [];
+    for (item, count) in r.outputs {
+        outputs = outputs.push("{count} {items::get(item).name}");
+    }
+    "{r.name}: {" + ".join(inputs)} -> {" + ".join(outputs)}"
+}
+
+fn recipe_button(x: i32, y: i32, w: i32, h: i32, text: str, mouse: Vector2, enabled: bool) -> bool {
+    let r = raylib::rect(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32());
+    let over = raylib::CheckCollisionPointRec(mouse, r);
+    let bg = if !enabled { rgba(70, 82, 106, 210) }
+        else if over { rgb(255, 242, 182) } else { rgba(255, 255, 255, 235) };
+    raylib::DrawRectangleRounded(r, 0.3, 8, bg);
+    let ink = if enabled { rgb(26, 34, 54) } else { rgb(150, 160, 180) };
+    DrawText(text, x + 12, y + (h - 16) / 2, 16, ink);
+    enabled && over && raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_LEFT)
+}
+
+const RECIPE_ROWS: int = 6;
+
+// The inventory screen: all 36 slots on the left, and hand-crafting recipes
+// on the right. Drag a stack from one slot to another to move or swap it.
+// `held` is the slot being dragged, or -1; gives the pick and the new recipe
+// scroll position.
+pub fn inventory_screen(inv: Inventory, held: int, recipe_scroll: int, notice: str)
+    -> (InventoryPick, int) {
+    let cx = raylib::GetScreenWidth() / 2;
+    let top = raylib::GetScreenHeight() / 2 - 240;
+    panel(cx, top, 1040, 480, "Inventory");
+    if notice != "" {
+        DrawText(notice, cx - raylib::MeasureText(notice, 16) / 2, top + 64, 16, rgb(255, 228, 157));
+    }
+    let mouse = raylib::GetMousePosition();
+    let left = cx - 490;
+    let y0 = top + 100;
+    var picked: InventoryPick = InventoryPick::Stay;
+    var hovered = -1;
+    for row in 0..4 {
+        for col in 0..9 {
+            let i = row * 9 + col;
+            let x = left + (col * 50).to_i32();
+            let y = y0 + (row * 50).to_i32();
+            if i == held {
+                DrawRectangle(x - 3, y - 3, 52, 52, rgb(255, 242, 182));
+            }
+            let r = raylib::rect(x.to_f32(), y.to_f32(), 46.0, 46.0);
+            let over = raylib::CheckCollisionPointRec(mouse, r);
+            if over { hovered = i; }
+            DrawRectangle(x, y, 46, 46, if over { rgba(36, 48, 74, 235) } else { rgba(26, 34, 54, 235) });
+            let stack = inv.slot(i);
+            if !stack.is_empty() {
+                if i == held {
+                    DrawText("...", x + 16, y + 14, 18, rgb(150, 160, 180));
+                } else {
+                    icons::draw(stack.item, (x + 23).to_f32(), (y + 22).to_f32());
+                }
+                let label = "{stack.count}";
+                let tx = x + 43 - raylib::MeasureText(label, 14);
+                DrawText(label, tx + 1, y + 30, 14, rgba(16, 22, 38, 255));
+                DrawText(label, tx, y + 29, 14, raylib::WHITE);
+            }
+        }
+    }
+    if held < 0 && hovered >= 0 && !inv.slot(hovered).is_empty()
+        && raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_LEFT) {
+        picked = InventoryPick::Grab(hovered);
+    } else if held >= 0 && raylib::IsMouseButtonReleased(raylib::MOUSE_BUTTON_LEFT) {
+        if hovered >= 0 && hovered != held {
+            picked = InventoryPick::Release(hovered);
+        } else {
+            picked = InventoryPick::Release(-1);
+        }
+    } else if held >= 0 && raylib::IsMouseButtonUp(raylib::MOUSE_BUTTON_LEFT)
+        && picked == InventoryPick::Stay {
+        picked = InventoryPick::Release(-1);
+    }
+
+    // Crafting sits to the right of the slot grid, with a scrolling window.
+    let craft_x = cx - 20;
+    DrawText("Hand crafting", craft_x + 4, top + 92, 20, rgb(200, 210, 230));
+    let book = recipes::all();
+    let most = (book.len() - RECIPE_ROWS).max(0);
+    let wheel = raylib::GetMouseWheelMove();
+    var shown = recipe_scroll;
+    if wheel > 0.0 { shown = shown - 1; }
+    if wheel < 0.0 { shown = shown + 1; }
+    shown = shown.clamp(0, most);
+    let count = "{shown + 1}-{(shown + RECIPE_ROWS).min(book.len())} of {book.len()}";
+    DrawText(count, craft_x + 510 - raylib::MeasureText(count, 16), top + 96, 16, rgb(200, 210, 230));
+    for row in 0..RECIPE_ROWS {
+        let i = shown + row;
+        if i >= book.len() { break; }
+        let r = book[i];
+        let can = can_craft(inv, r);
+        let y = top + 124 + (row * 38).to_i32();
+        if recipe_button(craft_x, y, 510, 32, recipe_label(r), mouse, can) {
+            picked = InventoryPick::Craft(i);
+        }
+    }
+    hint(left + 223, top + 318, "Drag a stack to another slot to move it");
+    let close = pressed(cx - 110, top + 388, 220, 44, "Close", 22, mouse);
+    hint(cx, top + 444, "Drag to move  ·  Wheel scrolls recipes  ·  E or Esc closes");
+    if held >= 0 {
+        let stack = inv.slot(held);
+        if !stack.is_empty() {
+            icons::draw(stack.item, mouse.x, mouse.y);
+            tooltip::show(items::get(stack.item).name);
+        }
+    } else if picked == InventoryPick::Stay && hovered >= 0 && !inv.slot(hovered).is_empty() {
+        tooltip::show(items::get(inv.slot(hovered).item).name);
+    }
+    if picked != InventoryPick::Stay { (picked, shown) }
+    else if close { (InventoryPick::Close, shown) }
+    else { (InventoryPick::Stay, shown) }
 }
 
 // A labelled value with buttons to step through its options.

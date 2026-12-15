@@ -1,0 +1,12 @@
+// Tool kinds and material tiers. Blocks list the tool kind and minimum tier
+// they need to be dug; tools list their own kind and tier.
+pub const HAND: int = 0;
+pub const AXE: int = 1;
+pub const PICKAXE: int = 2;
+pub const SHOVEL: int = 3;
+
+pub const TIER_HAND: int = 0;
+pub const TIER_WOOD: int = 1;
+pub const TIER_ROCK: int = 2;
+pub const TIER_COPPER: int = 3;
+pub const TIER_IRON: int = 4;

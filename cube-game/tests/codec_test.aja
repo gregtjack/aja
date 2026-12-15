@@ -1,0 +1,154 @@
+import codec;
+import world::{cell, Cell};
+
+fn bytes(values: List<u8>) -> Array<u8> {
+    let out: Buffer<u8> = Buffer::with_capacity(values.len());
+    for v in values { out.push(v); }
+    out.freeze()
+}
+
+test "every codec type round-trips" {
+    let w = codec::Writer::new();
+    w.u8(0);
+    w.u8(255);
+    w.u16(0);
+    w.u16(513);
+    w.u16(65535);
+    w.u32(0);
+    w.u32(0x12345678);
+    w.u32(4294967295);
+    for n in [0, 1, 127, 128, 300, 16384, 2147483647, int::max_value()] {
+        w.varint(n);
+    }
+    for n in [0, -1, 1, -2, 2, 127, -128, 32767, -32768, 1000000, -1000000,
+        int::min_value(), int::max_value()] {
+        w.signed(n);
+    }
+    for text in ["", "hello", "héllo 👋", "line\nwith \"quotes\""] {
+        w.string(text);
+    }
+    for x in [0.0, 0.5, -10.25, 12345.6789012345, -0.000000125] {
+        w.float(x);
+    }
+    for at in [cell(0, 0, 0), cell(-1, 2, -3), cell(100000, -200000, 300000)] {
+        w.cell(at);
+    }
+    w.bytes(bytes([1, 2, 3, 255]));
+    let r = codec::Reader::new(w.finish());
+    assert(r.u8().unwrap_or(1) == 0);
+    assert(r.u8().unwrap_or(1) == 255);
+    assert(r.u16().unwrap_or(1) == 0);
+    assert(r.u16().unwrap_or(1) == 513);
+    assert(r.u16().unwrap_or(1) == 65535);
+    assert(r.u32().unwrap_or(1) == 0);
+    assert(r.u32().unwrap_or(1) == 0x12345678);
+    assert(r.u32().unwrap_or(1) == 4294967295);
+    for n in [0, 1, 127, 128, 300, 16384, 2147483647, int::max_value()] {
+        assert(r.varint().unwrap_or(-1) == n);
+    }
+    for n in [0, -1, 1, -2, 2, 127, -128, 32767, -32768, 1000000, -1000000,
+        int::min_value(), int::max_value()] {
+        assert(r.signed().unwrap_or(123) == n);
+    }
+    for text in ["", "hello", "héllo 👋", "line\nwith \"quotes\""] {
+        assert(r.string().unwrap_or("wrong") == text);
+    }
+    for x in [0.0, 0.5, -10.25, 12345.6789012345, -0.000000125] {
+        assert(r.float().unwrap_or(999.0) == x);
+    }
+    for at in [cell(0, 0, 0), cell(-1, 2, -3), cell(100000, -200000, 300000)] {
+        let got = r.cell().unwrap_or(cell(9, 9, 9));
+        assert(got == at);
+    }
+    assert(r.bytes(4).unwrap_or(bytes([])) == bytes([1, 2, 3, 255]));
+    assert(r.at_end());
+}
+
+test "every truncated input fails cleanly, not by panicking" {
+    let sample = codec::Writer::new();
+    sample.u8(7);
+    sample.u16(513);
+    sample.u32(0x12345678);
+    sample.varint(300);
+    sample.signed(-100000);
+    sample.string("hello 👋");
+    sample.float(2.5);
+    sample.cell(cell(-4, 5, 6));
+    let whole = sample.finish();
+    for cut in 0..whole.len() {
+        let short: Buffer<u8> = Buffer::with_capacity(cut);
+        for i in 0..cut { short.push(whole[i]); }
+        let r = codec::Reader::new(short.freeze());
+        var ok = true;
+        if r.u8().is_none() { ok = false; }
+        if ok && r.u16().is_none() { ok = false; }
+        if ok && r.u32().is_none() { ok = false; }
+        if ok && r.varint().is_none() { ok = false; }
+        if ok && r.signed().is_none() { ok = false; }
+        if ok && r.string().is_none() { ok = false; }
+        if ok && r.float().is_none() { ok = false; }
+        if ok && r.cell().is_none() { ok = false; }
+        assert(!ok);
+    }
+    // An incomplete prefix that doesn't reach a field fails when that field
+    // is read.
+    assert(codec::Reader::new(bytes([])).u8().is_none());
+    assert(codec::Reader::new(bytes([1])).u16().is_none());
+    assert(codec::Reader::new(bytes([1, 2, 3])).u32().is_none());
+    assert(codec::Reader::new(bytes([0])).u8().unwrap_or(9) == 0);
+}
+
+test "malformed varints, strings, and bytes are rejected" {
+    // A varint that never ends, or overflows 64 bits.
+    assert(codec::Reader::new(bytes([0x80])).varint().is_none());
+    assert(codec::Reader::new(bytes([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]))
+        .varint().is_none());
+    // A positive varint past int::max_value.
+    let big = codec::Reader::new(bytes([0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01]));
+    assert(big.varint().is_none());
+    // A signed varint for int::min_value is still accepted.
+    let min = codec::Writer::new();
+    min.signed(int::min_value());
+    assert(codec::Reader::new(min.finish()).signed().unwrap_or(0) == int::min_value());
+    // A string longer than the remaining bytes.
+    assert(codec::Reader::new(bytes([5, 104, 105])).string().is_none());
+    // A string whose bytes are not UTF-8.
+    assert(codec::Reader::new(bytes([1, 255])).string().is_none());
+    // A failed read leaves the cursor where it was.
+    let bad = codec::Reader::new(bytes([2, 255]));
+    assert(bad.string().is_none() && bad.remaining() == 2);
+    // A cell with only two coordinates.
+    let short_cell = codec::Writer::new();
+    short_cell.signed(1);
+    short_cell.signed(2);
+    let r = codec::Reader::new(short_cell.finish());
+    assert(r.cell().is_none() && r.remaining() == 2);
+    // Byte counts that are negative or too large.
+    let raw = codec::Reader::new(bytes([1, 2]));
+    assert(raw.bytes(-1).is_none() && raw.bytes(3).is_none() && raw.remaining() == 2);
+    // Floats must be decimal numbers.
+    let fake = codec::Writer::new();
+    fake.string("not a float");
+    let fr = codec::Reader::new(fake.finish());
+    assert(fr.float().is_none() && !fr.at_end());
+}
+
+test "run-length encoding round-trips, shrinks repeats, and rejects damage" {
+    let source: Buffer<u8> = Buffer::with_capacity(2000);
+    for _ in 0..300 { source.push(7); }
+    for i in 0..40 { source.push(i.to_u8()); }
+    source.push(9);
+    source.push(9);
+    for _ in 0..130 { source.push(200); }
+    for i in 0..256 { source.push(i.wrap_to_u8()); }
+    let original = source.freeze();
+    let packed = codec::rle_encode(original);
+    assert(packed.len() < original.len());
+    assert(codec::rle_decode(packed).unwrap_or(bytes([])) == original);
+    // Empty data stays empty.
+    assert(codec::rle_decode(codec::rle_encode(bytes([]))).unwrap_or(bytes([1])).is_empty());
+    // A repeat token with no byte after it, and a short literal run.
+    assert(codec::rle_decode(bytes([128])).is_none());
+    assert(codec::rle_decode(bytes([2, 1, 2])).is_none());
+    assert(codec::rle_decode(bytes([128, 5])).unwrap_or(bytes([])) == bytes([5, 5]));
+}

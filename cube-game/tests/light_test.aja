@@ -4,14 +4,16 @@ import world;
 import world::{cell, Cell, Key, Grid, SIDE, HEIGHT};
 
 // The surface chunk at the origin and its neighbors in both layers, with no
-// blocks at all: zeroed packed columns are all air.
+// blocks at all: zeroed byte chunks are all air.
 fn open() -> Grid {
     var grid = Grid::new();
+    let air: Buffer<u8> = Buffer::filled(0, world::SLOTS);
+    let empty = air.freeze();
     for layer in 0..world::LAYERS {
         for dz in -1..2 {
             for dx in -1..2 {
                 let key = Key { x: dx * SIDE, y: world::BOTTOM + layer * HEIGHT, z: dz * SIDE };
-                grid = grid.install(key, List::repeat(0, (SIDE + 2) * (SIDE + 2) * 2));
+                grid = grid.install(key, empty);
             }
         }
     }

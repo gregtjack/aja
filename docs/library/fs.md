@@ -28,8 +28,10 @@ with `/`. Each function opens and closes the file itself.
 | Function | Does |
 |----------|------|
 | `read_to_string(path)` | `Result<str, io::Error>`: the whole file, which must be UTF-8 text |
+| `read_bytes(path)` | `Result<Array<u8>, io::Error>`: the whole file, as raw bytes |
 | `read_lines(path)` | `Result<List<str>, io::Error>`: its lines, without their line endings |
 | `write(path, text)` | Makes the file hold `text`, creating it or replacing what it had |
+| `write_bytes(path, bytes)` | Makes the file hold `bytes`, creating it or replacing what it had |
 | `append(path, text)` | Adds `text` to the end of the file, creating it if needed |
 | `copy(from, to)` | Copies a file, replacing any file at `to` |
 | `rename(from, to)` | Moves or renames a file or directory |

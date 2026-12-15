@@ -1,0 +1,263 @@
+// Save files: a whole simulation state in one binary file.
+//
+// Layout:
+//   u32 magic "SUNV", u32 format version, varint payload length,
+//   RLE-compressed payload of:
+//     signed seed, u8 mode (version 2+), float hours, varint tick,
+//     varint chunk count, then for each chunk (sorted):
+//       signed x, y, z (chunk origin), varint edit count,
+//       then for each edit (sorted by slot): varint slot index, varint kind,
+//     varint player count, then for each player (sorted by id):
+//       signed id, float x, y, z,
+//     varint inventory count (version 2+), then for each inventory (sorted
+//     by player id): signed id, varint slot count, then for each slot:
+//       signed item (or -1), varint count.
+// Version 1 saves still load, as normal-mode worlds with empty inventories.
+//
+// The RLE stream is in `codec.aja`; the outer header stays readable and
+// small. Writing goes to `path + ".tmp"` and renames it into place, so a
+// crash mid-write leaves the previous save intact.
+import std::collections::{Map};
+import std::fs;
+import blocks;
+import codec;
+import inventory;
+import inventory::{Inventory, Stack};
+import items;
+import player::{Point};
+import sim;
+import sim::{GameMode};
+import world;
+import world::{Grid, Key};
+
+pub const MAGIC: u32 = 0x53554e56; // "SUNV"
+pub const VERSION: u32 = 2;
+pub const DIR: str = "saves";
+pub const EXT: str = ".sun";
+
+fn by_chunk(a: (Key, Map<int, int>), b: (Key, Map<int, int>)) -> Ordering {
+    a.0.x.compare(b.0.x).then(a.0.y.compare(b.0.y)).then(a.0.z.compare(b.0.z))
+}
+
+fn by_slot(a: (int, int), b: (int, int)) -> Ordering {
+    a.0.compare(b.0)
+}
+
+fn by_player(a: (int, Point), b: (int, Point)) -> Ordering {
+    a.0.compare(b.0)
+}
+
+fn by_inventory(a: (int, Inventory), b: (int, Inventory)) -> Ordering {
+    a.0.compare(b.0)
+}
+
+// The bytes of a save file holding `state`.
+pub fn encode(state: sim::State) -> Array<u8> {
+    let grid = state.world();
+    let body = codec::Writer::new();
+    body.signed(grid.seed_value());
+    body.u8(if state.mode() == GameMode::Creative { 1 } else { 0 });
+    body.float(state.hours);
+    body.varint(state.tick);
+    let chunks = grid.all_edits().to_list().sort_by(by_chunk);
+    body.varint(chunks.len());
+    for (key, edits) in chunks {
+        body.signed(key.x);
+        body.signed(key.y);
+        body.signed(key.z);
+        let pairs = edits.to_list().sort_by(by_slot);
+        body.varint(pairs.len());
+        for (slot, kind) in pairs {
+            body.varint(slot);
+            body.varint(kind);
+        }
+    }
+    let players = state.positions().to_list().sort_by(by_player);
+    body.varint(players.len());
+    for (id, eye) in players {
+        body.signed(id);
+        body.float(eye.x);
+        body.float(eye.y);
+        body.float(eye.z);
+    }
+    let invs = state.inventories().to_list().sort_by(by_inventory);
+    body.varint(invs.len());
+    for (id, inv) in invs {
+        body.signed(id);
+        body.varint(inv.slots.len());
+        for s in inv.slots {
+            body.signed(s.item);
+            body.varint(s.count);
+        }
+    }
+    let packed = codec::rle_encode(body.finish());
+    let file = codec::Writer::new();
+    file.u32(MAGIC);
+    file.u32(VERSION);
+    file.varint(packed.len());
+    file.bytes(packed);
+    file.finish()
+}
+
+// The state saved in `bytes`, or why they aren't a valid save file.
+pub fn decode(bytes: Array<u8>) -> Result<sim::State, str> {
+    let file = codec::Reader::new(bytes);
+    let magic = file.u32().ok_or("not a save file")?;
+    if magic != MAGIC { return Err("not a Sunvale save file"); }
+    let version = file.u32().ok_or("truncated save header")?;
+    if version != VERSION && version != 1 { return Err("unsupported save version {version}"); }
+    let length = file.varint().ok_or("truncated save header")?;
+    let packed = file.bytes(length).ok_or("truncated save file")?;
+    if !file.at_end() { return Err("trailing data after save file"); }
+    let unpacked = codec::rle_decode(packed).ok_or("corrupt compressed save data")?;
+    let body = codec::Reader::new(unpacked);
+    let seed = body.signed().ok_or("truncated save data")?;
+    var mode = GameMode::Normal;
+    if version >= 2 {
+        let code = body.u8().ok_or("truncated save data")?;
+        mode = match code {
+            0 => GameMode::Normal,
+            1 => GameMode::Creative,
+            _ => return Err("invalid game mode in save data"),
+        };
+    }
+    let hours = body.float().ok_or("truncated save data")?;
+    if hours.is_nan() || hours < 0.0 || hours >= 24.0 {
+        return Err("invalid time of day in save data");
+    }
+    let tick = body.varint().ok_or("truncated save data")?;
+
+    let chunk_count = body.varint().ok_or("truncated save data")?;
+    if chunk_count > body.remaining() { return Err("corrupt chunk list in save data"); }
+    let kinds = blocks::all().len();
+    var edits: Map<Key, Map<int, int>> = Map::new();
+    for _ in 0..chunk_count {
+        let x = body.signed().ok_or("truncated save data")?;
+        let y = body.signed().ok_or("truncated save data")?;
+        let z = body.signed().ok_or("truncated save data")?;
+        let key = Key { x, y, z };
+        if world::origin(x, y, z) != key { return Err("unaligned chunk in save data"); }
+        if edits.contains_key(key) { return Err("duplicate chunk in save data"); }
+        let count = body.varint().ok_or("truncated save data")?;
+        if count > body.remaining() { return Err("corrupt edit list in save data"); }
+        var changes: Map<int, int> = Map::new();
+        for _ in 0..count {
+            let slot = body.varint().ok_or("truncated save data")?;
+            let kind = body.varint().ok_or("truncated save data")?;
+            if slot < 0 || slot >= world::SLOTS { return Err("invalid block index in save data"); }
+            if kind < 0 || kind >= kinds { return Err("invalid block kind in save data"); }
+            changes = changes.insert(slot, kind);
+        }
+        edits = edits.insert(key, changes);
+    }
+
+    let player_count = body.varint().ok_or("truncated save data")?;
+    if player_count > body.remaining() { return Err("corrupt player list in save data"); }
+    var players: Map<int, Point> = Map::new();
+    for _ in 0..player_count {
+        let id = body.signed().ok_or("truncated save data")?;
+        let x = body.float().ok_or("truncated save data")?;
+        let y = body.float().ok_or("truncated save data")?;
+        let z = body.float().ok_or("truncated save data")?;
+        if x.is_nan() || y.is_nan() || z.is_nan() {
+            return Err("invalid player position in save data");
+        }
+        if players.contains_key(id) { return Err("duplicate player in save data"); }
+        players = players.insert(id, Point::new(x, y, z));
+    }
+
+    var invs: Map<int, Inventory> = Map::new();
+    if version >= 2 {
+        let inventory_count = body.varint().ok_or("truncated save data")?;
+        if inventory_count > body.remaining() { return Err("corrupt inventory list in save data"); }
+        let item_count = items::all().len();
+        for _ in 0..inventory_count {
+            let id = body.signed().ok_or("truncated save data")?;
+            if invs.contains_key(id) { return Err("duplicate inventory in save data"); }
+            let slot_count = body.varint().ok_or("truncated save data")?;
+            if slot_count != inventory::SLOTS { return Err("invalid inventory size in save data"); }
+            var slots: List<Stack> = [];
+            for _ in 0..slot_count {
+                let item = body.signed().ok_or("truncated save data")?;
+                let count = body.varint().ok_or("truncated save data")?;
+                if item < items::NO_ITEM || item >= item_count {
+                    return Err("invalid item in save data");
+                }
+                if item == items::NO_ITEM {
+                    if count != 0 { return Err("invalid empty slot in save data"); }
+                } else if count <= 0 || count > inventory::STACK_MAX {
+                    return Err("invalid stack count in save data");
+                }
+                slots = slots.push(Stack::of(item, count));
+            }
+            invs = invs.insert(id, Inventory::from_slots(slots));
+        }
+    }
+    if !body.at_end() { return Err("trailing save data"); }
+
+    Ok(sim::State::from_save(Grid::restore(seed, edits), players, invs, mode, hours, tick))
+}
+
+// Write `state` to `path`, replacing an older file only after the new one is
+// completely on disk.
+pub fn write(state: sim::State, path: str) -> Result<void, str> {
+    let bytes = encode(state);
+    let temp = "{path}.tmp";
+    match fs::write_bytes(temp, bytes) {
+        Ok(_) => {},
+        Err(e) => return Err(e.message),
+    };
+    match fs::rename(temp, path) {
+        Ok(_) => Ok(void),
+        Err(e) => {
+            fs::remove_file(temp);
+            Err(e.message)
+        }
+    }
+}
+
+// The state in the save file at `path`.
+pub fn read(path: str) -> Result<sim::State, str> {
+    match fs::read_bytes(path) {
+        Ok(bytes) => decode(bytes),
+        Err(e) => Err(e.message),
+    }
+}
+
+// Remove the save file at `path`.
+pub fn delete(path: str) -> Result<void, str> {
+    match fs::remove_file(path) {
+        Ok(_) => Ok(void),
+        Err(e) => Err(e.message),
+    }
+}
+
+// Every save file in the saves directory, sorted by path.
+pub fn list() -> Result<List<str>, str> {
+    if !fs::exists(DIR) { return Ok([]); }
+    match fs::read_dir(DIR) {
+        Ok(names) => {
+            var paths: List<str> = [];
+            for name in names {
+                if name.ends_with(EXT) {
+                    let path = "{DIR}/{name}";
+                    if fs::is_file(path) { paths = paths.push(path); }
+                }
+            }
+            Ok(paths.sort())
+        }
+        Err(e) => Err(e.message),
+    }
+}
+
+// The path for a new save: the first unused `saves/world-N.sun`, making the
+// saves directory if needed.
+pub fn next_path() -> Result<str, str> {
+    match fs::create_dir_all(DIR) {
+        Ok(_) => {},
+        Err(e) => return Err(e.message),
+    };
+    var n = 1;
+    while fs::exists("{DIR}/world-{n}{EXT}") { n = n + 1; }
+    Ok("{DIR}/world-{n}{EXT}")
+}

@@ -1,0 +1,108 @@
+import blocks;
+import inventory;
+import inventory::{Inventory, Stack};
+import items;
+import recipes;
+import tool_types;
+
+test "every block is an item and the extra item IDs line up" {
+    let all = items::all();
+    let block_count = blocks::all().len();
+    assert(block_count == items::COAL);
+    assert(all.len() == items::IRON_SHOVEL + 1);
+    for kind in 0..block_count {
+        assert(all[kind].name == blocks::get(kind).name);
+        assert(all[kind].block == kind);
+        assert(all[kind].is_block());
+        assert(!all[kind].is_tool());
+    }
+    for item in block_count..items::GEAR + 1 {
+        assert(!all[item].is_block());
+        assert(!all[item].is_tool());
+        assert(all[item].block == items::NO_ITEM);
+    }
+    for item in items::WOOD_AXE..items::IRON_SHOVEL + 1 {
+        assert(!all[item].is_block());
+        assert(all[item].is_tool());
+    }
+    assert(all[items::COAL].name == "Coal");
+    assert(all[items::GEAR].name == "Gear");
+    assert(all[items::WOOD_PICKAXE].name == "Wood pickaxe");
+    assert(all[items::IRON_PICKAXE].tool == tool_types::PICKAXE);
+    assert(all[items::IRON_PICKAXE].tier == tool_types::TIER_IRON);
+}
+
+test "stacks add up, fill empty slots, and respect the stack limit" {
+    var inv = Inventory::empty();
+    inv = inv.add(items::COAL, 5).add(items::COAL, 7).add(items::GEAR, 1);
+    assert(inv.count(items::COAL) == 12);
+    assert(inv.slot(0).item == items::COAL && inv.slot(0).count == 12);
+    assert(inv.slot(1).item == items::GEAR && inv.slot(1).count == 1);
+    // More than a stack goes into a second slot.
+    inv = inv.add(items::COAL, inventory::STACK_MAX);
+    assert(inv.count(items::COAL) == 12 + inventory::STACK_MAX);
+    assert(inv.slot(0).count == inventory::STACK_MAX);
+    assert(inv.slot(2).item == items::COAL && inv.slot(2).count == 12);
+}
+
+test "removing takes only what is there" {
+    var inv = Inventory::empty().add(blocks::ROCK, 3);
+    let (none, ok) = inv.remove(blocks::ROCK, 4);
+    assert(!ok && none.count(blocks::ROCK) == 3);
+    let (one, ok1) = inv.remove(blocks::ROCK, 1);
+    assert(ok1 && one.count(blocks::ROCK) == 2);
+    let (all, ok2) = one.remove(blocks::ROCK, 2);
+    assert(ok2 && all.count(blocks::ROCK) == 0 && all.slot(0).is_empty());
+}
+
+test "moving swaps stacks or merges the same item" {
+    var inv = Inventory::empty().add(blocks::GRASS, 4).add(blocks::CLAY, 2);
+    let swapped = inv.moved(0, 1);
+    assert(swapped.slot(0).item == blocks::CLAY && swapped.slot(1).item == blocks::GRASS);
+    let empty = swapped.moved(0, 20);
+    assert(empty.slot(0).is_empty() && empty.slot(20).item == blocks::CLAY);
+    let same = Inventory::from_slots([Stack::of(blocks::GRASS, 4), Stack::of(blocks::GRASS, 2)]);
+    let merged = same.moved(1, 0);
+    assert(merged.slot(0).item == blocks::GRASS && merged.slot(0).count == 6);
+    assert(merged.slot(1).is_empty());
+    // Moving to itself or from an empty slot changes nothing.
+    assert(inv.moved(0, 0) == inv);
+    assert(inv.moved(20, 0) == inv);
+}
+
+test "creative inventory holds every item, and recipes use real items" {
+    let inv = inventory::creative();
+    for item in 1..items::all().len() {
+        assert(inv.count(item) == inventory::STACK_MAX);
+    }
+    assert(inv.count(blocks::AIR) == 0);
+    let book = recipes::all();
+    assert(book.len() >= 3);
+    var found_lamp = false;
+    for r in book {
+        assert(!r.name.is_empty() && !r.inputs.is_empty() && !r.outputs.is_empty());
+        for (item, count) in r.inputs {
+            assert(item > 0 && item < items::all().len() && count > 0);
+        }
+        for (item, count) in r.outputs {
+            assert(item > 0 && item < items::all().len() && count > 0);
+        }
+        if r.name == "Lamp" {
+            found_lamp = r.inputs.contains((blocks::WOOD, 1)) && r.inputs.contains((items::COAL, 1))
+                && r.outputs.contains((blocks::LAMP, 1));
+        }
+    }
+    assert(found_lamp);
+    // Every material tier has an axe, pickaxe and shovel recipe.
+    for tool_item in [
+        items::WOOD_AXE, items::WOOD_PICKAXE, items::WOOD_SHOVEL,
+        items::ROCK_AXE, items::ROCK_PICKAXE, items::ROCK_SHOVEL,
+        items::COPPER_AXE, items::COPPER_PICKAXE, items::COPPER_SHOVEL,
+        items::IRON_AXE, items::IRON_PICKAXE, items::IRON_SHOVEL,
+    ] {
+        let found = book.any(fn(r: recipes::Recipe) -> bool {
+            r.outputs.contains((tool_item, 1))
+        });
+        assert(found);
+    }
+}

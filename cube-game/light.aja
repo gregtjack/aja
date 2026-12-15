@@ -61,7 +61,7 @@ impl Box {
 
     // Which cells of each column hold a block, as bit y. Missing chunks
     // count as air. Each chunk is looked up once.
-    fn columns(self, around: Map<Key, List<int>>, solid: int) -> Buffer<int> {
+    fn columns(self, around: Map<Key, Array<u8>>, solid: int) -> Buffer<int> {
         let cols: Buffer<int> = Buffer::filled(0, self.w * self.d);
         let first = world::origin(self.x0, 0, self.z0);
         let last = world::origin(self.x0 + self.w - 1, 0, self.z0 + self.d - 1);
@@ -157,7 +157,7 @@ impl Box {
 // Light the chunk at `key` from glowing blocks `lamps` and the sky,
 // through the blocks of `around`: the chunk and its neighbors in every
 // layer.
-pub fn flood(key: Key, lamps: List<Glow>, around: Map<Key, List<int>>) -> Light {
+pub fn flood(key: Key, lamps: List<Glow>, around: Map<Key, Array<u8>>) -> Light {
     let b = Box::around(key);
     let cols = b.columns(around, blocks::solids());
     let cells = b.w * b.h * b.d;

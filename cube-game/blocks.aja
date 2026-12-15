@@ -5,8 +5,10 @@
 // table.
 import std::raylib::{Color, rgb};
 import std::raylib;
+import item_ids;
+import tool_types;
 
-// Block IDs, stored in four bits each (see world.aja), so at most 16 kinds.
+// Block IDs, stored as one byte per cell (see world.aja), so up to 256 kinds.
 pub const AIR: int = 0;
 pub const GRASS: int = 1;
 pub const CLAY: int = 2;
@@ -19,7 +21,13 @@ pub const LAMP: int = 8;
 pub const RUBY: int = 9;
 pub const JADE: int = 10;
 pub const AZURE: int = 11;
-pub const KINDS: int = 16;
+pub const COAL_ORE: int = 12;
+pub const COPPER_ORE: int = 13;
+pub const IRON_ORE: int = 14;
+pub const KINDS: int = 256;
+// The drop of a block that leaves nothing behind when dug. Other blocks
+// drop their own kind for now; the item table will give drops item IDs.
+pub const NO_DROP: int = -1;
 
 // How a block sounds when dug, placed or walked on (see sounds.aja).
 pub const SOFT: int = 0;
@@ -41,38 +49,69 @@ impl Rgb {
 
 // `solid` blocks stop the player, hide the faces they touch, shade corners
 // and block light. A block with any `glow` lights its surroundings and is
-// drawn lit by its own light.
-pub struct Block { pub name: str, pub color: Color, pub solid: bool, pub glow: Rgb, pub sound: int }
-
-fn block(name: str, color: Color, sound: int) -> Block {
-    Block { name, color, solid: true, glow: dark(), sound }
+// drawn lit by its own light. `drop` is what digging it gives: a block kind
+// for now, `NO_DROP` for nothing (and later an item ID). `tool` and `tier`
+// are what a player needs to dig it: HAND means bare hands or any tool.
+// `best` is the tool type the material is optimized for, and `mine` is the
+// work in ticks at bare-hand speed (less with a better or matching tool).
+pub struct Block {
+    pub name: str, pub color: Color, pub solid: bool, pub glow: Rgb, pub sound: int,
+    pub drop: int, pub tool: int, pub tier: int, pub best: int, pub mine: int,
 }
 
-fn lamp(name: str, color: Color, r: int, g: int, b: int) -> Block {
-    Block { glow: Rgb { r, g, b }, ..block(name, color, STONY) }
+fn block(kind: int, name: str, color: Color, sound: int, mine: int) -> Block {
+    Block { name, color, solid: true, glow: dark(), sound, drop: kind,
+        tool: tool_types::HAND, tier: tool_types::TIER_HAND, best: tool_types::HAND, mine }
+}
+
+fn gated(kind: int, name: str, color: Color, sound: int, tool: int, tier: int, mine: int) -> Block {
+    Block { tool, tier, best: tool, ..block(kind, name, color, sound, mine) }
+}
+
+fn preferred(kind: int, name: str, color: Color, sound: int, best: int, mine: int) -> Block {
+    Block { best, ..block(kind, name, color, sound, mine) }
+}
+
+fn ore(kind: int, name: str, color: Color, drop: int, tool: int, tier: int, mine: int) -> Block {
+    Block { drop, ..gated(kind, name, color, STONY, tool, tier, mine) }
+}
+
+fn lamp(kind: int, name: str, color: Color, r: int, g: int, b: int) -> Block {
+    Block { glow: Rgb { r, g, b }, ..block(kind, name, color, STONY, 24) }
 }
 
 // Indexed by ID.
 pub fn all() -> List<Block> {
-    [Block { name: "Air", color: raylib::BLANK, solid: false, glow: dark(), sound: SOFT },
-     block("Grass", rgb(149, 201, 93), SOFT),
-     block("Clay", rgb(202, 115, 79), SOFT),
-     block("Rock", rgb(137, 149, 173), STONY),
-     block("Sand", rgb(255, 217, 148), SOFT),
-     block("Wood", rgb(151, 89, 59), WOODY),
-     block("Pine needles", rgb(45, 163, 119), SOFT),
-     block("Gold leaves", rgb(255, 166, 53), SOFT),
-     lamp("Lamp", rgb(255, 244, 205), 15, 14, 12),
-     lamp("Ruby lamp", rgb(255, 120, 110), 15, 4, 3),
-     lamp("Jade lamp", rgb(130, 255, 160), 4, 15, 6),
-     lamp("Azure lamp", rgb(130, 175, 255), 3, 8, 15)]
+    [Block { name: "Air", color: raylib::BLANK, solid: false, glow: dark(), sound: SOFT,
+         drop: NO_DROP, tool: tool_types::HAND, tier: tool_types::TIER_HAND,
+         best: tool_types::HAND, mine: 0 },
+     gated(GRASS, "Grass", rgb(149, 201, 93), SOFT, tool_types::SHOVEL, tool_types::TIER_WOOD, 10),
+     gated(CLAY, "Clay", rgb(202, 115, 79), SOFT, tool_types::SHOVEL, tool_types::TIER_WOOD, 14),
+     gated(ROCK, "Rock", rgb(137, 149, 173), STONY, tool_types::PICKAXE, tool_types::TIER_WOOD, 30),
+     gated(SAND, "Sand", rgb(255, 217, 148), SOFT, tool_types::SHOVEL, tool_types::TIER_WOOD, 10),
+     preferred(WOOD, "Wood", rgb(151, 89, 59), WOODY, tool_types::AXE, 18),
+     gated(PINE, "Pine needles", rgb(45, 163, 119), SOFT, tool_types::AXE, tool_types::TIER_WOOD, 12),
+     gated(GOLD, "Gold leaves", rgb(255, 166, 53), SOFT, tool_types::AXE, tool_types::TIER_WOOD, 12),
+     lamp(LAMP, "Lamp", rgb(255, 244, 205), 15, 14, 12),
+     lamp(RUBY, "Ruby lamp", rgb(255, 120, 110), 15, 4, 3),
+     lamp(JADE, "Jade lamp", rgb(130, 255, 160), 4, 15, 6),
+     lamp(AZURE, "Azure lamp", rgb(130, 175, 255), 3, 8, 15),
+     ore(COAL_ORE, "Coal ore", rgb(72, 75, 84), item_ids::COAL,
+         tool_types::PICKAXE, tool_types::TIER_WOOD, 35),
+     ore(COPPER_ORE, "Copper ore", rgb(184, 112, 74), COPPER_ORE,
+         tool_types::PICKAXE, tool_types::TIER_ROCK, 45),
+     ore(IRON_ORE, "Iron ore", rgb(196, 164, 143), IRON_ORE,
+         tool_types::PICKAXE, tool_types::TIER_ROCK, 45)]
 }
 
 pub fn get(kind: int) -> Block { all()[kind] }
 
 // What the player can place, in hotbar order: keys 1 to 9 and then 0 select
 // the first ten, and the scroll wheel any.
-pub fn hotbar() -> List<int> { [GRASS, CLAY, ROCK, SAND, WOOD, PINE, GOLD, LAMP, RUBY, JADE, AZURE] }
+pub fn hotbar() -> List<int> {
+    [GRASS, CLAY, ROCK, SAND, WOOD, PINE, GOLD, LAMP, RUBY, JADE, AZURE,
+     COAL_ORE, COPPER_ORE, IRON_ORE]
+}
 
 // The solid kinds, as bit `kind` of one integer, so that hot loops can test
 // a block without looking it up: `(mask >> kind) & 1`.

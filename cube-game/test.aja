@@ -1,0 +1,14 @@
+// Runs every game test under `tests/` from the game's root:
+//
+//     aja test cube-game/test.aja
+//
+// Tests can also be filtered by name, as `aja test cube-game/test.aja light`.
+import tests::codec_test;
+import tests::frametime_test;
+import tests::frustum_test;
+import tests::inventory_test;
+import tests::light_test;
+import tests::save_test;
+import tests::sim_test;
+import tests::sky_test;
+import tests::world_test;

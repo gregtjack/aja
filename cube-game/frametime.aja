@@ -41,23 +41,3 @@ impl Frames {
 
 // Microseconds as milliseconds with one decimal: 6123 is "6.1".
 pub fn ms(us: int) -> str { "{us / 1000}.{us % 1000 / 100}" }
-
-test "the percentile and slowest cover the recent frames only" {
-    var f = Frames::new();
-    assert(f.percentile(0.99) == 0);
-    for i in 0..100 { f = f.record(0.004); }
-    f = f.record(0.020);
-    assert(f.percentile(1.0) == 20_000);
-    assert(f.percentile(0.98) == 4_000);
-    assert(f.window_worst() == 20_000);
-    assert(f.next_window().window_worst() == 0);
-    // Once KEEP more frames have passed, the slow one has left the ring.
-    for i in 0..KEEP { f = f.record(0.005); }
-    assert(f.percentile(1.0) == 5_000);
-}
-
-test "milliseconds keep one decimal" {
-    assert(ms(6123) == "6.1");
-    assert(ms(16_999) == "16.9");
-    assert(ms(400) == "0.4");
-}

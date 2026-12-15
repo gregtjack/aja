@@ -183,6 +183,10 @@ fn write_file(path: &str, text: &str, append: bool) -> io::Result<()> {
         .write_all(text.as_bytes())
 }
 
+fn write_file_bytes(path: &str, bytes: &[u8]) -> io::Result<()> {
+    fs::write(path, bytes)
+}
+
 /// The names of the entries in directory `path`, sorted, so a program
 /// sees them in the same order on every system.
 fn read_dir(path: &str) -> io::Result<Vec<String>> {
@@ -647,6 +651,12 @@ static NATIVES: &[(&str, NativeFn)] = &[
         let text = record_fs(heap.blocking(|| fs::read_to_string(path)), "read", path);
         str_value(heap, text)
     }),
+    ("std::native::read_file_bytes", |heap, args| {
+        let path = path_arg(heap, "read_file_bytes", args)?;
+        let bytes = record_fs(heap.blocking(|| fs::read(path)), "read", path);
+        let elements = Elements::from_bytes(&bytes);
+        Ok(Value::Array(heap.alloc_array(elements)))
+    }),
     ("std::native::read_file_lines", |heap, args| {
         let path = path_arg(heap, "read_file_lines", args)?;
         let text = record_fs(heap.blocking(|| fs::read_to_string(path)), "read", path);
@@ -658,6 +668,16 @@ static NATIVES: &[(&str, NativeFn)] = &[
         };
         let path = heap.str(*path);
         let written = heap.blocking(|| write_file(path, heap.str(*text), *append));
+        record_fs(written, "write to", path);
+        Ok(Value::Void)
+    }),
+    ("std::native::write_file_bytes", |heap, args| {
+        let [Value::Str(path), _] = args else {
+            return Err(bad_args("write_file_bytes", args));
+        };
+        let path = heap.str(*path);
+        let bytes = byte_array(heap, "write_file_bytes", &args[1..])?.unwrap_or_default();
+        let written = heap.blocking(|| write_file_bytes(path, &bytes));
         record_fs(written, "write to", path);
         Ok(Value::Void)
     }),

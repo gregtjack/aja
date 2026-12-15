@@ -118,6 +118,31 @@ fn main() -> Result<void, io::Error> {
 }
 
 #[test]
+fn binary_files_hold_any_bytes() {
+    let dir = TempDir::new("bytes");
+    let out = run_program(
+        dir.path(),
+        r#"
+import std::fs;
+import std::io;
+
+fn main() -> Result<void, io::Error> {
+    let out: Buffer<u8> = Buffer::new();
+    for n in 0..256 { out.push(n.wrap_to_u8()); }
+    fs::write_bytes("blob.bin", out.freeze())?;
+    let back = fs::read_bytes("blob.bin")?;
+    println(back.len(), back[0].to_int(), back[255].to_int());
+    Ok(void)
+}
+"#,
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "256 0 255\n");
+    let bytes = std::fs::read(dir.path().join("blob.bin")).unwrap();
+    assert_eq!(bytes, (0u8..=255).collect::<Vec<_>>());
+}
+
+#[test]
 fn failures_say_what_kind_they_are_and_name_the_path() {
     let dir = TempDir::new("errors");
     std::fs::create_dir_all(dir.path().join("full/inside")).unwrap();

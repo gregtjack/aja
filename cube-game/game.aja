@@ -4,44 +4,51 @@
 // fixed rate and says what changed; the scene and sounds follow from that.
 // Then `draw` renders it and runs the menus, which are drawn and clicked in
 // the same pass.
+import std::random;
 import std::raylib;
 import std::raylib::{rgb, vec3};
 import std::task::{Scope};
 import blocks;
-import blocks::{Block};
 import frustum::{Frustum};
 import hud;
 import hud::{Hotbar, Stats};
+import items;
 import menu;
-import menu::{Choice, Settings};
+import menu::{Choice, InventoryPick, MainChoice, Settings, SinglePick, WorldPick};
 import player;
 import player::{Hit, Player, Point};
+import save;
 import sky;
 import sky::{Sky, Dome};
 import sim;
-import sim::{Action, Command, Event, LOCAL};
+import sim::{Action, Command, Event, GameMode, LOCAL};
 import sounds::{Sounds};
 import stream::{Scene};
 import world;
 
 const FOVY: float = 68.0;
 
-// Play, or one of the menus over the paused game. Paused, the cursor is
-// free and the world keeps streaming, but the player neither moves nor
-// edits, and the simulation applies commands (from the menus) without
-// moving time on.
-pub enum Mode { Playing, Paused, Configuring }
+// Title and its singleplayer world list, then play or one of the menus over
+// the paused game. Paused or in the inventory, the cursor is free and the
+// world keeps streaming, but the player neither moves nor edits, and the
+// simulation applies commands (from the menus) without moving time on.
+// `Worlds` is the load screen over the pause menu.
+pub enum Mode { Title, Singleplayer, Playing, Paused, Inventory, Configuring, Worlds }
 
 // `sim` is the world's state, and `queue` the commands waiting for its
 // next tick; `clock` is the time since the last tick. `stride` is the
 // distance walked since the last footstep. `ready` is false on the first
 // frame of play, whose mouse delta can jump by half the window as the
 // cursor is captured. `hit` is the block under the crosshair, found by
-// `update`.
+// `update`. `save_path` is the file this world was loaded from or saved to,
+// so saving again overwrites it; `notice` is a message shown in menus.
+// `inv_from` is the inventory slot being dragged, or -1; `recipe_scroll` is
+// the first hand-crafting recipe shown.
 pub struct Game {
-    pub settings: Settings, scene: Scene, player: Player, hotbar: Hotbar, kinds: List<Block>,
+    pub settings: Settings, scene: Scene, player: Player, hotbar: Hotbar,
     sfx: Sounds, dome: Dome, stats: Stats, sim: sim::State, queue: List<Command>, clock: float,
-    stride: float, mode: Mode, ready: bool, hit: Option<Hit>, pub quit: bool,
+    stride: float, mode: Mode, ready: bool, hit: Option<Hit>, save_path: Option<str>,
+    notice: str, world_scroll: int, inv_from: int, recipe_scroll: int, pub quit: bool,
 }
 
 // The most ticks one frame runs. After a long stall, such as a dragged
@@ -49,22 +56,32 @@ pub struct Game {
 const CATCH_UP: int = 5;
 
 impl Game {
-    // Call after the window and audio device are open. Waits for the
-    // terrain around the spawn point.
+    // Call after the window and audio device are open. Starts on the title
+    // screen, with no world built until one is created or loaded.
     pub fn new(scope: Scope) -> Game {
         let settings = Settings::new();
         let p = Player::new();
+        raylib::EnableCursor();
         raylib::SetMasterVolume((settings.volume.to_float() / 100.0).to_f32());
         Game {
-            scene: Scene::new(scope, p.eye, settings.radius, settings.fog),
-            settings, player: p, hotbar: Hotbar::new(), kinds: blocks::all(), sfx: Sounds::new(),
+            scene: Scene::blank(scope, p.eye, settings.radius, settings.fog),
+            settings, player: p, hotbar: Hotbar::new(), sfx: Sounds::new(),
             dome: Dome::new(), stats: Stats::new(raylib::GetTime()), sim: sim::State::new(), queue: [],
             clock: 0.0, stride: 0.0,
-            mode: Mode::Playing, ready: false, hit: None, quit: false,
+            mode: Mode::Title, ready: false, hit: None, save_path: None, notice: "",
+            world_scroll: 0, inv_from: -1, recipe_scroll: 0, quit: false,
         }
     }
 
     fn playing(self) -> bool { match self.mode { Mode::Playing => true, _ => false } }
+
+    // Whether the mode draws and advances a world behind the menu.
+    fn shows_world(self) -> bool {
+        match self.mode {
+            Mode::Title | Mode::Singleplayer => false,
+            _ => true,
+        }
+    }
 
     // Seconds per frame at the Max FPS setting.
     pub fn period(self) -> float { 1.0 / self.settings.fps.to_float() }
@@ -75,12 +92,25 @@ impl Game {
         var g = self;
         if raylib::IsKeyPressed(raylib::KEY_ESCAPE) {
             g = match g.mode {
-                Mode::Configuring => Game { mode: Mode::Paused, ..g },
-                Mode::Paused => g.resume(),
+                Mode::Title => g,
+                Mode::Singleplayer => Game { mode: Mode::Title, notice: "", world_scroll: 0, ..g },
+                Mode::Configuring | Mode::Worlds => Game { mode: Mode::Paused, ..g },
+                Mode::Paused | Mode::Inventory => g.resume(),
                 Mode::Playing => {
                     raylib::EnableCursor();
-                    Game { mode: Mode::Paused, ..g }
+                    Game { mode: Mode::Paused, notice: "", ..g }
                 }
+            };
+        }
+        if raylib::IsKeyPressed(raylib::KEY_E) {
+            g = match g.mode {
+                Mode::Playing => {
+                    raylib::EnableCursor();
+                    Game { mode: Mode::Inventory, notice: "", inv_from: -1,
+                        recipe_scroll: 0, ..g }
+                }
+                Mode::Inventory => g.resume(),
+                _ => g,
             };
         }
         if raylib::IsKeyPressed(raylib::KEY_G) {
@@ -91,7 +121,7 @@ impl Game {
 
     fn resume(self) -> Game {
         raylib::DisableCursor();
-        Game { mode: Mode::Playing, ready: false, ..self }
+        Game { mode: Mode::Playing, ready: false, notice: "", inv_from: -1, ..self }
     }
 
     // Input, movement, streaming, and the simulation's ticks for one frame.
@@ -106,11 +136,14 @@ impl Game {
             if g.ready { g = g.walk(dt); }
             g = Game { hotbar: g.hotbar.update(), ..g };
         }
-        g = Game { ready: true, scene: g.scene.advance(g.player.eye), ..g };
-        let hit = player::pick(g.scene.grid, g.player.eye, g.player.direction());
-        g = Game { hit, ..g };
-        if g.playing() { g = g.interact(); }
-        g.tick(frame)
+        if g.shows_world() {
+            g = Game { ready: true, scene: g.scene.advance(g.player.eye), ..g };
+            let hit = player::pick(g.scene.grid, g.player.eye, g.player.direction());
+            g = Game { hit, ..g };
+            if g.playing() { g = g.interact(); }
+            g = g.tick(frame);
+        }
+        g
     }
 
     fn send(self, action: Action) -> Game {
@@ -124,7 +157,17 @@ impl Game {
         var g = Game { clock: self.clock + frame, ..self };
         var ran = 0;
         while g.clock >= sim::TICK && ran < CATCH_UP {
-            let commands = [sim::command(LOCAL, Action::Move(g.player.eye))].concat(g.queue);
+            var commands = [sim::command(LOCAL, Action::Move(g.player.eye))];
+            if g.playing() && raylib::IsMouseButtonDown(raylib::MOUSE_BUTTON_LEFT) {
+                match g.hit {
+                    Some(h) => {
+                        commands = commands.push(sim::command(LOCAL,
+                            Action::Dig(h.target, g.hotbar.selected())));
+                    }
+                    None => {},
+                };
+            }
+            let commands = commands.concat(g.queue);
             let (state, events) = sim::step(g.sim, commands, g.playing());
             g = Game { sim: state, queue: [], clock: g.clock - sim::TICK, ..g }.react(events);
             ran = ran + 1;
@@ -167,14 +210,19 @@ impl Game {
         Game { player: p, stride, ..self }
     }
 
-    // Ask to dig with the left button and to place the block in hand with
-    // the right. The simulation decides whether it happens.
+    // Ask to place the block in hand with the right button. Holding the left
+    // button to mine is sent for each simulation tick from `tick`, so a dig
+    // keeps its progress even across frames with several ticks.
     fn interact(self) -> Game {
         let h = match self.hit { Some(h) => h, None => { return self; } };
-        if raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_LEFT) {
-            self.send(Action::Dig(h.target))
-        } else if raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_RIGHT) {
-            self.send(Action::Place(h.adjacent, self.hotbar.selected()))
+        if raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_RIGHT) {
+            let stack = self.sim.inventory(LOCAL).slot(self.hotbar.selected());
+            if stack.is_empty() { self }
+            else {
+                let item = items::get(stack.item);
+                if item.block == items::NO_ITEM { self }
+                else { self.send(Action::Place(h.adjacent, item.block)) }
+            }
         } else {
             self
         }
@@ -183,6 +231,10 @@ impl Game {
     // Render the frame, between BeginDrawing and EndDrawing, then run any
     // menu: menus act on clicks as they draw.
     pub fn draw(self) -> Game {
+        if !self.shows_world() {
+            raylib::ClearBackground(rgb(55, 79, 108));
+            return self.menus();
+        }
         let lit = Sky::at(self.sim.hours);
         self.scene.lighting(lit, raylib::GetTime());
         let eye = self.player.eye;
@@ -207,20 +259,144 @@ impl Game {
             None => {},
         };
         raylib::EndMode3D();
+        if self.sim.mode() == GameMode::Creative {
+            raylib::DrawText("Creative", 17, 17, 20, rgb(16, 22, 38));
+            raylib::DrawText("Creative", 16, 16, 20, rgb(255, 228, 157));
+        }
         hud::crosshair();
-        self.hotbar.draw(self.kinds);
+        match self.sim.digging(LOCAL) {
+            Some(m) => hud::mining_bar(m.progress, m.total),
+            None => {},
+        };
+        self.hotbar.draw(self.sim.inventory(LOCAL));
         // hud::controls(self.player.flying);
         self.stats.draw(self.settings.counter, "{drawn} / {self.scene.count()}", self.settings.fps);
         self.menus()
     }
 
+    // Save the current world to its file, or to a new file the first time.
+    // Applying the player's latest position first makes the save match where
+    // they are on screen. The game on failure is the state with the move
+    // applied, so the caller can show the error without losing it.
+    fn persist(self) -> Result<(Game, str), (Game, str)> {
+        let (state, _) = sim::step(self.sim,
+            [sim::command(LOCAL, Action::Move(self.player.eye))], false);
+        let path = match self.save_path {
+            Some(path) => path,
+            None => match save::next_path() {
+                Ok(path) => path,
+                Err(e) => return Err((Game { sim: state, ..self }, e)),
+            },
+        };
+        match save::write(state, path) {
+            Ok(_) => Ok((Game { sim: state, save_path: Some(path), ..self }, path)),
+            Err(e) => Err((Game { sim: state, ..self }, e)),
+        }
+    }
+
+    fn save_world(self) -> Game {
+        match self.persist() {
+            Ok((g, path)) => Game { notice: "Saved {path}", ..g },
+            Err((g, e)) => Game { notice: "Save failed: {e}", ..g },
+        }
+    }
+
+    // Save and return to the title screen. A failed save stays paused and
+    // says why, so the world isn't lost on the way out.
+    fn save_and_quit(self) -> Game {
+        match self.persist() {
+            Ok((g, _)) => {
+                raylib::EnableCursor();
+                Game { mode: Mode::Title, notice: "", save_path: None, world_scroll: 0,
+                    inv_from: -1, recipe_scroll: 0, queue: [], ..g }
+            }
+            Err((g, e)) => Game { notice: "Save failed: {e}", ..g },
+        }
+    }
+
+    // Start a fresh world with a new seed and enter play. Creative worlds
+    // start with every item and with flight on.
+    fn new_world(self, creative: bool) -> Game {
+        random::seed(clock());
+        let seed = random::int(1, 2147483647);
+        let base = Player::new();
+        let p = if creative { Player { flying: true, ..base } } else { base };
+        let scene = self.scene.load(world::Grid::with_seed(seed), p.eye);
+        let mode = if creative { GameMode::Creative } else { GameMode::Normal };
+        Game { sim: sim::State::with_mode(seed, mode), scene, player: p, queue: [],
+            clock: 0.0, stride: 0.0, ready: false, hit: None, save_path: None, notice: "",
+            world_scroll: 0, inv_from: -1, recipe_scroll: 0, ..self }.resume()
+    }
+
+    // Load the world at `path` and stand where its local player was. On a
+    // bad file the load screen stays open and says why.
+    fn load_world(self, path: str) -> Game {
+        match save::read(path) {
+            Ok(state) => {
+                let eye = state.eye(LOCAL).unwrap_or(self.player.eye);
+                let p = Player { eye, velocity: 0.0, grounded: true,
+                    flying: state.mode() == GameMode::Creative, ..self.player };
+                let scene = self.scene.load(state.world(), eye);
+                Game { sim: state, scene, player: p, queue: [], clock: 0.0, stride: 0.0,
+                    ready: false, hit: None, save_path: Some(path), notice: "", inv_from: -1,
+                    recipe_scroll: 0, ..self }.resume()
+            }
+            Err(e) => Game { notice: "Load failed: {e}", ..self },
+        }
+    }
+
     fn menus(self) -> Game {
         match self.mode {
+            Mode::Title => match menu::title_menu() {
+                MainChoice::Singleplayer => Game { mode: Mode::Singleplayer, notice: "",
+                    world_scroll: 0, ..self },
+                MainChoice::QuitGame => Game { quit: true, ..self },
+                MainChoice::Stay => self,
+            },
+            Mode::Singleplayer => {
+                var paths: List<str> = [];
+                var notice = self.notice;
+                match save::list() {
+                    Ok(found) => { paths = found; }
+                    Err(e) => { notice = "Could not list saves: {e}"; }
+                };
+                let (pick, scroll) = menu::singleplayer_menu(paths, self.world_scroll, notice);
+                match pick {
+                    SinglePick::Back => Game { mode: Mode::Title, notice: "", world_scroll: 0, ..self },
+                    SinglePick::CreateNew(creative) => self.new_world(creative),
+                    SinglePick::Load(path) => self.load_world(path),
+                    SinglePick::Delete(path) => match save::delete(path) {
+                        Ok(_) => Game { notice: "Deleted {path}", world_scroll: scroll, ..self },
+                        Err(e) => Game { notice: "Delete failed: {e}", world_scroll: scroll, ..self },
+                    },
+                    SinglePick::Stay => Game { world_scroll: scroll, notice, ..self },
+                }
+            }
             Mode::Playing => self,
-            Mode::Paused => match menu::pause_menu() {
+            Mode::Inventory => {
+                let (pick, scroll) = menu::inventory_screen(self.sim.inventory(LOCAL),
+                    self.inv_from, self.recipe_scroll, self.notice);
+                let g = Game { recipe_scroll: scroll, ..self };
+                match pick {
+                    InventoryPick::Close => g.resume(),
+                    InventoryPick::Grab(i) => Game { inv_from: i, ..g },
+                    InventoryPick::Release(to) => {
+                        if g.inv_from >= 0 && to >= 0 && to != g.inv_from {
+                            Game { inv_from: -1, ..g }.send(Action::MoveItem(g.inv_from, to))
+                        } else {
+                            Game { inv_from: -1, ..g }
+                        }
+                    }
+                    InventoryPick::Craft(i) => g.send(Action::Craft(i)),
+                    InventoryPick::Stay => g,
+                }
+            }
+            Mode::Paused => match menu::pause_menu(self.notice) {
                 Choice::Resume => self.resume(),
+                Choice::Save => self.save_world(),
+                Choice::Load => Game { mode: Mode::Worlds, notice: "", world_scroll: 0, ..self },
                 Choice::Configure => Game { mode: Mode::Configuring, ..self },
-                Choice::Quit => Game { quit: true, ..self },
+                Choice::SaveQuit => self.save_and_quit(),
                 Choice::Stay => self,
             },
             Mode::Configuring => {
@@ -233,6 +409,20 @@ impl Game {
                 let g = if page.hours != self.sim.hours { self.send(Action::SetTime(page.hours)) } else { self };
                 Game { settings: s, scene: g.scene.configure(g.player.eye, s.radius, s.fog),
                     mode: if page.back { Mode::Paused } else { Mode::Configuring }, ..g }
+            }
+            Mode::Worlds => {
+                var paths: List<str> = [];
+                var notice = self.notice;
+                match save::list() {
+                    Ok(found) => { paths = found; }
+                    Err(e) => { notice = "Could not list saves: {e}"; }
+                };
+                let (pick, scroll) = menu::world_list(paths, self.world_scroll, notice);
+                match pick {
+                    WorldPick::Back => Game { mode: Mode::Paused, ..self },
+                    WorldPick::Load(path) => self.load_world(path),
+                    WorldPick::Stay => Game { world_scroll: scroll, notice, ..self },
+                }
             }
         }
     }

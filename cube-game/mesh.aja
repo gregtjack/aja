@@ -6,7 +6,7 @@ import world::{Cell, cell, sample, SIDE, HEIGHT};
 import light;
 
 // A chunk's blocks, with the solid kinds from `blocks::solids`.
-struct View { grid: List<int>, solids: int }
+struct View { grid: Array<u8>, solids: int }
 
 impl View {
     fn solid(self, p: Cell) -> bool { blocks::solid(self.solids, sample(self.grid, p)) }
@@ -133,7 +133,7 @@ impl Geometry {
     // That is exact, not an approximation, so faces still match a lamplit
     // neighbor's along the seam: any light the neighbor has in the shared
     // apron would have come from a lamp in this chunk's reach too.
-    pub fn triangles(grid: List<int>, kinds: List<Block>, levels: light::Light) -> Geometry {
+    pub fn triangles(grid: Array<u8>, kinds: List<Block>, levels: light::Light) -> Geometry {
         let v = View { grid, solids: blocks::solids() };
         let lamplit = !levels.red.is_empty() || !levels.green.is_empty() || !levels.blue.is_empty();
         let unlit = vec3(0.0, 0.0, 0.0);

@@ -10,8 +10,13 @@
 // fail changes nothing anywhere.
 import std::collections::{Map};
 import blocks;
+import inventory;
+import inventory::{Inventory};
+import items;
 import player::{Point};
+import recipes;
 import sky;
+import tool_types;
 import world;
 import world::{Cell, Grid};
 
@@ -22,14 +27,20 @@ pub const REACH: float = 8.0;
 // The player at this computer. Players elsewhere will have their own ids.
 pub const LOCAL: int = 0;
 
+// Normal worlds gather resources and place from inventory; creative worlds
+// fly and place any block without using it up.
+pub enum GameMode { Normal, Creative }
+
 // What a player asks for. Moving is the player's own business, so `Move`
 // only tells the world where they are, for rules such as not placing a
 // block inside anyone.
 pub enum Action {
     Move(Point),
     Place(Cell, int),
-    Dig(Cell),
+    Dig(Cell, int),
     SetTime(float),
+    MoveItem(int, int),
+    Craft(int),
 }
 
 pub struct Command { pub by: int, pub action: Action }
@@ -44,15 +55,56 @@ pub enum Event {
 
 pub struct Change { pub at: Cell, pub kind: int, pub was: int, pub by: int }
 
+// A block being mined: where, with which inventory slot (the selected
+// hotbar slot), and how many ticks of work are done out of the total.
+pub struct Mining { pub at: Cell, pub progress: int, pub total: int, slot: int }
+
+// One tick's dig request from a player.
+struct Request { at: Cell, slot: int }
+
 // `grid` is the world as the rules see it: every edit, and the chunks the
-// rules have needed to look at. `players` maps each player to their eye.
+// rules have needed to look at. `players` maps each player to their eye,
+// `invs` each player's inventory, `mining` each player's current dig, and
+// `game_mode` says whether resources are gathered or freely available.
 // `hours` is the time of day; `tick` counts ticks since the world began.
-pub struct State { grid: Grid, players: Map<int, Point>, pub hours: float, pub tick: int }
+pub struct State {
+    grid: Grid, players: Map<int, Point>, invs: Map<int, Inventory>,
+    mining: Map<int, Mining>, game_mode: GameMode, pub hours: float, pub tick: int,
+}
 
 impl State {
-    pub fn new() -> State {
-        State { grid: Grid::new(), players: Map::new(), hours: sky::START, tick: 0 }
+    pub fn new() -> State { State::with_seed(0) }
+
+    pub fn with_seed(seed: int) -> State { State::with_mode(seed, GameMode::Normal) }
+
+    pub fn with_mode(seed: int, mode: GameMode) -> State {
+        var invs: Map<int, Inventory> = Map::new();
+        if mode == GameMode::Creative { invs = invs.insert(LOCAL, inventory::creative()); }
+        State { grid: Grid::with_seed(seed), players: Map::new(), invs, mining: Map::new(),
+            game_mode: mode, hours: sky::START, tick: 0 }
     }
+
+    // A state loaded from a save: the grid's edits and seed, everyone's
+    // positions and inventories, the mode, the clock and the tick count.
+    pub fn from_save(grid: Grid, players: Map<int, Point>, invs: Map<int, Inventory>,
+        mode: GameMode, hours: float, tick: int) -> State {
+        State { grid, players, invs, mining: Map::new(), game_mode: mode, hours, tick }
+    }
+
+    pub fn world(self) -> Grid { self.grid }
+
+    pub fn positions(self) -> Map<int, Point> { self.players }
+
+    pub fn inventories(self) -> Map<int, Inventory> { self.invs }
+
+    pub fn mode(self) -> GameMode { self.game_mode }
+
+    pub fn inventory(self, by: int) -> Inventory {
+        self.invs.get(by).unwrap_or(Inventory::empty())
+    }
+
+    // The block this player is currently mining, if any.
+    pub fn digging(self, by: int) -> Option<Mining> { self.mining.get(by) }
 
     // The block at `p`, generating its chunk if the rules haven't needed it
     // before.
@@ -71,15 +123,68 @@ impl State {
 pub fn step(state: State, commands: List<Command>, running: bool) -> (State, List<Event>) {
     var s = state;
     var events: List<Event> = [];
+    // Normal digs take time, so collect this tick's targets and advance them
+    // after the commands apply. Creative digs break in `apply` immediately.
+    var dig: Map<int, Request> = Map::new();
     for c in commands {
+        if s.game_mode == GameMode::Normal {
+            match c.action {
+                Action::Dig(at, slot) => { dig = dig.insert(c.by, Request { at, slot }); }
+                _ => {},
+            }
+        }
         let (next, happened) = apply(s, c);
         s = next;
         events = events.concat(happened);
+    }
+    if s.game_mode == GameMode::Normal {
+        if running {
+            let (mined, happened) = advance_mining(s, dig);
+            s = mined;
+            events = events.concat(happened);
+        } else {
+            s = State { mining: Map::new(), ..s };
+        }
     }
     if running {
         s = State { hours: sky::advance(s.hours, TICK), tick: s.tick + 1, ..s };
     }
     (s, events)
+}
+
+// Advance each requested normal-mode dig by one tick, keeping the progress
+// of the same target and starting fresh on a new target. A player who did
+// not ask to dig this tick has their mining cancelled.
+fn advance_mining(state: State, requested: Map<int, Request>) -> (State, List<Event>) {
+    var s = state;
+    var events: List<Event> = [];
+    var next: Map<int, Mining> = Map::new();
+    for (by, req) in requested {
+        let at = req.at;
+        let slot = req.slot;
+        let eye = match s.eye(by) { Some(e) => e, None => { continue; } };
+        if at.y <= world::BOTTOM || at.y >= world::TOP || !reaches(eye, at) { continue; }
+        let (loaded, was) = s.block(at);
+        s = loaded;
+        if was == blocks::AIR { continue; }
+        let inv = s.inventory(by);
+        let total = mining_ticks(inv, was, slot);
+        var progress = 1;
+        match s.mining.get(by) {
+            Some(m) => {
+                if m.at == at && m.slot == slot { progress = m.progress + 1; }
+            }
+            None => {},
+        }
+        if progress >= total {
+            let (changed, happened) = change(s, by, at, blocks::AIR, slot);
+            s = changed;
+            events = events.concat(happened);
+        } else {
+            next = next.insert(by, Mining { at, progress, total, slot });
+        }
+    }
+    (State { mining: next, ..s }, events)
 }
 
 fn apply(s: State, c: Command) -> (State, List<Event>) {
@@ -89,16 +194,123 @@ fn apply(s: State, c: Command) -> (State, List<Event>) {
             let h = hours - (hours / 24.0).floor() * 24.0;
             (State { hours: h, ..s }, [])
         }
-        Action::Dig(at) => change(s, c.by, at, blocks::AIR),
-        Action::Place(at, kind) => change(s, c.by, at, kind),
+        Action::Dig(at, slot) => {
+            if s.game_mode == GameMode::Creative {
+                change(s, c.by, at, blocks::AIR, slot)
+            } else { (s, []) }
+        }
+        Action::Place(at, kind) => change(s, c.by, at, kind, -1),
+        Action::MoveItem(from, to) => {
+            let inv = s.inventory(c.by).moved(from, to);
+            (State { invs: s.invs.insert(c.by, inv), ..s }, [])
+        }
+        Action::Craft(index) => craft(s, c.by, index),
     }
+}
+
+// Craft recipe `index` for player `by` if they have every input; consumes
+// the inputs and adds the outputs to their inventory.
+fn craft(s: State, by: int, index: int) -> (State, List<Event>) {
+    let book = recipes::all();
+    if index < 0 || index >= book.len() { return (s, []); }
+    let recipe = book[index];
+    let inv = s.inventory(by);
+    for (item, count) in recipe.inputs {
+        if !inv.has(item, count) { return (s, []); }
+    }
+    var next = inv;
+    for (item, count) in recipe.inputs {
+        let (after, ok) = next.remove(item, count);
+        if !ok { return (s, []); }
+        next = after;
+    }
+    for (item, count) in recipe.outputs {
+        next = next.add(item, count);
+    }
+    (State { invs: s.invs.insert(by, next), ..s }, [])
+}
+
+// Whether a tool of `tool`/`tier` is effective on block `b`: it can dig it
+// quickly and gets its drop. A tool type mismatch or too low a tier still
+// lets a block be broken, but very slowly and with no drop.
+fn is_effective(b: blocks::Block, tool: int, tier: int) -> bool {
+    if b.tool == tool_types::HAND {
+        if tool == tool_types::HAND { return tier >= b.tier; }
+        if b.best == tool_types::HAND { return tier >= b.tier; }
+        return tool == b.best && tier >= b.tier;
+    }
+    tool == b.tool && tier >= b.tier
+}
+
+// The item in inventory slot `slot`, or NO_ITEM if the slot is empty or out
+// of range. The selected hotbar slot decides which tool is held.
+fn slot_item(inv: Inventory, slot: int) -> int {
+    if slot < 0 || slot >= inv.slots.len() { return items::NO_ITEM; }
+    let stack = inv.slots[slot];
+    if stack.is_empty() { items::NO_ITEM } else { stack.item }
+}
+
+// Whether the held tool or bare hand is effective on block `b`: that is what
+// decides whether a broken block gives its drop. Only the selected slot is
+// considered, so holding an axe on rock doesn't secretly use a pickaxe in
+// another slot.
+fn has_effective(inv: Inventory, b: blocks::Block, slot: int) -> bool {
+    let item = items::get(slot_item(inv, slot));
+    if item.is_tool() { return is_effective(b, item.tool, item.tier); }
+    is_effective(b, tool_types::HAND, tool_types::TIER_HAND)
+}
+
+// Speed units for a tool tier: bare hands 10, wood 20, rock 30, copper 40,
+// iron 50.
+fn tier_speed(tier: int) -> int {
+    10 + tier * 10
+}
+
+// Speed when a tool or hand is effective: higher tiers are faster, and the
+// material's optimal tool type gets a 3/2 bonus.
+fn effective_speed(b: blocks::Block, tool: int, tier: int) -> int {
+    let base = tier_speed(tier);
+    if b.best != tool_types::HAND && tool == b.best { base * 3 / 2 } else { base }
+}
+
+// Speed when the held tool is ineffective: several times slower, and a high
+// tier doesn't speed up the wrong tool.
+fn ineffective_speed(tier: int) -> int {
+    (tier_speed(tier) / 4).max(1).min(4)
+}
+
+// The speed of the tool or bare hand in the selected slot on block `b`.
+fn mining_speed(inv: Inventory, b: blocks::Block, slot: int) -> int {
+    let item = items::get(slot_item(inv, slot));
+    if item.is_tool() {
+        if is_effective(b, item.tool, item.tier) {
+            effective_speed(b, item.tool, item.tier)
+        } else {
+            ineffective_speed(item.tier)
+        }
+    } else if is_effective(b, tool_types::HAND, tool_types::TIER_HAND) {
+        effective_speed(b, tool_types::HAND, tool_types::TIER_HAND)
+    } else {
+        ineffective_speed(tool_types::TIER_HAND)
+    }
+}
+
+// Ticks needed to break `block_kind` with the tool in `slot`: each block's
+// `mine` is its work at bare-hand speed, and an effective tool speeds it up;
+// without one it is very slow (and `change` gives no drop).
+fn mining_ticks(inv: Inventory, block_kind: int, slot: int) -> int {
+    let b = blocks::get(block_kind);
+    let speed = mining_speed(inv, b, slot);
+    let work = b.mine * 10;
+    (work + speed - 1) / speed
 }
 
 // Set the block at `at` to `kind` for player `by`, if the rules allow it:
 // within the world's height and the player's reach; digging only what is
-// there; placing only a real block, only into a cell no solid block fills,
-// and never inside a player.
-fn change(state: State, by: int, at: Cell, kind: int) -> (State, List<Event>) {
+// there with a good enough tool (and giving its drop to the inventory);
+// placing only a real block, only into a cell no solid block fills, never
+// inside a player, and in normal worlds only from the inventory.
+fn change(state: State, by: int, at: Cell, kind: int, slot: int) -> (State, List<Event>) {
     let eye = match state.eye(by) { Some(e) => e, None => { return (state, []); } };
     if at.y <= world::BOTTOM || at.y >= world::TOP || !reaches(eye, at) { return (state, []); }
     if kind < 0 || kind >= blocks::all().len() { return (state, []); }
@@ -110,7 +322,26 @@ fn change(state: State, by: int, at: Cell, kind: int) -> (State, List<Event>) {
         !blocks::solid(solids, was) && !s.occupied(at)
     };
     if !allowed { return (s, []); }
-    (State { grid: s.grid.edit(at, kind), ..s }, [Event::Changed(Change { at, kind, was, by })])
+
+    var invs = s.invs;
+    if kind == blocks::AIR {
+        let inv = s.inventory(by);
+        let b = blocks::get(was);
+        // An effective tool gets the drop; a bare hand or wrong tool breaks
+        // the block slowly and gets nothing.
+        let effective = s.game_mode == GameMode::Creative
+            || has_effective(inv, b, slot);
+        let drop = b.drop;
+        if effective && drop >= 0 {
+            invs = invs.insert(by, inv.add(drop, 1));
+        }
+    } else if s.game_mode == GameMode::Normal {
+        let (after, ok) = s.inventory(by).remove(kind, 1);
+        if !ok { return (s, []); }
+        invs = invs.insert(by, after);
+    }
+    (State { grid: s.grid.edit(at, kind), invs, ..s },
+        [Event::Changed(Change { at, kind, was, by })])
 }
 
 fn reaches(eye: Point, at: Cell) -> bool {

@@ -1,7 +1,8 @@
 import std::math;
 import std::collections::{Map};
 import blocks;
-import blocks::{AIR, GRASS, CLAY, ROCK, SAND, WOOD, PINE, GOLD};
+import blocks::{AIR, GRASS, CLAY, ROCK, SAND, WOOD, PINE, GOLD,
+    COAL_ORE, COPPER_ORE, IRON_ORE};
 
 pub const SIDE: int = 16;
 pub const HEIGHT: int = 16;
@@ -53,50 +54,40 @@ fn padded(p: Cell) -> bool {
     p.x >= -1 && p.x <= SIDE && p.z >= -1 && p.z <= SIDE && p.y >= -1 && p.y <= HEIGHT
 }
 
-// Sixteen block types fit in four bits. A column, including its vertical
-// apron, packs its 18 blocks into two integers of nine blocks each instead
-// of eighteen separately traced entries.
-const BITS: int = 4;
-const MASK: int = 15;
+// One byte per cell, including the one-block apron on every side: a padded
+// chunk is 18³ = 5,832 bytes, and a block kind is its byte value (up to 256
+// kinds).
 const PACKED: int = HEIGHT + 2;
-const HALF: int = 9;
 fn column(p: Cell) -> int { (p.z + 1) * (SIDE + 2) + p.x + 1 }
 fn slot(p: Cell) -> int { column(p) * PACKED + p.y + 1 }
-// The integer holding slot `i`, and the bit where its block starts.
-fn word(i: int) -> int { i / PACKED * 2 + i % PACKED / HALF }
-fn shift(i: int) -> int { i % PACKED % HALF * BITS }
 // The cell of slot `i`, relative to its chunk's origin.
 fn unslot(i: int) -> Cell {
     let col = i / PACKED;
     cell(col % (SIDE + 2) - 1, i % PACKED - 1, col / (SIDE + 2) - 1)
 }
 
-fn replace(data: List<int>, i: int, kind: int) -> List<int> {
-    let w = word(i);
-    let previous = (data[w] >> shift(i)) & MASK;
-    data.set(w, data[w] ^ ((previous ^ kind) << shift(i)))
+fn replace(data: Array<u8>, i: int, kind: int) -> Array<u8> {
+    let buf: Buffer<u8> = data.to_buffer();
+    buf.set(i, kind.to_u8());
+    buf.freeze()
 }
 
-pub fn sample(data: List<int>, p: Cell) -> int {
+pub fn sample(data: Array<u8>, p: Cell) -> int {
     if padded(p) {
-        let i = slot(p);
-        (data[word(i)] >> shift(i)) & MASK
+        data[slot(p)].to_int()
     } else { AIR }
 }
 
 // Which cells of the column at (x, z), relative to the chunk's origin, hold
 // one of `kinds` (bit `kind` set for each, as `blocks::solids` gives), as
-// bit y for y from 0 to HEIGHT - 1: one read of each packed integer instead
-// of one lookup a cell.
-pub fn mask(data: List<int>, x: int, z: int, kinds: int) -> int {
-    let col = column(cell(x, 0, z));
+// bit y for y from 0 to HEIGHT - 1. The column's blocks are consecutive
+// bytes in the chunk.
+pub fn mask(data: Array<u8>, x: int, z: int, kinds: int) -> int {
+    let start = column(cell(x, 0, z)) * PACKED + 1;
     var bits = 0;
-    // The first integer starts with the apron cell below y 0.
-    var packed = data[col * 2] >> BITS;
     for y in 0..HEIGHT {
-        if y == HALF - 1 { packed = data[col * 2 + 1]; }
-        if ((kinds >> (packed & MASK)) & 1) == 1 { bits = bits | (1 << y); }
-        packed = packed >> BITS;
+        let kind = data[start + y].to_int();
+        if ((kinds >> kind) & 1) == 1 { bits = bits | (1 << y); }
     }
     bits
 }
@@ -104,38 +95,82 @@ pub fn mask(data: List<int>, x: int, z: int, kinds: int) -> int {
 // A block that gives off light, and its color.
 pub struct Glow { pub at: Cell, pub light: blocks::Rgb }
 
-fn put(data: List<int>, p: Cell, kind: int) -> List<int> {
-    if padded(p) { replace(data, slot(p), kind) } else { data }
+fn put(data: Buffer<u8>, p: Cell, kind: int) {
+    if padded(p) { data.set(slot(p), kind.to_u8()); }
+}
+
+fn peek(data: Buffer<u8>, p: Cell) -> int {
+    if padded(p) { data[slot(p)].to_int() } else { AIR }
 }
 
 // Coordinate hash. No shared random stream: revisiting a chunk, or loading
-// its neighbor first, must produce exactly the same terrain and trees.
-fn hash(x: int, z: int, salt: int) -> int {
+// its neighbor first, must produce exactly the same terrain and trees. The
+// world seed shifts every hash, so a seed of 0 keeps the original terrain.
+fn hash(x: int, z: int, salt: int, seed: int) -> int {
     var n = ((x % 2147483647) * 374761393 + (z % 2147483647) * 668265263 + salt + 483) & 2147483647;
+    let shift = ((seed % 2147483647) + 2147483647) % 2147483647;
+    n = (n + shift) & 2147483647;
     n = ((n ^ (n >> 13)) * 1274126177) & 2147483647;
     n ^ (n >> 16)
 }
 
+// Three-dimensional hash for ore pockets, which vary by depth as well as by
+// column.
+fn hash3(x: int, y: int, z: int, salt: int, seed: int) -> int {
+    var n = ((x % 2147483647) * 374761393 + (y % 2147483647) * 668265263
+        + (z % 2147483647) * 1274126177 + salt + 483) & 2147483647;
+    let shift = ((seed % 2147483647) + 2147483647) % 2147483647;
+    n = (n + shift) & 2147483647;
+    n = ((n ^ (n >> 13)) * 1274126177) & 2147483647;
+    n ^ (n >> 16)
+}
+
+// Whether a small cross-shaped ore pocket, centered in a 5 × 5 × 5 cell of
+// the world, covers this cell. Deterministic in world coordinates, so
+// neighboring chunks and their aprons agree.
+fn vein(x: int, y: int, z: int, salt: int, seed: int) -> bool {
+    const SIZE: int = 5;
+    let cx = align(x, SIZE) / SIZE;
+    let cy = align(y, SIZE) / SIZE;
+    let cz = align(z, SIZE) / SIZE;
+    if hash3(cx, cy, cz, salt, seed) % 3 != 0 { return false; }
+    let dx = x - (cx * SIZE + 2);
+    let dy = y - (cy * SIZE + 2);
+    let dz = z - (cz * SIZE + 2);
+    dx * dx + dy * dy + dz * dz <= 2
+}
+
+// Replace rock at this depth with an ore kind, or leave it rock. Coal forms
+// nearest the surface, copper below it, and iron deeper down.
+fn ore_at(x: int, wy: int, z: int, depth: int, seed: int) -> int {
+    if depth >= 14 && vein(x, wy, z, 211, seed) { return IRON_ORE; }
+    if depth >= 8 && depth < 15 && vein(x, wy, z, 157, seed) { return COPPER_ORE; }
+    if depth >= 3 && depth < 9 && vein(x, wy, z, 103, seed) { return COAL_ORE; }
+    ROCK
+}
+
 fn smooth(t: float) -> float { t * t * (3.0 - 2.0 * t) }
 
-fn noise(x: int, z: int, size: int) -> float {
+fn noise(x: int, z: int, size: int, seed: int) -> float {
     let a = align(x, size);
     let b = align(z, size);
     let u = smooth((x - a).to_float() / size.to_float());
     let v = smooth((z - b).to_float() / size.to_float());
-    let top = math::lerp(hash(a, b, size).to_float(), hash(a + size, b, size).to_float(), u);
-    let bottom = math::lerp(hash(a, b + size, size).to_float(), hash(a + size, b + size, size).to_float(), u);
+    let top = math::lerp(hash(a, b, size, seed).to_float(), hash(a + size, b, size, seed).to_float(), u);
+    let bottom = math::lerp(hash(a, b + size, size, seed).to_float(),
+        hash(a + size, b + size, size, seed).to_float(), u);
     math::lerp(top, bottom, v) / 2147483648.0
 }
 
-fn bank(x: int, z: int) -> float {
-    let path = 16.0 + 3.8 * math::sin(z.to_float() * 0.25) + 14.0 * (noise(0, z, 44) - noise(0, 28, 44));
+fn bank(x: int, z: int, seed: int) -> float {
+    let path = 16.0 + 3.8 * math::sin(z.to_float() * 0.25)
+        + 14.0 * (noise(0, z, 44, seed) - noise(0, 28, 44, seed));
     let delta = x.to_float() - path;
     (delta - (delta / 64.0).round() * 64.0).abs()
 }
 
-fn surface(x: int, z: int, distance: float) -> int {
-    let hills = 5.4 * noise(x, z, 17) + 2.6 * noise(x, z, 7);
+fn surface(x: int, z: int, distance: float, seed: int) -> int {
+    let hills = 5.4 * noise(x, z, 17, seed) + 2.6 * noise(x, z, 7, seed);
     3 + (hills * ((distance - 2.0) / 10.0).max(0.0).min(1.0)).to_int().min(6)
 }
 
@@ -148,12 +183,11 @@ fn kind_at(wy: int, h: int, trail: bool) -> int {
     } else { AIR }
 }
 
-fn tree(grid: List<int>, key: Key, x: int, z: int, ground: int, seed: int) -> List<int> {
-    var result = grid;
+fn tree(grid: Buffer<u8>, key: Key, x: int, z: int, ground: int, seed: int) {
     let leaves = if seed % 3 == 0 { GOLD } else { PINE };
     let crown = ground + 3 + seed % 2;
     for y in ground..crown {
-        result = put(result, cell(x - key.x, y - key.y, z - key.z), WOOD);
+        put(grid, cell(x - key.x, y - key.y, z - key.z), WOOD);
     }
     for layer in 0..3 {
         let r = if layer == 2 { 1 } else { 2 };
@@ -161,55 +195,62 @@ fn tree(grid: List<int>, key: Key, x: int, z: int, ground: int, seed: int) -> Li
             for dz in -r..(r + 1) {
                 if dx.abs() + dz.abs() <= r + 1 - layer / 2 {
                     let p = cell(x + dx - key.x, crown + layer - key.y, z + dz - key.z);
-                    if sample(result, p) == AIR { result = put(result, p, leaves); }
+                    if peek(grid, p) == AIR { put(grid, p, leaves); }
                 }
             }
         }
     }
-    result
 }
 
-fn generate(key: Key) -> List<int> {
-    var grid: List<int> = [];
+fn generate(key: Key, seed: int) -> Buffer<u8> {
+    let grid: Buffer<u8> = Buffer::filled(AIR.to_u8(), SLOTS);
     for z in -1..(SIDE + 1) {
         for x in -1..(SIDE + 1) {
-            let distance = bank(key.x + x, key.z + z);
-            let h = surface(key.x + x, key.z + z, distance);
+            let distance = bank(key.x + x, key.z + z, seed);
+            let h = surface(key.x + x, key.z + z, distance, seed);
             let trail = distance < 1.35;
-            var low = 0;
-            var high = 0;
             for y in -1..(HEIGHT + 1) {
-                let i = y + 1;
-                let kind = kind_at(key.y + y, h, trail) << shift(i);
-                if i < HALF { low = low | kind; } else { high = high | kind; }
+                let wy = key.y + y;
+                let base = kind_at(wy, h, trail);
+                let kind = if base == ROCK {
+                    ore_at(key.x + x, wy, key.z + z, h - wy, seed)
+                } else { base };
+                put(grid, cell(x, y, z), kind);
             }
-            grid = grid.push(low).push(high);
         }
     }
     // Include roots up to two cells beyond the apron for crossing canopies.
     for row in (align(key.z - 3, 6) / 6)..(align(key.z + SIDE + 2, 6) / 6 + 1) {
         for col in (align(key.x - 3, 6) / 6)..(align(key.x + SIDE + 2, 6) / 6 + 1) {
-            let seed = hash(col, row, 97);
-            let x = col * 6 + 2 + (seed / 17) % 3;
-            let z = row * 6 + 2 + (seed / 53) % 3;
-            let distance = bank(x, z);
-            if distance > 4.0 && seed % 5 != 0 {
-                grid = tree(grid, key, x, z, surface(x, z, distance), seed);
+            let tree_seed = hash(col, row, 97, seed);
+            let x = col * 6 + 2 + (tree_seed / 17) % 3;
+            let z = row * 6 + 2 + (tree_seed / 53) % 3;
+            let distance = bank(x, z, seed);
+            if distance > 4.0 && tree_seed % 5 != 0 {
+                tree(grid, key, x, z, surface(x, z, distance, seed), tree_seed);
             }
         }
     }
     grid
 }
 
+// Every padded cell in a chunk: (SIDE + 2)² columns of HEIGHT + 2.
+pub const SLOTS: int = (SIDE + 2) * (SIDE + 2) * (HEIGHT + 2);
+
 pub struct Grid {
-    pub loaded: Map<Key, List<int>>,
+    pub loaded: Map<Key, Array<u8>>,
+    seed: int,
     edits: Map<Key, Map<int, int>>,
 }
 
-pub fn terrain(key: Key, edits: Map<int, int>) -> List<int> {
-    var data = generate(key);
-    for (i, kind) in edits { data = replace(data, i, kind); }
-    data
+pub fn terrain_with_seed(key: Key, edits: Map<int, int>, seed: int) -> Array<u8> {
+    let data = generate(key, seed);
+    for (i, kind) in edits { data.set(i, kind.to_u8()); }
+    data.freeze()
+}
+
+pub fn terrain(key: Key, edits: Map<int, int>) -> Array<u8> {
+    terrain_with_seed(key, edits, 0)
 }
 
 pub fn affected(key: Key, p: Cell) -> bool { near(key, p, 0) }
@@ -225,18 +266,32 @@ pub fn near(key: Key, p: Cell, reach: int) -> bool {
 }
 
 impl Grid {
-    pub fn new() -> Grid { Grid { loaded: Map::new(), edits: Map::new() } }
+    pub fn new() -> Grid { Grid::with_seed(0) }
+
+    pub fn with_seed(seed: int) -> Grid {
+        Grid { loaded: Map::new(), seed, edits: Map::new() }
+    }
+
+    // A grid with saved edits, and no chunks generated yet.
+    pub fn restore(seed: int, edits: Map<Key, Map<int, int>>) -> Grid {
+        Grid { loaded: Map::new(), seed, edits }
+    }
+
+    pub fn seed_value(self) -> int { self.seed }
+
+    // Every chunk's sparse edits, to save.
+    pub fn all_edits(self) -> Map<Key, Map<int, int>> { self.edits }
 
     pub fn changes(self, key: Key) -> Map<int, int> {
         self.edits.get(key).unwrap_or(Map::new())
     }
 
-    pub fn install(self, key: Key, data: List<int>) -> Grid {
+    pub fn install(self, key: Key, data: Array<u8>) -> Grid {
         Grid { loaded: self.loaded.insert(key, data), ..self }
     }
 
     pub fn load(self, key: Key) -> Grid {
-        self.install(key, terrain(key, self.changes(key)))
+        self.install(key, terrain_with_seed(key, self.changes(key), self.seed))
     }
 
     pub fn unload(self, key: Key) -> Grid {
@@ -302,6 +357,6 @@ impl Grid {
                 }
             }
         }
-        Grid { loaded, edits }
+        Grid { loaded, edits, ..self }
     }
 }

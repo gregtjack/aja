@@ -28,8 +28,9 @@ fn play(scope: task::Scope) {
     // Closing the device also unloads every sound.
     raylib::InitAudioDevice();
     defer raylib::CloseAudioDevice();
+    // The title screen starts with the cursor visible; entering play
+    // captures it, and returning to a menu frees it again.
     var g = Game::new(scope);
-    raylib::DisableCursor();
     defer raylib::EnableCursor();
 
     var deadline = raylib::GetTime();

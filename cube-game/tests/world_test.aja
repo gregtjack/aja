@@ -1,6 +1,12 @@
 import blocks;
+import items;
 import world;
 import world::{cell, origin, sample, SIDE, HEIGHT};
+
+fn empty() -> Array<u8> {
+    let out: Buffer<u8> = Buffer::new();
+    out.freeze()
+}
 
 test "negative coordinates belong to the chunk below them" {
     assert(origin(-1, 0, -SIDE) == world::Key { x: -SIDE, y: 0, z: -SIDE });
@@ -9,7 +15,7 @@ test "negative coordinates belong to the chunk below them" {
     assert(origin(0, -HEIGHT - 1, 0).y == -2 * HEIGHT);
 }
 
-test "replacing packed blocks preserves every other height after reload" {
+test "replacing byte blocks preserves every other height after reload" {
     let key = origin(3, 0, 5);
     var grid = world::Grid::new().load(key);
     for y in 1..HEIGHT { grid = grid.edit(cell(3, y, 5), y % 9); }
@@ -27,7 +33,7 @@ test "neighboring chunks agree on both sides of their shared boundaries" {
     for z in -1..2 {
         for x in -1..2 { grid = grid.load(origin(x * SIDE, 0, z * SIDE)); }
     }
-    let middle = grid.loaded.get(origin(0, 0, 0)).unwrap_or([]);
+    let middle = grid.loaded.get(origin(0, 0, 0)).unwrap_or(empty());
     for z in -1..(SIDE + 1) {
         for x in -1..(SIDE + 1) {
             if x >= 0 && x < SIDE && z >= 0 && z < SIDE { continue; }
@@ -49,7 +55,7 @@ test "corner edits survive eviction and reach diagonal neighbors loaded later" {
     grid = grid.unload(key);
     assert(grid.loaded.is_empty());
     grid = grid.load(origin(0, 0, 0));
-    let diagonal = grid.loaded.get(origin(0, 0, 0)).unwrap_or([]);
+    let diagonal = grid.loaded.get(origin(0, 0, 0)).unwrap_or(empty());
     assert(sample(diagonal, added) == blocks::GOLD);
     assert(sample(diagonal, dug) == blocks::AIR);
     grid = grid.load(key);
@@ -85,8 +91,8 @@ test "chunks stack vertically with a stone layer below the surface" {
     assert(grid.block(cell(4, -HEIGHT, 6)) == blocks::ROCK);
     assert(grid.block(cell(4, -HEIGHT - 1, 6)) == blocks::AIR);
     // The vertical aprons agree across the seam between the two layers.
-    let upper = grid.loaded.get(top).unwrap_or([]);
-    let lower = grid.loaded.get(below).unwrap_or([]);
+    let upper = grid.loaded.get(top).unwrap_or(empty());
+    let lower = grid.loaded.get(below).unwrap_or(empty());
     for z in -1..(SIDE + 1) {
         for x in -1..(SIDE + 1) {
             assert(sample(upper, cell(x, -1, z)) == sample(lower, cell(x, HEIGHT - 1, z)));
@@ -101,12 +107,53 @@ test "edits across a vertical seam reach both stacked chunks" {
     var grid = world::Grid::new().load(top).load(below);
     grid = grid.edit(cell(5, -1, 5), blocks::AIR);
     assert(grid.block(cell(5, -1, 5)) == blocks::AIR);
-    let upper = grid.loaded.get(top).unwrap_or([]);
+    let upper = grid.loaded.get(top).unwrap_or(empty());
     assert(sample(upper, cell(5, -1, 5)) == blocks::AIR);
     grid = grid.unload(top).unload(below).load(top).load(below);
     assert(grid.block(cell(5, -1, 5)) == blocks::AIR);
-    let reloaded = grid.loaded.get(top).unwrap_or([]);
+    let reloaded = grid.loaded.get(top).unwrap_or(empty());
     assert(sample(reloaded, cell(5, -1, 5)) == blocks::AIR);
+}
+
+test "the seed changes the terrain, and a grid keeps its seed" {
+    let top = origin(0, 0, 0);
+    var a = world::Grid::with_seed(1).load(top);
+    var b = world::Grid::with_seed(2).load(top);
+    var differs = false;
+    for z in 0..SIDE {
+        for x in 0..SIDE {
+            for y in 0..HEIGHT {
+                if a.block(cell(x, y, z)) != b.block(cell(x, y, z)) { differs = true; }
+            }
+        }
+    }
+    assert(differs);
+    assert(a.seed_value() == 1 && b.seed_value() == 2);
+    assert(world::Grid::new().seed_value() == 0);
+    // An edit reloaded after eviction stays in its own seeded world.
+    a = a.edit(cell(2, 2, 2), blocks::LAMP).unload(top).load(top);
+    assert(a.block(cell(2, 2, 2)) == blocks::LAMP);
+}
+
+test "chunks hold one byte per padded cell, and mask reads the solid column" {
+    let key = origin(0, 0, 0);
+    let grid = world::Grid::new().load(key);
+    let data = grid.loaded.get(key).unwrap_or(empty());
+    assert(data.len() == world::SLOTS);
+    let solids = blocks::solids();
+    for z in 0..SIDE {
+        for x in 0..SIDE {
+            let bits = world::mask(data, x, z, solids);
+            for y in 0..HEIGHT {
+                let solid = blocks::solid(solids, sample(data, cell(x, y, z)));
+                if solid {
+                    assert(((bits >> y) & 1) == 1);
+                } else {
+                    assert(((bits >> y) & 1) == 0);
+                }
+            }
+        }
+    }
 }
 
 test "the block table covers every ID, and air alone is not solid" {
@@ -117,4 +164,52 @@ test "the block table covers every ID, and air alone is not solid" {
     assert(!blocks::solid(solids, blocks::AIR));
     for kind in 1..kinds.len() { assert(blocks::solid(solids, kind)); }
     for kind in blocks::hotbar() { assert(kind > blocks::AIR && kind < kinds.len()); }
+    // Drops: air leaves nothing, coal ore drops coal, and the rest drop
+    // themselves for now.
+    assert(kinds[blocks::AIR].drop == blocks::NO_DROP);
+    for kind in 1..kinds.len() {
+        let expected = if kind == blocks::COAL_ORE { items::COAL } else { kind };
+        assert(kinds[kind].drop == expected);
+    }
+}
+
+test "ores generate in rock by depth, coal above copper above iron" {
+    var grid = world::Grid::with_seed(4242);
+    for layer in 0..world::LAYERS {
+        let ky = world::BOTTOM + layer * HEIGHT;
+        for dz in -1..2 {
+            for dx in -1..2 {
+                grid = grid.load(world::Key { x: dx * SIDE, y: ky, z: dz * SIDE });
+            }
+        }
+    }
+    var coal = 0;
+    var copper = 0;
+    var iron = 0;
+    var coal_y = 0;
+    var copper_y = 0;
+    var iron_y = 0;
+    for layer in 0..world::LAYERS {
+        let ky = world::BOTTOM + layer * HEIGHT;
+        for dz in -1..2 {
+            for dx in -1..2 {
+                let key = world::Key { x: dx * SIDE, y: ky, z: dz * SIDE };
+                for z in 0..SIDE {
+                    for x in 0..SIDE {
+                        for y in 0..HEIGHT {
+                            let wy = ky + y;
+                            let kind = grid.block(cell(key.x + x, wy, key.z + z));
+                            if kind == blocks::COAL_ORE { coal = coal + 1; coal_y = coal_y + wy; }
+                            else if kind == blocks::COPPER_ORE { copper = copper + 1; copper_y = copper_y + wy; }
+                            else if kind == blocks::IRON_ORE { iron = iron + 1; iron_y = iron_y + wy; }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert(coal > 0 && copper > 0 && iron > 0);
+    // Average height: coal is shallowest, then copper, then iron.
+    assert(coal_y / coal > copper_y / copper);
+    assert(copper_y / copper > iron_y / iron);
 }

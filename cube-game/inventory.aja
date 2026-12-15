@@ -1,0 +1,123 @@
+// A player's inventory: a fixed row of stacks. The first nine slots are the
+// hotbar; the rest show in the inventory screen. Values never change, so
+// every change returns a new inventory.
+import items;
+
+pub const SLOTS: int = 36;
+pub const HOTBAR: int = 9;
+pub const STACK_MAX: int = 999;
+
+pub struct Stack { pub item: int, pub count: int }
+
+impl Stack {
+    pub fn empty() -> Stack { Stack { item: items::NO_ITEM, count: 0 } }
+    pub fn of(item: int, count: int) -> Stack { Stack { item, count } }
+    pub fn is_empty(self) -> bool { self.count <= 0 || self.item == items::NO_ITEM }
+}
+
+// A fresh creative inventory: every item except air, one full stack each.
+pub fn creative() -> Inventory {
+    var inv = Inventory::empty();
+    for item in 1..items::all().len() {
+        inv = inv.add(item, STACK_MAX);
+    }
+    inv
+}
+
+pub struct Inventory { pub slots: List<Stack> }
+
+impl Inventory {
+    pub fn empty() -> Inventory {
+        Inventory { slots: List::repeat(Stack::empty(), SLOTS) }
+    }
+
+    pub fn from_slots(slots: List<Stack>) -> Inventory { Inventory { slots } }
+
+    pub fn slot(self, i: int) -> Stack {
+        match self.slots.get(i) {
+            Some(s) => s,
+            None => Stack::empty(),
+        }
+    }
+
+    // How many of `item` it holds, across every stack.
+    pub fn count(self, item: int) -> int {
+        var total = 0;
+        for s in self.slots {
+            if s.item == item && s.count > 0 { total = total + s.count; }
+        }
+        total
+    }
+
+    pub fn has(self, item: int, count: int) -> bool { self.count(item) >= count }
+
+    // Add `count` of `item`, filling matching stacks first and then empty
+    // ones. Anything past a full inventory is dropped.
+    pub fn add(self, item: int, count: int) -> Inventory {
+        if item == items::NO_ITEM || count <= 0 { return self; }
+        var slots = self.slots;
+        var left = count;
+        for i in 0..slots.len() {
+            if left <= 0 { break; }
+            let s = slots[i];
+            if s.item == item && s.count > 0 && s.count < STACK_MAX {
+                let take = (STACK_MAX - s.count).min(left);
+                slots = slots.set(i, Stack::of(item, s.count + take));
+                left = left - take;
+            }
+        }
+        for i in 0..slots.len() {
+            if left <= 0 { break; }
+            if slots[i].is_empty() {
+                let take = left.min(STACK_MAX);
+                slots = slots.set(i, Stack::of(item, take));
+                left = left - take;
+            }
+        }
+        Inventory { slots }
+    }
+
+    // Remove `count` of `item`, if there are that many. Otherwise the
+    // inventory is unchanged and `false` comes back.
+    pub fn remove(self, item: int, count: int) -> (Inventory, bool) {
+        if count <= 0 { return (self, true); }
+        if !self.has(item, count) { return (self, false); }
+        var slots = self.slots;
+        var left = count;
+        for i in 0..slots.len() {
+            if left <= 0 { break; }
+            let s = slots[i];
+            if s.item == item && s.count > 0 {
+                let take = left.min(s.count);
+                left = left - take;
+                if take == s.count {
+                    slots = slots.set(i, Stack::empty());
+                } else {
+                    slots = slots.set(i, Stack::of(item, s.count - take));
+                }
+            }
+        }
+        (Inventory { slots }, true)
+    }
+
+    // Move a stack from slot `from` to `to`: into an empty slot, onto the
+    // same item up to a full stack, or swapped with a different item.
+    pub fn moved(self, from: int, to: int) -> Inventory {
+        let n = self.slots.len();
+        if from < 0 || from >= n || to < 0 || to >= n || from == to { return self; }
+        let a = self.slots[from];
+        let b = self.slots[to];
+        if a.is_empty() { return self; }
+        if b.is_empty() {
+            return Inventory { slots: self.slots.set(from, Stack::empty()).set(to, a) };
+        }
+        if a.item == b.item {
+            let room = STACK_MAX - b.count;
+            if room <= 0 { return self; }
+            let moved = a.count.min(room);
+            let rest = if a.count == moved { Stack::empty() } else { Stack::of(a.item, a.count - moved) };
+            return Inventory { slots: self.slots.set(from, rest).set(to, Stack::of(b.item, b.count + moved)) };
+        }
+        Inventory { slots: self.slots.set(from, b).set(to, a) }
+    }
+}

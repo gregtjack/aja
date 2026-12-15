@@ -1,0 +1,330 @@
+// Item icons for the hotbar and inventory: isometric blocks with details for
+// ores, leaves, wood and lamps, and distinct shapes for items that aren't
+// blocks (lumps of coal, ingot bars, metal plates and gears).
+import std::math;
+import std::raylib;
+import std::raylib::{Color, Vector2, vec2, rgb, rgba};
+import blocks;
+import items;
+import tool_types;
+
+fn shade(color: Color, amount: f32) -> Color {
+    raylib::ColorBrightness(color, amount)
+}
+
+fn quad(a: Vector2, b: Vector2, c: Vector2, d: Vector2, color: Color) {
+    raylib::DrawTriangle(a, b, c, color);
+    raylib::DrawTriangle(a, c, d, color);
+}
+
+fn ellipse(x: f32, y: f32, dx: f32, dy: f32, rx: f32, ry: f32, color: Color) {
+    raylib::DrawEllipse((x + dx).to_int().to_i32(), (y + dy).to_int().to_i32(), rx, ry, color);
+}
+
+fn line(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32, thick: f32, color: Color) {
+    raylib::DrawLineEx(vec2(x + ax, y + ay), vec2(x + bx, y + by), thick, color);
+}
+
+// The base isometric cube every block icon starts from.
+fn cube(x: f32, y: f32, color: Color) {
+    let l = vec2(x - 13.0, y - 7.0);
+    let r = vec2(x + 13.0, y - 7.0);
+    let mid = vec2(x, y);
+    let top = vec2(x, y - 14.0);
+    let bottom = vec2(x, y + 15.0);
+    let low_l = vec2(x - 13.0, y + 8.0);
+    let low_r = vec2(x + 13.0, y + 8.0);
+    quad(l, mid, r, top, shade(color, 0.16));
+    quad(l, low_l, bottom, mid, color);
+    quad(mid, bottom, low_r, r, shade(color, -0.28));
+}
+
+fn halo(x: f32, y: f32, g: blocks::Rgb) {
+    if g.any() {
+        let a = rgba((g.r * 17).to_u8(), (g.g * 17).to_u8(), (g.b * 17).to_u8(), 80);
+        raylib::DrawCircleV(vec2(x, y), 21.0, a);
+    }
+}
+
+fn grass_icon(x: f32, y: f32) {
+    let dirt = rgb(138, 101, 66);
+    let green = rgb(149, 201, 93);
+    cube(x, y, dirt);
+    // Green top and a grass fringe over the top of each side.
+    let l = vec2(x - 13.0, y - 7.0);
+    let r = vec2(x + 13.0, y - 7.0);
+    let mid = vec2(x, y);
+    let top = vec2(x, y - 14.0);
+    quad(l, mid, r, top, shade(green, 0.16));
+    quad(l, vec2(x - 13.0, y - 3.0), vec2(x, y + 4.0), mid, green);
+    quad(mid, vec2(x, y + 4.0), vec2(x + 13.0, y - 3.0), r, shade(green, -0.22));
+    ellipse(x, y, -6.0, 7.0, 2.0, 1.2, shade(dirt, -0.18));
+    ellipse(x, y, 5.0, 8.0, 2.4, 1.3, shade(dirt, -0.22));
+    ellipse(x, y, 7.0, 3.0, 1.8, 1.1, shade(dirt, -0.16));
+}
+
+fn clay_icon(x: f32, y: f32, color: Color) {
+    cube(x, y, color);
+    ellipse(x, y, -6.0, 3.0, 3.0, 1.8, shade(color, -0.16));
+    ellipse(x, y, 5.0, 5.0, 2.6, 1.6, shade(color, 0.14));
+    line(x, y, -9.0, 4.0, -1.0, 9.0, 1.4, shade(color, -0.24));
+    line(x, y, 2.0, 8.0, 9.0, 4.0, 1.4, shade(color, -0.3));
+}
+
+fn rock_icon(x: f32, y: f32, color: Color) {
+    cube(x, y, color);
+    ellipse(x, y, -5.0, -6.0, 3.5, 1.8, shade(color, 0.22));
+    ellipse(x, y, -6.0, 3.0, 2.5, 2.0, shade(color, -0.22));
+    ellipse(x, y, 5.0, 5.0, 3.0, 1.8, shade(color, -0.16));
+    line(x, y, -7.0, 1.0, -3.0, 6.0, 1.3, shade(color, -0.3));
+    line(x, y, -3.0, 6.0, 1.0, 5.0, 1.3, shade(color, -0.3));
+    ellipse(x, y, 6.0, 2.0, 1.8, 1.4, shade(color, 0.2));
+}
+
+fn sand_icon(x: f32, y: f32, color: Color) {
+    cube(x, y, color);
+    let dark = shade(color, -0.2);
+    let light = shade(color, 0.22);
+    ellipse(x, y, -5.0, 3.0, 1.2, 1.0, dark);
+    ellipse(x, y, 4.0, 6.0, 1.4, 1.0, dark);
+    ellipse(x, y, 7.0, 2.0, 1.0, 0.9, light);
+    ellipse(x, y, -6.0, -6.0, 1.4, 0.8, dark);
+    ellipse(x, y, 2.0, -8.0, 1.1, 0.7, light);
+    ellipse(x, y, -1.0, 9.0, 1.2, 0.9, dark);
+}
+
+fn wood_icon(x: f32, y: f32, color: Color) {
+    cube(x, y, color);
+    // End-grain rings on the top face and bark streaks on the sides.
+    let tan = rgb(222, 181, 122);
+    let dark = shade(color, -0.28);
+    raylib::DrawEllipse(x.to_int().to_i32(), (y - 7.0).to_int().to_i32(), 7.0, 4.0, tan);
+    raylib::DrawEllipse(x.to_int().to_i32(), (y - 7.0).to_int().to_i32(), 4.0, 2.2, shade(color, 0.08));
+    raylib::DrawEllipse(x.to_int().to_i32(), (y - 7.0).to_int().to_i32(), 1.6, 0.9, dark);
+    line(x, y, -10.0, -2.0, -9.0, 6.0, 1.5, dark);
+    line(x, y, -5.0, 1.0, -4.0, 9.0, 1.5, dark);
+    line(x, y, 3.0, 1.0, 4.0, 8.0, 1.5, shade(color, -0.36));
+    line(x, y, 8.0, -3.0, 9.0, 5.0, 1.5, shade(color, -0.36));
+}
+
+fn leaves_icon(x: f32, y: f32, color: Color, bright: Color, dark: Color) {
+    cube(x, y, color);
+    // Overlapping leaf clusters on the three faces.
+    ellipse(x, y, -1.0, -7.0, 3.2, 1.8, bright);
+    ellipse(x, y, 4.0, -5.0, 2.4, 1.4, dark);
+    ellipse(x, y, -7.0, 4.0, 2.8, 2.2, dark);
+    ellipse(x, y, 6.0, 5.0, 3.2, 2.2, bright);
+    ellipse(x, y, -3.0, 8.0, 2.4, 1.6, bright);
+    line(x, y, -10.0, -1.0, -6.0, 2.0, 1.2, dark);
+    line(x, y, 4.0, 1.0, 9.0, -2.0, 1.2, dark);
+}
+
+fn lamp_icon(x: f32, y: f32, color: Color, g: blocks::Rgb) {
+    halo(x, y, g);
+    cube(x, y, shade(color, -0.24));
+    let bright = shade(color, 0.32);
+    // Bright panes set into the three visible faces.
+    quad(vec2(x - 8.0, y - 6.0), vec2(x, y - 1.0), vec2(x + 8.0, y - 6.0),
+        vec2(x, y - 12.0), bright);
+    ellipse(x, y, -6.5, 4.0, 3.8, 5.2, shade(color, 0.1));
+    ellipse(x, y, 6.5, 4.0, 3.8, 5.2, shade(color, -0.05));
+    ellipse(x, y, -6.5, 3.0, 1.8, 2.5, rgba(255, 255, 255, 130));
+    ellipse(x, y, 6.5, 3.0, 1.8, 2.5, rgba(255, 255, 255, 90));
+    // Dark frame at the base.
+    line(x, y, -11.0, 8.0, -2.0, 13.0, 2.0, shade(color, -0.45));
+    line(x, y, 2.0, 13.0, 11.0, 8.0, 2.0, shade(color, -0.5));
+}
+
+fn ore_icon(x: f32, y: f32, base: Color, ore: Color, glint: Color) {
+    cube(x, y, base);
+    // Ore nuggets embedded on top and both sides.
+    ellipse(x, y, -4.0, -7.0, 2.4, 1.5, ore);
+    ellipse(x, y, 3.0, -5.0, 2.0, 1.3, ore);
+    ellipse(x, y, -6.0, 4.0, 2.6, 2.0, ore);
+    ellipse(x, y, 6.0, 5.0, 2.8, 2.0, ore);
+    ellipse(x, y, -2.0, 8.0, 2.0, 1.4, ore);
+    ellipse(x, y, -6.4, 3.4, 1.0, 0.8, glint);
+    ellipse(x, y, 5.4, 4.4, 1.1, 0.8, glint);
+    ellipse(x, y, -4.4, -7.4, 1.0, 0.6, glint);
+}
+
+fn coal_icon(x: f32, y: f32) {
+    let dark = rgb(42, 44, 52);
+    let mid = rgb(66, 69, 80);
+    let light = rgb(112, 116, 132);
+    raylib::DrawCircleV(vec2(x - 3.0, y + 2.0), 11.0, dark);
+    raylib::DrawCircleV(vec2(x + 6.0, y + 5.0), 7.0, shade(dark, -0.25));
+    raylib::DrawCircleV(vec2(x - 7.0, y - 4.0), 6.5, mid);
+    raylib::DrawCircleV(vec2(x + 2.0, y - 7.0), 5.0, shade(mid, 0.18));
+    raylib::DrawCircleV(vec2(x - 5.0, y - 6.0), 2.2, light);
+    raylib::DrawCircleV(vec2(x + 1.0, y - 1.0), 1.8, rgb(88, 92, 106));
+    raylib::DrawLineEx(vec2(x - 9.0, y + 4.0), vec2(x - 2.0, y + 9.0), 1.5, shade(dark, -0.35));
+}
+
+fn ingot_icon(x: f32, y: f32, color: Color) {
+    // A 3D bar with a sloped top, a broad front face, and a dark end.
+    let top = shade(color, 0.34);
+    let front = color;
+    let side = shade(color, -0.34);
+    let edge = shade(color, -0.48);
+    let a = vec2(x - 13.0, y - 2.0);
+    let b = vec2(x - 7.0, y - 9.0);
+    let c = vec2(x + 10.0, y - 9.0);
+    let d = vec2(x + 13.0, y - 2.0);
+    let e = vec2(x + 9.0, y + 7.0);
+    let f = vec2(x - 10.0, y + 7.0);
+    let g = vec2(x + 10.0, y + 1.0);
+    quad(a, b, c, d, top);
+    quad(a, d, e, f, front);
+    quad(d, c, g, e, side);
+    // Crisp rim and shine so light metals keep their shape.
+    raylib::DrawLineEx(a, b, 1.3, shade(color, 0.62));
+    raylib::DrawLineEx(b, c, 1.3, shade(color, 0.62));
+    raylib::DrawLineEx(a, d, 1.2, shade(color, -0.25));
+    raylib::DrawLineEx(a, f, 1.4, edge);
+    raylib::DrawLineEx(f, e, 1.4, edge);
+    line(x, y, -4.0, -7.0, 7.0, -7.0, 1.8, shade(color, 0.65));
+}
+
+fn plate_icon(x: f32, y: f32, color: Color) {
+    // A flat sheet: wide lit top, a thin front edge and a dark right edge.
+    let top = shade(color, 0.32);
+    let edge = shade(color, -0.46);
+    let a = vec2(x - 13.0, y - 4.0);
+    let b = vec2(x - 7.0, y - 10.0);
+    let c = vec2(x + 13.0, y - 10.0);
+    let d = vec2(x + 7.0, y - 4.0);
+    let f = vec2(x - 13.0, y + 1.0);
+    let e = vec2(x + 7.0, y + 1.0);
+    let g = vec2(x + 13.0, y - 5.0);
+    quad(a, b, c, d, top);
+    quad(a, d, e, f, shade(color, -0.08));
+    quad(d, c, g, e, shade(color, -0.34));
+    // Beveled rim, corner rivets and a brushed streak.
+    raylib::DrawLineEx(a, b, 1.3, shade(color, 0.6));
+    raylib::DrawLineEx(b, c, 1.3, shade(color, 0.6));
+    raylib::DrawLineEx(a, d, 1.2, shade(color, -0.2));
+    raylib::DrawLineEx(f, e, 1.4, edge);
+    raylib::DrawLineEx(e, g, 1.4, edge);
+    raylib::DrawCircleV(vec2(x - 8.0, y - 4.0), 1.5, shade(color, -0.42));
+    raylib::DrawCircleV(vec2(x + 1.0, y - 7.0), 1.5, shade(color, -0.42));
+    raylib::DrawCircleV(vec2(x + 8.0, y - 6.0), 1.5, shade(color, -0.42));
+    raylib::DrawCircleV(vec2(x - 1.0, y - 5.0), 1.5, shade(color, -0.42));
+    line(x, y, -3.0, -7.0, 5.0, -7.0, 1.4, shade(color, 0.62));
+}
+
+fn gear_icon(x: f32, y: f32, color: Color) {
+    let c = vec2(x, y + 1.0);
+    let dark = shade(color, -0.32);
+    // Eight teeth around the rim.
+    for i in 0..8 {
+        let a = i.to_float() * math::TAU / 8.0;
+        let p = vec2(x + math::cos(a).to_f32() * 10.0,
+            y + 1.0 + math::sin(a).to_f32() * 10.0);
+        raylib::DrawCircleV(p, 3.6, dark);
+    }
+    raylib::DrawCircleV(c, 10.5, shade(color, -0.18));
+    raylib::DrawCircleV(c, 9.0, color);
+    raylib::DrawCircleLinesV(c, 6.6, shade(color, 0.34));
+    raylib::DrawCircleV(c, 3.7, rgb(26, 34, 54));
+    raylib::DrawCircleLinesV(c, 3.7, shade(color, -0.42));
+}
+
+fn stick(x: f32, y: f32, ax: f32, ay: f32, bx: f32, by: f32) {
+    line(x, y, ax, ay, bx, by, 5.0, rgb(82, 55, 36));
+    line(x, y, ax, ay, bx, by, 2.8, rgb(162, 114, 72));
+}
+
+fn axe_icon(x: f32, y: f32, color: Color) {
+    stick(x, y, -9.0, 12.0, 4.0, -8.0);
+    let a = vec2(x + 1.0, y - 12.0);
+    let b = vec2(x + 11.0, y - 11.0);
+    let c = vec2(x + 13.0, y - 1.0);
+    let d = vec2(x + 2.0, y - 3.0);
+    quad(a, b, c, d, color);
+    raylib::DrawLineEx(a, b, 1.2, shade(color, 0.45));
+    raylib::DrawLineEx(b, c, 2.0, shade(color, 0.58));
+    raylib::DrawLineEx(c, d, 1.2, shade(color, -0.38));
+    raylib::DrawLineEx(d, a, 1.2, shade(color, -0.32));
+    raylib::DrawCircleV(vec2(x + 3.0, y - 7.0), 1.8, rgb(82, 55, 36));
+}
+
+fn pickaxe_icon(x: f32, y: f32, color: Color) {
+    stick(x, y, 0.0, 12.0, 0.0, -7.0);
+    let dark = shade(color, -0.38);
+    line(x, y, -13.0, -2.0, 0.0, -9.0, 5.2, dark);
+    line(x, y, 0.0, -9.0, 13.0, -2.0, 5.2, dark);
+    line(x, y, -12.0, -2.0, 0.0, -8.4, 3.0, color);
+    line(x, y, 0.0, -8.4, 12.0, -2.0, 3.0, color);
+    line(x, y, -7.0, -5.0, 0.0, -8.2, 1.3, shade(color, 0.55));
+    line(x, y, 0.0, -8.2, 7.0, -5.0, 1.3, shade(color, 0.4));
+    raylib::DrawCircleV(vec2(x, y - 8.0), 2.2, dark);
+    raylib::DrawCircleV(vec2(x, y - 8.0), 1.3, shade(color, 0.2));
+}
+
+fn shovel_icon(x: f32, y: f32, color: Color) {
+    stick(x, y, 5.0, -12.0, -2.0, 3.0);
+    let cx = (x - 4.0).to_int().to_i32();
+    let cy = (y + 7.0).to_int().to_i32();
+    raylib::DrawEllipse(cx, cy, 7.0, 8.0, shade(color, -0.42));
+    raylib::DrawEllipse(cx, cy, 5.8, 6.8, color);
+    let tip = shade(color, -0.3);
+    raylib::DrawTriangle(vec2(x - 11.0, y + 10.0), vec2(x - 4.0, y + 16.0),
+        vec2(x + 3.0, y + 10.0), tip);
+    raylib::DrawTriangle(vec2(x - 10.0, y + 10.0), vec2(x - 4.0, y + 15.0),
+        vec2(x + 2.0, y + 10.0), color);
+    line(x, y, -8.0, 8.0, -7.0, 3.0, 1.3, shade(color, 0.5));
+    line(x, y, -3.0, 4.0, -3.0, 10.0, 1.3, shade(color, 0.38));
+}
+
+fn tool_icon(item_id: int, x: f32, y: f32) {
+    let item = items::get(item_id);
+    if item.tool == tool_types::AXE { axe_icon(x, y, item.color); }
+    else if item.tool == tool_types::PICKAXE { pickaxe_icon(x, y, item.color); }
+    else { shovel_icon(x, y, item.color); }
+}
+
+fn block_icon(item_id: int, x: f32, y: f32) {
+    let item = items::get(item_id);
+    if item_id == blocks::GRASS { grass_icon(x, y); }
+    else if item_id == blocks::CLAY { clay_icon(x, y, item.color); }
+    else if item_id == blocks::ROCK { rock_icon(x, y, item.color); }
+    else if item_id == blocks::SAND { sand_icon(x, y, item.color); }
+    else if item_id == blocks::WOOD { wood_icon(x, y, item.color); }
+    else if item_id == blocks::PINE {
+        leaves_icon(x, y, item.color, rgb(92, 210, 158), rgb(29, 113, 83));
+    }
+    else if item_id == blocks::GOLD {
+        leaves_icon(x, y, item.color, rgb(255, 207, 110), rgb(204, 113, 28));
+    }
+    else if item_id == blocks::LAMP || item_id == blocks::RUBY
+        || item_id == blocks::JADE || item_id == blocks::AZURE {
+        lamp_icon(x, y, item.color, blocks::get(item_id).glow);
+    }
+    else if item_id == blocks::COAL_ORE {
+        ore_icon(x, y, blocks::get(blocks::ROCK).color, rgb(30, 32, 38), rgb(105, 108, 120));
+    }
+    else if item_id == blocks::COPPER_ORE {
+        ore_icon(x, y, blocks::get(blocks::ROCK).color, rgb(196, 112, 62), rgb(255, 186, 130));
+    }
+    else if item_id == blocks::IRON_ORE {
+        ore_icon(x, y, blocks::get(blocks::ROCK).color, rgb(220, 170, 142), rgb(255, 226, 208));
+    }
+    else {
+        cube(x, y, item.color);
+    }
+}
+
+// Draw `item_id` centered at `(x, y)` in a hotbar or inventory slot.
+pub fn draw(item_id: int, x: f32, y: f32) {
+    if item_id == items::NO_ITEM || item_id == blocks::AIR { return; }
+    let item = items::get(item_id);
+    if item.is_tool() { tool_icon(item_id, x, y); }
+    else if item_id == items::COAL { coal_icon(x, y); }
+    else if item_id == items::COPPER_INGOT { ingot_icon(x, y, item.color); }
+    else if item_id == items::IRON_INGOT { ingot_icon(x, y, item.color); }
+    else if item_id == items::COPPER_PLATE { plate_icon(x, y, item.color); }
+    else if item_id == items::IRON_PLATE { plate_icon(x, y, item.color); }
+    else if item_id == items::GEAR { gear_icon(x, y, item.color); }
+    else { block_icon(item_id, x, y); }
+}

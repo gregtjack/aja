@@ -2,5 +2,6 @@
 /target
 /result*
 /docs/_site
+/saves/
 
 .DS_Store

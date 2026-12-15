@@ -21,16 +21,16 @@ fn horizon(radius: int) -> int { radius * SIDE - SIDE / 2 }
 
 // `low` and `high` are the heights its faces lie between.
 struct Tile { key: Key, model: Model, low: int, high: int }
-// A chunk's blocks if loaded, else the edits to generate them from.
-struct Snapshot { key: Key, edits: Map<int, int>, existing: Option<List<int>> }
+// A chunk's blocks if loaded, else the edits and seed to generate them from.
+struct Snapshot { key: Key, edits: Map<int, int>, existing: Option<Array<u8>>, seed: int }
 // `lamps` are the glowing blocks in reach of the chunk, and `around` the
 // neighbors that light crosses to reach it. `version` counts the edits
 // made before it.
 struct Job { chunk: Snapshot, lamps: List<world::Glow>, around: List<Snapshot>, version: int }
 // The blocks of a neighbor that a build had to generate, to keep for later
 // builds.
-struct Spare { key: Key, data: List<int> }
-struct Built { key: Key, data: List<int>, geometry: mesh::Geometry, spares: List<Spare>, version: int }
+struct Spare { key: Key, data: Array<u8> }
+struct Built { key: Key, data: Array<u8>, geometry: mesh::Geometry, spares: List<Spare>, version: int }
 // A chunk being built, by a task of its own.
 struct Active { key: Key, build: Task<Built> }
 // How many chunks are built at once.
@@ -44,20 +44,20 @@ const BUILDERS: int = 4;
 pub struct Scene {
     pub grid: Grid, center: Key, tiles: List<Tile>, pending: List<Key>,
     dirty: List<Key>, active: List<Active>, scope: Scope, kinds: List<Block>, shader: Shader,
-    radius: int, fog: bool, spare: Map<Key, List<int>>, version: int,
+    radius: int, fog: bool, spare: Map<Key, Array<u8>>, version: int,
 }
 
-fn contents(b: Snapshot) -> List<int> {
+fn contents(b: Snapshot) -> Array<u8> {
     match b.existing {
         Some(data) => data,
-        None => world::terrain(b.key, b.edits),
+        None => world::terrain_with_seed(b.key, b.edits, b.seed),
     }
 }
 
 fn build(job: Job, kinds: List<Block>) -> Built {
     let key = job.chunk.key;
     let data = contents(job.chunk);
-    var around: Map<Key, List<int>> = Map::new().insert(key, data);
+    var around: Map<Key, Array<u8>> = Map::new().insert(key, data);
     var spares: List<Spare> = [];
     for b in job.around {
         let made = contents(b);
@@ -149,6 +149,33 @@ impl Scene {
         s.request()
     }
 
+    // A scene with a shader and no chunks built yet, for the title screen.
+    // `load` replaces it with the first world the player creates or loads.
+    pub fn blank(scope: Scope, eye: Point, radius: int, fog: bool) -> Scene {
+        let s = Scene { grid: Grid::new(), center: center(eye), tiles: [], pending: [],
+            dirty: [], active: [], scope, kinds: blocks::all(), shader: shader(), radius, fog,
+            spare: Map::new(), version: 0 };
+        s.uniforms();
+        s
+    }
+
+    // Replace the scene's grid with a loaded world, centered on `eye`. Like
+    // `new`, waits for the nearest chunks so the player doesn't fall into
+    // unloaded air on the first frame.
+    pub fn load(self, grid: Grid, eye: Point) -> Scene {
+        for tile in self.tiles { raylib::UnloadModel(tile.model); }
+        let home = center(eye);
+        var s = Scene { grid, center: home, tiles: [], pending: [], dirty: [], active: [],
+            spare: Map::new(), version: 0, ..self };
+        s = s.schedule(eye);
+        while !s.pending.is_empty() && s.tiles.len() < 25 {
+            s = s.request();
+            let first = s.active[0];
+            s = Scene { active: without(s.active, 0), ..s }.accept(first.build.join());
+        }
+        s.request()
+    }
+
     fn building(self, key: Key) -> bool {
         self.active.any(fn(a) { a.key == key })
     }
@@ -197,7 +224,7 @@ impl Scene {
         }
         let pending = world::by_distance(missing, eye.x, eye.z);
         // Spare blocks are needed only one chunk past the window.
-        var spare: Map<Key, List<int>> = Map::new();
+        var spare: Map<Key, Array<u8>> = Map::new();
         for (key, data) in self.spare {
             if nearby(key, home, radius + 1) { spare = spare.insert(key, data); }
         }
@@ -241,7 +268,7 @@ impl Scene {
             Some(data) => Some(data),
             None => self.spare.get(key),
         };
-        Snapshot { key, edits: self.grid.changes(key), existing }
+        Snapshot { key, edits: self.grid.changes(key), existing, seed: self.grid.seed_value() }
     }
 
     // Light reaches less than a chunk past the apron, so only the chunks
@@ -314,7 +341,7 @@ impl Scene {
     pub fn edit(self, p: world::Cell, kind: int) -> Scene {
         let reach = light::RANGE;
         let grid = self.grid.edit(p, kind);
-        var spare: Map<Key, List<int>> = Map::new();
+        var spare: Map<Key, Array<u8>> = Map::new();
         for (key, data) in self.spare {
             if !world::affected(key, p) { spare = spare.insert(key, data); }
         }

@@ -1,0 +1,347 @@
+import std::collections::{Map};
+import blocks;
+import inventory;
+import inventory::{Inventory};
+import items;
+import player::{Point};
+import recipes;
+import sim;
+import sim::{Action, Command, Event, GameMode, State, command, LOCAL};
+import sky;
+import world;
+import world::{cell, Cell, Grid};
+
+// A normal player whose eye is underground, at (0.5, -10.0, 4.5): close
+// enough to reach the column at x = 0, z = 0. Tests put the tool being held
+// in hotbar slot 8, leaving the earlier slots free for drops.
+fn test_state(grid: Grid, inv: Inventory) -> State {
+    let players = Map::new().insert(LOCAL, Point::new(0.5, -10.0, 4.5));
+    let invs = Map::new().insert(LOCAL, inv);
+    State::from_save(grid, players, invs, GameMode::Normal, sky::START, 0)
+}
+
+fn with_tool(tool: int) -> State {
+    let inv = Inventory::empty().add(tool, 1).moved(0, 8);
+    test_state(Grid::with_seed(0), inv)
+}
+
+fn with_block(kind: int) -> State {
+    test_state(Grid::with_seed(0).edit(at(), kind), Inventory::empty())
+}
+
+fn with_block_tool(kind: int, tool: int) -> State {
+    let inv = Inventory::empty().add(tool, 1).moved(0, 8);
+    test_state(Grid::with_seed(0).edit(at(), kind), inv)
+}
+
+fn underground() -> State { with_tool(items::WOOD_PICKAXE) }
+
+fn recipe(name: str) -> int {
+    let book = recipes::all();
+    for i in 0..book.len() {
+        if book[i].name == name { return i; }
+    }
+    -1
+}
+
+fn at() -> Cell { cell(0, -10, 0) }
+
+fn run(s: State, commands: List<Command>) -> (State, List<Event>) { sim::step(s, commands, true) }
+
+fn changes(events: List<Event>) -> List<sim::Change> {
+    var found: List<sim::Change> = [];
+    for e in events {
+        match e { Event::Changed(c) => { found = found.push(c); } }
+    }
+    found
+}
+
+fn block(s: State, p: Cell) -> int {
+    let (_, kind) = s.block(p);
+    kind
+}
+
+// Keep holding dig from `slot` on `at` until the block breaks, or `limit`
+// ticks pass.
+fn mine_slot(s: State, at: Cell, slot: int, limit: int) -> (State, List<Event>, int) {
+    var cur = s;
+    var events: List<Event> = [];
+    var ticks = 0;
+    while ticks < limit {
+        let (next, happened) = sim::step(cur, [command(LOCAL, Action::Dig(at, slot))], true);
+        cur = next;
+        events = events.concat(happened);
+        ticks = ticks + 1;
+        if !happened.is_empty() { break; }
+    }
+    (cur, events, ticks)
+}
+
+fn mine(s: State, at: Cell, limit: int) -> (State, List<Event>, int) {
+    mine_slot(s, at, 8, limit)
+}
+
+fn ticks_to_break(s: State) -> int {
+    let (_, _, ticks) = mine(s, at(), 200);
+    ticks
+}
+
+test "digging takes time, then takes the block and says what it was" {
+    let s = underground();
+    assert(block(s, at()) == blocks::ROCK);
+    let (dug, events, ticks) = mine(s, at(), 100);
+    assert(ticks > 1);
+    assert(block(dug, at()) == blocks::AIR);
+    let c = changes(events);
+    assert(c.len() == 1);
+    assert(c[0].kind == blocks::AIR && c[0].was == blocks::ROCK && c[0].by == LOCAL);
+    // Nothing is left to dig.
+    let (_, again) = run(dug, [command(LOCAL, Action::Dig(at(), 8))]);
+    assert(again.is_empty());
+}
+
+test "normal worlds dig for inventory and place only what they have" {
+    let s = underground();
+    let (full, refused) = run(s, [command(LOCAL, Action::Place(at(), blocks::ROCK))]);
+    assert(refused.is_empty() && block(full, at()) == blocks::ROCK);
+    let (dug, _, _) = mine(s, at(), 100);
+    assert(dug.inventory(LOCAL).count(blocks::ROCK) == 1);
+    // An empty cell still refuses a block the player doesn't have.
+    let (none, refused) = run(dug, [command(LOCAL, Action::Place(at(), blocks::GOLD))]);
+    assert(refused.is_empty() && block(none, at()) == blocks::AIR);
+    let (placed, events) = run(dug, [command(LOCAL, Action::Place(at(), blocks::ROCK))]);
+    assert(block(placed, at()) == blocks::ROCK);
+    assert(placed.inventory(LOCAL).count(blocks::ROCK) == 0);
+    let c = changes(events);
+    assert(c.len() == 1 && c[0].kind == blocks::ROCK && c[0].was == blocks::AIR);
+}
+
+test "no block goes inside a player, out of reach, or past the world's height" {
+    let (dug, _, _) = mine(underground(), at(), 100);
+    // Another player stands where the block would go.
+    let (crowded, events) = run(dug, [command(1, Action::Move(Point::new(0.5, -8.5, 0.5))),
+        command(LOCAL, Action::Place(at(), blocks::ROCK))]);
+    assert(events.is_empty() && block(crowded, at()) == blocks::AIR);
+    // Nine blocks away is out of reach, for digging too.
+    let far = cell(0, -10, 14);
+    let (_, none, _) = mine(dug, far, 30);
+    assert(none.is_empty());
+    // The bottom layer of the world is bedrock, and nothing goes above it.
+    let (_, floor) = run(dug, [command(LOCAL, Action::Dig(cell(0, world::BOTTOM, 4), 8))]);
+    assert(floor.is_empty());
+    // A player the world hasn't heard from can't edit it.
+    let (_, stranger) = run(dug, [command(7, Action::Dig(cell(0, -11, 0), 8))]);
+    assert(stranger.is_empty());
+}
+
+test "commands apply in order, and time passes only while running" {
+    let s = underground();
+    let (paused, _) = sim::step(s, [command(LOCAL, Action::SetTime(25.5))], false);
+    assert(paused.hours == 1.5 && paused.tick == s.tick);
+    let (ran, _) = run(paused, []);
+    assert(ran.tick == s.tick + 1 && ran.hours > 1.5);
+}
+
+test "the same commands from the same start make the same world" {
+    var a = underground();
+    var b = underground();
+    for p in [at(), cell(0, -10, 1), cell(1, -11, 0)] {
+        let (na, ea, ta) = mine(a, p, 100);
+        let (nb, eb, tb) = mine(b, p, 100);
+        assert(ta == tb && changes(ea).len() == changes(eb).len());
+        a = na;
+        b = nb;
+    }
+    let (pa, _) = run(a, [command(LOCAL, Action::Place(at(), blocks::ROCK))]);
+    let (pb, _) = run(b, [command(LOCAL, Action::Place(at(), blocks::ROCK))]);
+    a = pa;
+    b = pb;
+    for p in [at(), cell(0, -10, 1), cell(1, -11, 0), cell(1, -10, 0)] {
+        assert(block(a, p) == block(b, p));
+    }
+    assert(block(a, at()) == blocks::ROCK && block(a, cell(1, -11, 0)) == blocks::AIR);
+    assert(a.inventory(LOCAL).count(blocks::ROCK) == b.inventory(LOCAL).count(blocks::ROCK));
+}
+
+test "items move between inventory slots by command" {
+    let (s, _, _) = mine(underground(), at(), 100);
+    assert(s.inventory(LOCAL).count(blocks::ROCK) == 1);
+    let (moved, _) = run(s, [command(LOCAL, Action::MoveItem(0, 12))]);
+    assert(moved.inventory(LOCAL).slot(0).is_empty());
+    assert(moved.inventory(LOCAL).slot(12).item == blocks::ROCK);
+    assert(moved.inventory(LOCAL).slot(12).count == 1);
+}
+
+test "hand crafting consumes inputs and adds outputs" {
+    let (s, _) = run(State::with_mode(1, GameMode::Creative),
+        [command(LOCAL, Action::Move(Point::new(0.5, -10.0, 4.5)))]);
+    let before = s.inventory(LOCAL).count(items::COPPER_INGOT);
+    let plates = s.inventory(LOCAL).count(items::COPPER_PLATE);
+    let index = recipe("Copper plate");
+    assert(index >= 0);
+    let (crafted, _) = run(s, [command(LOCAL, Action::Craft(index))]);
+    let inv = crafted.inventory(LOCAL);
+    assert(inv.count(items::COPPER_INGOT) == before - 2);
+    assert(inv.count(items::COPPER_PLATE) == plates + 1);
+    // A recipe without its inputs changes nothing.
+    let (_, none) = run(underground(), [command(LOCAL, Action::Craft(recipe("Lamp")))]);
+    assert(none.is_empty());
+}
+
+test "effective tools give drops; ineffective ones are slow and drop nothing" {
+    // Bare hand on wood is effective and gives wood.
+    let (wood, events, hand_wood) = mine(with_block(blocks::WOOD), at(), 100);
+    assert(block(wood, at()) == blocks::AIR && changes(events).len() == 1);
+    assert(wood.inventory(LOCAL).count(blocks::WOOD) == 1);
+
+    // Bare hand on soil, leaves, rock and ores is very slow and drops nothing.
+    for kind in [blocks::GRASS, blocks::PINE, blocks::ROCK, blocks::COAL_ORE, blocks::COPPER_ORE] {
+        let (dug, events, ticks) = mine(with_block(kind), at(), 300);
+        assert(block(dug, at()) == blocks::AIR && changes(events).len() == 1);
+        assert(ticks > hand_wood);
+        let drop = blocks::get(kind).drop;
+        assert(dug.inventory(LOCAL).count(drop) == 0);
+    }
+
+    // A shovel is effective on grass, clay and sand, giving their drops.
+    for kind in [blocks::GRASS, blocks::CLAY, blocks::SAND] {
+        let (dug, events, _) = mine(with_block_tool(kind, items::WOOD_SHOVEL), at(), 100);
+        assert(block(dug, at()) == blocks::AIR && changes(events).len() == 1);
+        assert(dug.inventory(LOCAL).count(kind) == 1);
+    }
+    // An axe is effective on leaves, giving their drops.
+    for kind in [blocks::PINE, blocks::GOLD] {
+        let (dug, events, _) = mine(with_block_tool(kind, items::WOOD_AXE), at(), 100);
+        assert(block(dug, at()) == blocks::AIR && changes(events).len() == 1);
+        assert(dug.inventory(LOCAL).count(kind) == 1);
+    }
+
+    // Pickaxe tiers: wood pickaxe takes rock and coal ore; copper and iron
+    // ore need rock tools. Below the tier it is slow and drops nothing.
+    let (rock, _, _) = mine(with_block_tool(blocks::ROCK, items::WOOD_PICKAXE), at(), 100);
+    assert(block(rock, at()) == blocks::AIR && rock.inventory(LOCAL).count(blocks::ROCK) == 1);
+    let (coal, _, _) = mine(with_block_tool(blocks::COAL_ORE, items::WOOD_PICKAXE), at(), 100);
+    assert(block(coal, at()) == blocks::AIR && coal.inventory(LOCAL).count(items::COAL) == 1);
+    let (weak_copper, weak_events, weak_ticks) =
+        mine(with_block_tool(blocks::COPPER_ORE, items::WOOD_PICKAXE), at(), 120);
+    assert(block(weak_copper, at()) == blocks::AIR && changes(weak_events).len() == 1);
+    assert(weak_copper.inventory(LOCAL).count(blocks::COPPER_ORE) == 0);
+    assert(weak_ticks > 20);
+    let (copper, _, _) = mine(with_block_tool(blocks::COPPER_ORE, items::ROCK_PICKAXE), at(), 100);
+    assert(block(copper, at()) == blocks::AIR
+        && copper.inventory(LOCAL).count(blocks::COPPER_ORE) == 1);
+    let (iron, _, _) = mine(with_block_tool(blocks::IRON_ORE, items::IRON_PICKAXE), at(), 100);
+    assert(block(iron, at()) == blocks::AIR
+        && iron.inventory(LOCAL).count(blocks::IRON_ORE) == 1);
+}
+
+test "an axe is not effective on rock, and a pickaxe is not effective on wood" {
+    let hand_wood = ticks_to_break(with_block(blocks::WOOD));
+    let (picked, _, picked_ticks) = mine(with_block_tool(blocks::WOOD, items::WOOD_PICKAXE), at(), 150);
+    // Holding a pickaxe on wood is slower than the bare hand and drops nothing.
+    assert(picked_ticks > hand_wood);
+    assert(picked.inventory(LOCAL).count(blocks::WOOD) == 0);
+
+    // An axe on rock is slow and yields no rock.
+    let (dug, events, ticks) = mine(with_block_tool(blocks::ROCK, items::WOOD_AXE), at(), 150);
+    assert(block(dug, at()) == blocks::AIR && changes(events).len() == 1);
+    assert(ticks > 40);
+    assert(dug.inventory(LOCAL).count(blocks::ROCK) == 0);
+    // The same rock falls fast to a pickaxe and drops rock.
+    let (fast, _, fast_ticks) = mine(with_block_tool(blocks::ROCK, items::WOOD_PICKAXE), at(), 100);
+    assert(block(fast, at()) == blocks::AIR && fast_ticks < ticks);
+    assert(fast.inventory(LOCAL).count(blocks::ROCK) == 1);
+}
+
+test "the selected hotbar slot decides the tool, not the rest of the inventory" {
+    // Slot 7 has a wood pickaxe and slot 8 (held) has a wood axe.
+    let inv = Inventory::empty().add(items::WOOD_AXE, 1).moved(0, 8);
+    let inv = inv.add(items::WOOD_PICKAXE, 1).moved(0, 7);
+    let state = test_state(Grid::with_seed(0).edit(at(), blocks::ROCK), inv);
+    let (dug, _, ticks) = mine_slot(state, at(), 8, 150);
+    assert(block(dug, at()) == blocks::AIR);
+    assert(ticks > 40);
+    assert(dug.inventory(LOCAL).count(blocks::ROCK) == 0);
+    // Selecting the pickaxe in slot 7 makes rock effective and drops it.
+    let (fast, _, fast_ticks) = mine_slot(state, at(), 7, 100);
+    assert(block(fast, at()) == blocks::AIR && fast_ticks < ticks);
+    assert(fast.inventory(LOCAL).count(blocks::ROCK) == 1);
+}
+
+test "only pickaxes are effective on rock" {
+    // Every pickaxe tier can take rock and gets the drop.
+    for pick in [items::WOOD_PICKAXE, items::ROCK_PICKAXE,
+        items::COPPER_PICKAXE, items::IRON_PICKAXE] {
+        let (dug, events, _) = mine(with_block_tool(blocks::ROCK, pick), at(), 100);
+        assert(block(dug, at()) == blocks::AIR && changes(events).len() == 1);
+        assert(dug.inventory(LOCAL).count(blocks::ROCK) == 1);
+    }
+    // Axes and shovels of every tier are slow and yield no rock.
+    for tool in [items::WOOD_AXE, items::WOOD_SHOVEL,
+        items::ROCK_AXE, items::ROCK_SHOVEL, items::COPPER_AXE, items::COPPER_SHOVEL,
+        items::IRON_AXE, items::IRON_SHOVEL] {
+        let (dug, events, ticks) = mine(with_block_tool(blocks::ROCK, tool), at(), 150);
+        assert(block(dug, at()) == blocks::AIR && changes(events).len() == 1);
+        assert(ticks > 40);
+        assert(dug.inventory(LOCAL).count(blocks::ROCK) == 0);
+    }
+}
+
+test "mining is faster with higher tiers and the material's best tool" {
+    let hand_wood = ticks_to_break(with_block(blocks::WOOD));
+    let wood_axe = ticks_to_break(with_block_tool(blocks::WOOD, items::WOOD_AXE));
+    let wood_pickaxe = ticks_to_break(with_block_tool(blocks::WOOD, items::WOOD_PICKAXE));
+    let iron_axe = ticks_to_break(with_block_tool(blocks::WOOD, items::IRON_AXE));
+    // The right tool for wood is an axe, and better tiers are quicker.
+    assert(hand_wood > wood_axe);
+    assert(wood_pickaxe > wood_axe);
+    assert(wood_axe > iron_axe);
+    assert(iron_axe > 0);
+
+    let wood_pick_rock = ticks_to_break(with_block_tool(blocks::ROCK, items::WOOD_PICKAXE));
+    let rock_pick_rock = ticks_to_break(with_block_tool(blocks::ROCK, items::ROCK_PICKAXE));
+    assert(wood_pick_rock > rock_pick_rock);
+    assert(rock_pick_rock > 0);
+}
+
+test "mining progress shows and resets when the button is released" {
+    let (started, events) = run(with_block_tool(blocks::ROCK, items::WOOD_PICKAXE),
+        [command(LOCAL, Action::Dig(at(), 8))]);
+    assert(events.is_empty() && block(started, at()) == blocks::ROCK);
+    match started.digging(LOCAL) {
+        Some(m) => assert(m.at == at() && m.progress == 1 && m.total > 1),
+        None => assert(false),
+    };
+    // A tick without a dig command cancels the partial work.
+    let (released, _) = run(started, []);
+    assert(released.digging(LOCAL).is_none());
+    let full = ticks_to_break(with_block_tool(blocks::ROCK, items::WOOD_PICKAXE));
+    let (again, _, remaining) = mine(released, at(), 100);
+    assert(remaining == full);
+    assert(block(again, at()) == blocks::AIR);
+}
+
+test "crafting wood tools unlocks rock" {
+    let start = test_state(Grid::with_seed(0).edit(at(), blocks::ROCK),
+        Inventory::empty().add(blocks::WOOD, 2));
+    let (crafted, _) = run(start, [command(LOCAL, Action::Craft(recipe("Wood pickaxe")))]);
+    assert(crafted.inventory(LOCAL).count(blocks::WOOD) == 0);
+    assert(crafted.inventory(LOCAL).count(items::WOOD_PICKAXE) == 1);
+    // The crafted pickaxe lands in slot 0; select it there and mine rock.
+    let (s, events, ticks) = mine_slot(crafted, at(), 0, 100);
+    assert(ticks > 1 && block(s, at()) == blocks::AIR && changes(events).len() == 1);
+    assert(s.inventory(LOCAL).count(blocks::ROCK) == 1);
+}
+
+test "creative worlds place any block without using it up" {
+    let (s, _) = run(State::with_mode(1, GameMode::Creative),
+        [command(LOCAL, Action::Move(Point::new(0.5, -10.0, 4.5)))]);
+    assert(s.mode() == GameMode::Creative);
+    assert(s.inventory(LOCAL).slots.len() == inventory::SLOTS);
+    assert(s.inventory(LOCAL).count(items::GEAR) == inventory::STACK_MAX);
+    let (dug, _) = run(s, [command(LOCAL, Action::Dig(at(), 0))]);
+    let (placed, events) = run(dug, [command(LOCAL, Action::Place(at(), blocks::GOLD))]);
+    assert(block(placed, at()) == blocks::GOLD);
+    assert(changes(events).len() == 1);
+    assert(placed.inventory(LOCAL).count(blocks::GOLD) == inventory::STACK_MAX);
+}

@@ -1,0 +1,21 @@
+// IDs of items that aren't blocks. Every block is also an item, using its
+// block kind as the item ID; these start after the block IDs.
+pub const COAL: int = 15;
+pub const COPPER_INGOT: int = 16;
+pub const IRON_INGOT: int = 17;
+pub const COPPER_PLATE: int = 18;
+pub const IRON_PLATE: int = 19;
+pub const GEAR: int = 20;
+
+pub const WOOD_AXE: int = 21;
+pub const WOOD_PICKAXE: int = 22;
+pub const WOOD_SHOVEL: int = 23;
+pub const ROCK_AXE: int = 24;
+pub const ROCK_PICKAXE: int = 25;
+pub const ROCK_SHOVEL: int = 26;
+pub const COPPER_AXE: int = 27;
+pub const COPPER_PICKAXE: int = 28;
+pub const COPPER_SHOVEL: int = 29;
+pub const IRON_AXE: int = 30;
+pub const IRON_PICKAXE: int = 31;
+pub const IRON_SHOVEL: int = 32;
