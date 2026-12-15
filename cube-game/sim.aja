@@ -1,0 +1,130 @@
+// The game's rules, apart from how it is drawn, heard or played. Everything
+// that changes the shared world goes through here as a `Command`, and
+// `step` applies a tick's commands, moves the world on by one tick, and
+// says what changed as `Event`s. Nothing here reads input, draws, plays a
+// sound or waits on a task, so it runs the same in a test, behind a window,
+// or, later, on a host for players elsewhere.
+//
+// A client keeps a copy of what it draws (the terrain it streams in, in
+// `stream.aja`) and changes it only as events say, so a command whose rules
+// fail changes nothing anywhere.
+import std::collections::{Map};
+import blocks;
+import player::{Point};
+import sky;
+import world;
+import world::{Cell, Grid};
+
+// Seconds per tick: 20 ticks a second, whatever the frame rate.
+pub const TICK: float = 0.05;
+// The farthest from a player's eye, in blocks, that they can dig or place.
+pub const REACH: float = 8.0;
+// The player at this computer. Players elsewhere will have their own ids.
+pub const LOCAL: int = 0;
+
+// What a player asks for. Moving is the player's own business, so `Move`
+// only tells the world where they are, for rules such as not placing a
+// block inside anyone.
+pub enum Action {
+    Move(Point),
+    Place(Cell, int),
+    Dig(Cell),
+    SetTime(float),
+}
+
+pub struct Command { pub by: int, pub action: Action }
+
+pub fn command(by: int, action: Action) -> Command { Command { by, action } }
+
+// What changed. `Changed` is a block at `at` becoming `kind` from `was`, by
+// player `by`.
+pub enum Event {
+    Changed(Change),
+}
+
+pub struct Change { pub at: Cell, pub kind: int, pub was: int, pub by: int }
+
+// `grid` is the world as the rules see it: every edit, and the chunks the
+// rules have needed to look at. `players` maps each player to their eye.
+// `hours` is the time of day; `tick` counts ticks since the world began.
+pub struct State { grid: Grid, players: Map<int, Point>, pub hours: float, pub tick: int }
+
+impl State {
+    pub fn new() -> State {
+        State { grid: Grid::new(), players: Map::new(), hours: sky::START, tick: 0 }
+    }
+
+    // The block at `p`, generating its chunk if the rules haven't needed it
+    // before.
+    pub fn block(self, p: Cell) -> (State, int) {
+        let key = world::origin(p.x, p.y, p.z);
+        let grid = if self.grid.loaded.contains_key(key) { self.grid } else { self.grid.load(key) };
+        (State { grid, ..self }, grid.block(p))
+    }
+
+    pub fn eye(self, by: int) -> Option<Point> { self.players.get(by) }
+}
+
+// Apply `commands` in order, then, if `running`, move the world on by one
+// tick. A paused single-player game isn't running: its commands still
+// apply, so the menus can change it, but time stands still.
+pub fn step(state: State, commands: List<Command>, running: bool) -> (State, List<Event>) {
+    var s = state;
+    var events: List<Event> = [];
+    for c in commands {
+        let (next, happened) = apply(s, c);
+        s = next;
+        events = events.concat(happened);
+    }
+    if running {
+        s = State { hours: sky::advance(s.hours, TICK), tick: s.tick + 1, ..s };
+    }
+    (s, events)
+}
+
+fn apply(s: State, c: Command) -> (State, List<Event>) {
+    match c.action {
+        Action::Move(eye) => (State { players: s.players.insert(c.by, eye), ..s }, []),
+        Action::SetTime(hours) => {
+            let h = hours - (hours / 24.0).floor() * 24.0;
+            (State { hours: h, ..s }, [])
+        }
+        Action::Dig(at) => change(s, c.by, at, blocks::AIR),
+        Action::Place(at, kind) => change(s, c.by, at, kind),
+    }
+}
+
+// Set the block at `at` to `kind` for player `by`, if the rules allow it:
+// within the world's height and the player's reach; digging only what is
+// there; placing only a real block, only into a cell no solid block fills,
+// and never inside a player.
+fn change(state: State, by: int, at: Cell, kind: int) -> (State, List<Event>) {
+    let eye = match state.eye(by) { Some(e) => e, None => { return (state, []); } };
+    if at.y <= world::BOTTOM || at.y >= world::TOP || !reaches(eye, at) { return (state, []); }
+    if kind < 0 || kind >= blocks::all().len() { return (state, []); }
+    let (s, was) = state.block(at);
+    let solids = blocks::solids();
+    let allowed = if kind == blocks::AIR {
+        was != blocks::AIR
+    } else {
+        !blocks::solid(solids, was) && !s.occupied(at)
+    };
+    if !allowed { return (s, []); }
+    (State { grid: s.grid.edit(at, kind), ..s }, [Event::Changed(Change { at, kind, was, by })])
+}
+
+fn reaches(eye: Point, at: Cell) -> bool {
+    let dx = at.x.to_float() + 0.5 - eye.x;
+    let dy = at.y.to_float() + 0.5 - eye.y;
+    let dz = at.z.to_float() + 0.5 - eye.z;
+    dx * dx + dy * dy + dz * dz <= REACH * REACH
+}
+
+impl State {
+    fn occupied(self, at: Cell) -> bool {
+        for (_, eye) in self.players {
+            if eye.overlaps(at) { return true; }
+        }
+        false
+    }
+}

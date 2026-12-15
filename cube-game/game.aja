@@ -1,6 +1,9 @@
-// The game's state and what happens in a frame. Each frame `update` reads
-// input and moves the world on, then `draw` renders it and runs the menus,
-// which are drawn and clicked in the same pass.
+// The game at this computer, and what happens in a frame. Each frame
+// `update` reads input, moves the player, and turns what the player does to
+// the world into commands for the simulation (`sim.aja`), which runs at a
+// fixed rate and says what changed; the scene and sounds follow from that.
+// Then `draw` renders it and runs the menus, which are drawn and clicked in
+// the same pass.
 import std::raylib;
 import std::raylib::{rgb, vec3};
 import std::task::{Scope};
@@ -15,6 +18,8 @@ import player;
 import player::{Hit, Player, Point};
 import sky;
 import sky::{Sky, Dome};
+import sim;
+import sim::{Action, Command, Event, LOCAL};
 import sounds::{Sounds};
 import stream::{Scene};
 import world;
@@ -23,18 +28,25 @@ const FOVY: float = 68.0;
 
 // Play, or one of the menus over the paused game. Paused, the cursor is
 // free and the world keeps streaming, but the player neither moves nor
-// edits, and the clock stands still.
+// edits, and the simulation applies commands (from the menus) without
+// moving time on.
 pub enum Mode { Playing, Paused, Configuring }
 
-// `hours` is the time of day in game hours. `stride` is the distance walked
-// since the last footstep. `ready` is false on the first frame of play,
-// whose mouse delta can jump by half the window as the cursor is captured.
-// `hit` is the block under the crosshair, found by `update`.
+// `sim` is the world's state, and `queue` the commands waiting for its
+// next tick; `clock` is the time since the last tick. `stride` is the
+// distance walked since the last footstep. `ready` is false on the first
+// frame of play, whose mouse delta can jump by half the window as the
+// cursor is captured. `hit` is the block under the crosshair, found by
+// `update`.
 pub struct Game {
     pub settings: Settings, scene: Scene, player: Player, hotbar: Hotbar, kinds: List<Block>,
-    sfx: Sounds, dome: Dome, stats: Stats, hours: float, stride: float, mode: Mode, ready: bool,
-    hit: Option<Hit>, pub quit: bool,
+    sfx: Sounds, dome: Dome, stats: Stats, sim: sim::State, queue: List<Command>, clock: float,
+    stride: float, mode: Mode, ready: bool, hit: Option<Hit>, pub quit: bool,
 }
+
+// The most ticks one frame runs. After a long stall, such as a dragged
+// window, the world skips ahead rather than racing to catch up.
+const CATCH_UP: int = 5;
 
 impl Game {
     // Call after the window and audio device are open. Waits for the
@@ -46,7 +58,8 @@ impl Game {
         Game {
             scene: Scene::new(scope, p.eye, settings.radius, settings.fog),
             settings, player: p, hotbar: Hotbar::new(), kinds: blocks::all(), sfx: Sounds::new(),
-            dome: Dome::new(), stats: Stats::new(raylib::GetTime()), hours: sky::START, stride: 0.0,
+            dome: Dome::new(), stats: Stats::new(raylib::GetTime()), sim: sim::State::new(), queue: [],
+            clock: 0.0, stride: 0.0,
             mode: Mode::Playing, ready: false, hit: None, quit: false,
         }
     }
@@ -81,7 +94,7 @@ impl Game {
         Game { mode: Mode::Playing, ready: false, ..self }
     }
 
-    // Input, time, movement, streaming and edits for one frame.
+    // Input, movement, streaming, and the simulation's ticks for one frame.
     pub fn update(self) -> Game {
         var g = self.keys();
         let frame = raylib::GetFrameTime().to_float();
@@ -89,8 +102,7 @@ impl Game {
         g = Game { stats: g.stats.record(frame, raylib::GetTime(), g.ready), ..g };
         let dt = frame.min(0.033);
         if g.playing() {
-            let hours = sky::advance(g.hours, frame);
-            g = Game { hours, sfx: g.sfx.ambience(dt, Sky::at(hours).day), ..g };
+            g = Game { sfx: g.sfx.ambience(dt, Sky::at(g.sim.hours).day), ..g };
             if g.ready { g = g.walk(dt); }
             g = Game { hotbar: g.hotbar.update(), ..g };
         }
@@ -98,7 +110,41 @@ impl Game {
         let hit = player::pick(g.scene.grid, g.player.eye, g.player.direction());
         g = Game { hit, ..g };
         if g.playing() { g = g.interact(); }
+        g.tick(frame)
+    }
+
+    fn send(self, action: Action) -> Game {
+        Game { queue: self.queue.push(sim::command(LOCAL, action)), ..self }
+    }
+
+    // Run the ticks that `frame` seconds have made due. Each starts by
+    // telling the world where the player is, then applies what the player
+    // asked for since the last.
+    fn tick(self, frame: float) -> Game {
+        var g = Game { clock: self.clock + frame, ..self };
+        var ran = 0;
+        while g.clock >= sim::TICK && ran < CATCH_UP {
+            let commands = [sim::command(LOCAL, Action::Move(g.player.eye))].concat(g.queue);
+            let (state, events) = sim::step(g.sim, commands, g.playing());
+            g = Game { sim: state, queue: [], clock: g.clock - sim::TICK, ..g }.react(events);
+            ran = ran + 1;
+        }
+        if ran == CATCH_UP { g = Game { clock: 0.0, ..g }; }
         g
+    }
+
+    // Show and play what the simulation says changed.
+    fn react(self, events: List<Event>) -> Game {
+        var scene = self.scene;
+        for e in events {
+            match e {
+                Event::Changed(c) => {
+                    scene = scene.edit(c.at, c.kind);
+                    if c.kind == blocks::AIR { self.sfx.dig(c.was); } else { self.sfx.place(c.kind); }
+                }
+            }
+        }
+        Game { scene, ..self }
     }
 
     // Move the player, with footsteps and landings.
@@ -121,24 +167,23 @@ impl Game {
         Game { player: p, stride, ..self }
     }
 
-    // Dig with the left button and place the block in hand with the right,
-    // within the world's height and never inside the player.
+    // Ask to dig with the left button and to place the block in hand with
+    // the right. The simulation decides whether it happens.
     fn interact(self) -> Game {
         let h = match self.hit { Some(h) => h, None => { return self; } };
-        let dig = raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_LEFT);
-        let place = raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_RIGHT);
-        if !dig && !place { return self; }
-        let at = if dig { h.target } else { h.adjacent };
-        if at.y <= world::BOTTOM || at.y >= world::TOP || self.player.eye.overlaps(at) { return self; }
-        let kind = if dig { blocks::AIR } else { self.hotbar.selected() };
-        if dig { self.sfx.dig(self.scene.grid.block(at)); } else { self.sfx.place(kind); }
-        Game { scene: self.scene.edit(at, kind), ..self }
+        if raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_LEFT) {
+            self.send(Action::Dig(h.target))
+        } else if raylib::IsMouseButtonPressed(raylib::MOUSE_BUTTON_RIGHT) {
+            self.send(Action::Place(h.adjacent, self.hotbar.selected()))
+        } else {
+            self
+        }
     }
 
     // Render the frame, between BeginDrawing and EndDrawing, then run any
     // menu: menus act on clicks as they draw.
     pub fn draw(self) -> Game {
-        let lit = Sky::at(self.hours);
+        let lit = Sky::at(self.sim.hours);
         self.scene.lighting(lit, raylib::GetTime());
         let eye = self.player.eye;
         let d = self.player.direction();
@@ -180,11 +225,14 @@ impl Game {
             },
             Mode::Configuring => {
                 // Changes apply at once, so their effect shows behind the menu.
-                let page = self.settings.page(self.hours);
+                // The time of day is the world's, so it changes by command,
+                // which the next tick applies.
+                let page = self.settings.page(self.sim.hours);
                 let s = page.settings;
                 raylib::SetMasterVolume((s.volume.to_float() / 100.0).to_f32());
-                Game { settings: s, hours: page.hours, scene: self.scene.configure(self.player.eye, s.radius, s.fog),
-                    mode: if page.back { Mode::Paused } else { Mode::Configuring }, ..self }
+                let g = if page.hours != self.sim.hours { self.send(Action::SetTime(page.hours)) } else { self };
+                Game { settings: s, scene: g.scene.configure(g.player.eye, s.radius, s.fog),
+                    mode: if page.back { Mode::Paused } else { Mode::Configuring }, ..g }
             }
         }
     }

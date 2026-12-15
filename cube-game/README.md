@@ -186,7 +186,8 @@ shader needs no normals or texture coordinates.
 | File | Holds |
 | --- | --- |
 | `main.aja` | Opens the window and audio device and paces frames |
-| `game.aja` | The game's state, `Game`, and each frame: `update` (input, time, movement, edits) then `draw` (world, HUD, menus) |
+| `game.aja` | The game at this computer, `Game`, and each frame: `update` (input, movement, commands, ticks) then `draw` (world, HUD, menus) |
+| `sim.aja` | The rules of the shared world: its state, the commands that change it, the 20 Hz `step`, and the events it reports |
 | `blocks.aja` | Every block kind: ID, name, color, solidity, light, sound, and the hotbar |
 | `world.aja` | Terrain generation, packed chunk storage and edits |
 | `stream.aja` | Which chunks are loaded, building them in tasks, uploading and drawing them |
@@ -209,11 +210,29 @@ block, add it in `world.aja`'s `kind_at` or `tree`.
 
 ### Adding to the game
 
-New per-frame behavior goes in `Game::update` as a step that takes and
-returns a `Game`, like `walk` and `interact`. New state goes in `Game`'s
-fields. New overlays go in `hud.aja`, drawn from `Game::draw`. Changing
-blocks goes through `Scene::edit`, which records the edit and relights and
-rebuilds every chunk it touches.
+The world changes only through the simulation in `sim.aja`. Input never
+edits it directly: `Game::interact` turns a click into a `Command` (dig,
+place, set the time), and `Game::tick` runs `sim::step` 20 times a second,
+whatever the frame rate, with the commands queued since the last tick.
+`step` checks each against the rules (reach, height, an empty cell, no
+player in the way), changes the state, and reports `Event`s. `Game::react`
+then remeshes chunks through `Scene::edit` and plays sounds. A command the
+rules refuse changes nothing and reports nothing. Paused, ticks still apply
+commands, so the settings can change the time of day, but time stands
+still.
+
+So a new way of changing the world is a new `Action` and its rule in
+`sim::apply`, and a new kind of change a new `Event` that `Game::react`
+shows. The simulation reads no input and draws nothing, so its rules are
+tested with `aja test` (see `sim_test.aja`). This is what multiplayer will
+build on: other players' commands will reach the same `step`, and their
+events will travel back. See `plans/factory-game.md`.
+
+Moving the player stays in `Game::walk`, at the frame rate, and the
+simulation is told where the player is at the start of every tick. New
+per-frame behavior that isn't the world's, such as the camera or HUD, goes
+in `Game::update` as a step that takes and returns a `Game`. New overlays go
+in `hud.aja`, drawn from `Game::draw`.
 
 Run terrain and edit persistence tests without a graphical session:
 
@@ -222,5 +241,6 @@ target/release/aja test cube-game/world_test.aja
 target/release/aja test cube-game/light_test.aja
 target/release/aja test cube-game/frustum_test.aja
 target/release/aja test cube-game/sky_test.aja
+target/release/aja test cube-game/sim_test.aja
 target/release/aja test cube-game/frametime.aja
 ```
